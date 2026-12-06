@@ -34,6 +34,11 @@ type RequestHandler func(ctx context.Context, rawID string, method string, param
 // NotificationHandler receives a one-way JSON-RPC notification from the server.
 type NotificationHandler func(method string, params json.RawMessage)
 
+type notifItem struct {
+	env   wireEnvelope
+	flush chan struct{}
+}
+
 // Conn multiplexes bidirectional JSON-RPC 2.0 requests, responses, and
 // notifications over newline-delimited JSON streams.
 type Conn struct {
@@ -53,7 +58,7 @@ type Conn struct {
 	closed   bool
 	closeErr error
 
-	notifCh   chan wireEnvelope
+	notifCh   chan notifItem
 	notifDone chan struct{}
 	readDone  chan struct{}
 	closeOnce sync.Once
@@ -70,7 +75,7 @@ func NewConn(parent context.Context, r io.Reader, w io.WriteCloser, onReq Reques
 		ctx:       ctx,
 		cancel:    cancel,
 		pending:   make(map[string]chan wireEnvelope),
-		notifCh:   make(chan wireEnvelope, 256),
+		notifCh:   make(chan notifItem, 256),
 		notifDone: make(chan struct{}),
 		readDone:  make(chan struct{}),
 	}
@@ -204,11 +209,35 @@ func (c *Conn) writeJSON(v any) error {
 	return err
 }
 
+// FlushNotifications waits until all notifications queued before this call have
+// been delivered by the notification dispatcher goroutine.
+func (c *Conn) FlushNotifications(ctx context.Context) {
+	done := make(chan struct{})
+	select {
+	case c.notifCh <- notifItem{flush: done}:
+	case <-c.readDone:
+		return
+	case <-c.notifDone:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-c.notifDone:
+	case <-ctx.Done():
+	}
+}
+
 func (c *Conn) dispatchNotifications() {
 	defer close(c.notifDone)
-	for env := range c.notifCh {
+	for item := range c.notifCh {
+		if item.flush != nil {
+			close(item.flush)
+			continue
+		}
 		if c.onNotif != nil {
-			c.onNotif(env.Method, env.Params)
+			c.onNotif(item.env.Method, item.env.Params)
 		}
 	}
 }
@@ -266,7 +295,7 @@ func (c *Conn) handleFrame(raw []byte) {
 		// Server-to-client notification (preserve strict ordering; fall back to
 		// blocking send so no streaming token chunk is ever dropped).
 		select {
-		case c.notifCh <- env:
+		case c.notifCh <- notifItem{env: env}:
 		case <-c.ctx.Done():
 		}
 

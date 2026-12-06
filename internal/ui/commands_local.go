@@ -297,6 +297,10 @@ func (a *App) ForkCurrentConversation() {
 	cl := a.client
 	sid := a.sessionID
 	cwd := a.cwd
+	wantMode := a.modeValue
+	if cl != nil && sid != "" {
+		a.creatingSession = true
+	}
 	a.mu.Unlock()
 
 	if cl == nil || sid == "" {
@@ -305,10 +309,16 @@ func (a *App) ForkCurrentConversation() {
 	}
 	st, err := cl.ForkSession(a.ctx, sid, cwd)
 	if err != nil {
+		a.mu.Lock()
+		a.creatingSession = false
+		a.mu.Unlock()
 		a.pushToast("error", "Fork failed: "+err.Error())
 		return
 	}
+	a.syncSessionModeOnState(a.ctx, cl, st, wantMode)
+	cl.FlushNotifications(a.ctx)
 	a.mu.Lock()
+	a.creatingSession = false
 	a.applySessionStateLocked(st)
 	newID := a.sessionID
 	a.mu.Unlock()

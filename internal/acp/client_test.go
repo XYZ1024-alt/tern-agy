@@ -462,3 +462,35 @@ func TestClientUnexpectedEOFUnblocksPendingCall(t *testing.T) {
 		t.Fatal("timed out waiting for OnExit callback")
 	}
 }
+
+func TestParseSessionUpdateToolCallWithArrayContent(t *testing.T) {
+	raw := json.RawMessage(`{
+		"sessionId": "sess-1",
+		"update": {
+			"sessionUpdate": "tool_call",
+			"toolCallId": "tc-edit-1",
+			"name": "edit_file",
+			"title": "Edit logo.go",
+			"kind": "edit",
+			"status": "completed",
+			"content": [
+				{
+					"type": "diff",
+					"path": "/repo/logo.go",
+					"oldText": "a\n",
+					"newText": "b\n"
+				}
+			]
+		}
+	}`)
+	upd, err := acp.ParseSessionUpdate(raw)
+	if err != nil {
+		t.Fatalf("ParseSessionUpdate failed on array content: %v", err)
+	}
+	if upd.Kind != acp.UpdateToolCall || upd.ToolCall == nil {
+		t.Fatalf("unexpected update: %+v", upd)
+	}
+	if len(upd.ToolCall.Content) != 1 || upd.ToolCall.Content[0].Type != "diff" {
+		t.Fatalf("expected diff ToolContent preserved, got %+v", upd.ToolCall.Content)
+	}
+}

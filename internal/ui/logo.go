@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+var settingsFileMu sync.Mutex
 
 // agyPixelGrid encodes the exact 12x10 pixel-art rainbow 'A' mark from native `agy` CLI.
 var agyPixelGrid = [10][12]string{
@@ -81,10 +84,10 @@ func ReadLocalAgyDefaults(homeDir string) LocalAgyDefaults {
 	}
 
 	var doc struct {
-		Model     string `json:"model"`
-		Effort    string `json:"effort"`
-		Mode      string `json:"mode"`
-		AgentMode string `json:"agentMode"`
+		Model     string  `json:"model"`
+		Effort    string  `json:"effort"`
+		Mode      *string `json:"mode"`
+		AgentMode *string `json:"agentMode"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
 		return out
@@ -96,10 +99,27 @@ func ReadLocalAgyDefaults(homeDir string) LocalAgyDefaults {
 	if effort == "" {
 		effort = parsedEffort
 	}
-	rawMode := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(doc.AgentMode, doc.Mode)))
-	mode := rawMode
-	if mode == "" {
-		mode = "auto"
+
+	mode := "auto"
+	hasMode := false
+	// Native `agy` stores `"agentMode": ""` for standard `default` mode and omits
+	// the key when using its built-in default (`"auto"` where available).
+	if doc.AgentMode != nil {
+		hasMode = true
+		v := strings.ToLower(strings.TrimSpace(*doc.AgentMode))
+		if v == "" {
+			mode = "default"
+		} else {
+			mode = v
+		}
+	} else if doc.Mode != nil {
+		hasMode = true
+		v := strings.ToLower(strings.TrimSpace(*doc.Mode))
+		if v == "" {
+			mode = "default"
+		} else {
+			mode = v
+		}
 	}
 
 	out.FullModel = full
@@ -107,7 +127,7 @@ func ReadLocalAgyDefaults(homeDir string) LocalAgyDefaults {
 	out.Effort = effort
 	out.Mode = mode
 	out.HasModel = short != ""
-	out.HasMode = rawMode != ""
+	out.HasMode = hasMode
 	return out
 }
 
@@ -151,6 +171,41 @@ func WriteLocalAgyModelDefault(homeDir, modelLabel, effortValue string) error {
 	if formatted == "" {
 		return nil
 	}
+	return updateLocalAgySettings(homeDir, func(doc map[string]any) bool {
+		if existing, ok := doc["model"].(string); ok && existing == formatted {
+			return false
+		}
+		doc["model"] = formatted
+		return true
+	})
+}
+
+// WriteLocalAgyModeDefault atomically updates the `"agentMode"` field in
+// `~/.gemini/antigravity-cli/settings.json` while preserving all other keys.
+// Following native `agy` conventions, `"default"` is stored as `""` while
+// `"auto"`, `"accept-edits"`, and `"plan"` are stored verbatim.
+func WriteLocalAgyModeDefault(homeDir, modeValue string) error {
+	norm := strings.ToLower(strings.TrimSpace(modeValue))
+	if norm == "" {
+		return nil
+	}
+	stored := norm
+	if stored == "default" {
+		stored = ""
+	}
+	return updateLocalAgySettings(homeDir, func(doc map[string]any) bool {
+		_, hadLegacyMode := doc["mode"]
+		existing, hasAgentMode := doc["agentMode"].(string)
+		if hasAgentMode && existing == stored && !hadLegacyMode {
+			return false
+		}
+		doc["agentMode"] = stored
+		delete(doc, "mode")
+		return true
+	})
+}
+
+func updateLocalAgySettings(homeDir string, mutate func(doc map[string]any) bool) error {
 	if strings.TrimSpace(homeDir) == "" {
 		h, err := os.UserHomeDir()
 		if err != nil || h == "" {
@@ -158,6 +213,9 @@ func WriteLocalAgyModelDefault(homeDir, modelLabel, effortValue string) error {
 		}
 		homeDir = h
 	}
+
+	settingsFileMu.Lock()
+	defer settingsFileMu.Unlock()
 
 	settingsPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json")
 	doc := make(map[string]any)
@@ -167,10 +225,9 @@ func WriteLocalAgyModelDefault(homeDir, modelLabel, effortValue string) error {
 			return jsonErr
 		}
 	}
-	if existing, ok := doc["model"].(string); ok && existing == formatted {
+	if !mutate(doc) {
 		return nil
 	}
-	doc["model"] = formatted
 
 	encoded, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

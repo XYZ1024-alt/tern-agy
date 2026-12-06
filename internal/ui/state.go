@@ -740,13 +740,11 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 			}
 		}
 	}
-	if md, hasMode := acp.FindConfig(serverOpts, "mode"); hasMode && wantMode != "" {
-		if targetMode := resolveConfigChoice(serverOpts, "mode", wantMode); targetMode != "" && targetMode != md.CurrentValue {
-			if updated, setErr := cl.SetConfigOption(ctx, sid, "mode", targetMode); setErr == nil && len(updated) > 0 {
-				serverOpts = updated
-			}
-		}
-	}
+	serverOpts = a.syncSessionModeOptions(ctx, cl, sid, serverOpts, wantMode)
+	// Drain any stale `config_option_update` / `current_mode_update` frames queued
+	// during `session/new` or earlier `SetConfigOption` calls while `creatingSession`
+	// is still true so they cannot revert the synchronized mode back to `"default"`.
+	cl.FlushNotifications(ctx)
 
 	a.mu.Lock()
 	a.creatingSession = false
@@ -757,6 +755,43 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	a.requestRedraw()
 
 	return cl, sid, nil
+}
+
+func (a *App) syncSessionModeOptions(ctx context.Context, cl *acp.Client, sid string, serverOpts []acp.ConfigOption, wantMode string) []acp.ConfigOption {
+	wantMode = strings.TrimSpace(wantMode)
+	if cl == nil || sid == "" || wantMode == "" {
+		return serverOpts
+	}
+	if md, hasMode := acp.FindConfig(serverOpts, "mode"); hasMode {
+		if targetMode := resolveConfigChoice(serverOpts, "mode", wantMode); targetMode != "" && targetMode != md.CurrentValue {
+			if updated, setErr := cl.SetConfigOption(ctx, sid, "mode", targetMode); setErr == nil && len(updated) > 0 {
+				return updated
+			}
+		}
+	}
+	return serverOpts
+}
+
+func (a *App) syncSessionModeOnState(ctx context.Context, cl *acp.Client, st *acp.SessionState, wantMode string) {
+	wantMode = strings.TrimSpace(wantMode)
+	if cl == nil || st == nil || st.SessionID == "" || wantMode == "" {
+		return
+	}
+	if len(st.ConfigOptions) > 0 {
+		st.ConfigOptions = a.syncSessionModeOptions(ctx, cl, st.SessionID, st.ConfigOptions, wantMode)
+		if md, ok := acp.FindConfig(st.ConfigOptions, "mode"); ok && md.CurrentValue != "" {
+			st.Modes.CurrentModeID = md.CurrentValue
+		}
+		return
+	}
+	if st.Modes.CurrentModeID != "" && !strings.EqualFold(st.Modes.CurrentModeID, wantMode) {
+		if updated, setErr := cl.SetConfigOption(ctx, st.SessionID, "mode", wantMode); setErr == nil {
+			if len(updated) > 0 {
+				st.ConfigOptions = updated
+			}
+			st.Modes.CurrentModeID = wantMode
+		}
+	}
 }
 
 func resolveConfigChoice(opts []acp.ConfigOption, configID, desired string) string {
@@ -802,6 +837,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 		return err
 	}
 	a.mu.Lock()
+	wantMode := a.modeValue
 	a.turns = nil
 	a.toolIndex = make(map[string]*TurnItem)
 	a.plan = nil
@@ -809,13 +845,21 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.artifacts = nil
 	a.artifactsStamp = 0
 	a.replaying = true
+	a.creatingSession = true
 	a.sessionID = targetSessionID
 	a.mu.Unlock()
 	a.requestRedraw()
 
 	st, err := cl.LoadSession(ctx, targetSessionID, a.cwd)
+	if err == nil && st != nil {
+		// `agy acp` resets newly loaded sessions to `"default"` mode; re-apply the
+		// user's active execution mode so resuming a conversation keeps their mode.
+		a.syncSessionModeOnState(ctx, cl, st, wantMode)
+	}
+	cl.FlushNotifications(ctx)
 	a.mu.Lock()
 	a.replaying = false
+	a.creatingSession = false
 	if err == nil {
 		a.applySessionStateLocked(st)
 		a.finalizeReplayedTurnsLocked()
@@ -923,12 +967,20 @@ func (a *App) snapshotCatalogForPersistLocked() (ConfigCatalog, bool) {
 	return a.catalog.Clone(), true
 }
 
-func (a *App) recordUserPreferenceLocked() (snapshot ConfigCatalog, modelLbl, effVal string, ok bool) {
-	a.catalog.PreferredModel = a.modelValue
-	a.catalog.PreferredEffort = a.effortValue
-	a.catalog.PreferredMode = a.modeValue
+func (a *App) recordUserPreferenceLocked(configID string) (snapshot ConfigCatalog, modelLbl, effVal, modeVal string, ok bool) {
+	switch configID {
+	case "mode":
+		a.catalog.PreferredMode = a.modeValue
+	case "model", "thought_level":
+		a.catalog.PreferredModel = a.modelValue
+		a.catalog.PreferredEffort = a.effortValue
+	default:
+		a.catalog.PreferredModel = a.modelValue
+		a.catalog.PreferredEffort = a.effortValue
+		a.catalog.PreferredMode = a.modeValue
+	}
 	snap, canPersist := a.snapshotCatalogForPersistLocked()
-	return snap, a.modelLabel, a.effortValue, canPersist
+	return snap, a.modelLabel, a.effortValue, a.modeValue, canPersist
 }
 
 // SubmitPrompt handles user submission: slash commands execute immediately when
@@ -1198,6 +1250,13 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		if upd.CurrentModeID != "" {
 			a.modeValue = upd.CurrentModeID
 			a.modeLabel = prettyModeName(upd.CurrentModeID)
+			for i := range a.catalog.Options {
+				if a.catalog.Options[i].ID == "mode" {
+					a.catalog.Options[i].CurrentValue = upd.CurrentModeID
+					break
+				}
+			}
+			a.configOpts = a.catalog.Options
 		}
 
 	case acp.UpdateSessionInfo:
@@ -2233,12 +2292,13 @@ func (a *App) CycleMode() {
 	idx := slices.Index(modes, a.modeValue)
 	next := modes[(idx+1)%len(modes)]
 	a.applyOptimisticOptionLocked("mode", next)
-	snap, _, _, canPersist := a.recordUserPreferenceLocked()
+	snap, _, _, modeVal, canPersist := a.recordUserPreferenceLocked("mode")
 	homeOverride := a.opts.HomeDir
 	cl := a.client
 	sid := a.sessionID
 	a.mu.Unlock()
 	if canPersist {
+		_ = WriteLocalAgyModeDefault(homeOverride, modeVal)
 		SaveCachedCatalogForHome(homeOverride, snap)
 	}
 	a.requestRedraw()
@@ -2246,6 +2306,14 @@ func (a *App) CycleMode() {
 	if cl != nil && sid != "" {
 		if err := a.applyConfigOption(a.ctx, cl, sid, "mode", next); err != nil {
 			a.pushToast("error", "Failed to switch mode: "+err.Error())
+		} else {
+			a.mu.Lock()
+			snap2, _, _, modeVal2, canPersist2 := a.recordUserPreferenceLocked("mode")
+			a.mu.Unlock()
+			if canPersist2 {
+				_ = WriteLocalAgyModeDefault(homeOverride, modeVal2)
+				SaveCachedCatalogForHome(homeOverride, snap2)
+			}
 		}
 	}
 }
@@ -2275,14 +2343,17 @@ func (a *App) SetOptionByUser(configID, value string) {
 		resolved = strings.TrimSpace(value)
 	}
 	a.applyOptimisticOptionLocked(configID, resolved)
-	snap, modelLbl, effVal, canPersist := a.recordUserPreferenceLocked()
+	snap, modelLbl, effVal, modeVal, canPersist := a.recordUserPreferenceLocked(configID)
 	homeOverride := a.opts.HomeDir
 	cl := a.client
 	sid := a.sessionID
 	a.mu.Unlock()
 	if canPersist {
-		if configID == "model" || configID == "thought_level" {
+		switch configID {
+		case "model", "thought_level":
 			_ = WriteLocalAgyModelDefault(homeOverride, modelLbl, effVal)
+		case "mode":
+			_ = WriteLocalAgyModeDefault(homeOverride, modeVal)
 		}
 		SaveCachedCatalogForHome(homeOverride, snap)
 	}
@@ -2293,11 +2364,14 @@ func (a *App) SetOptionByUser(configID, value string) {
 			a.pushToast("error", err.Error())
 		} else {
 			a.mu.Lock()
-			snap2, modelLbl2, effVal2, canPersist2 := a.recordUserPreferenceLocked()
+			snap2, modelLbl2, effVal2, modeVal2, canPersist2 := a.recordUserPreferenceLocked(configID)
 			a.mu.Unlock()
 			if canPersist2 {
-				if configID == "model" || configID == "thought_level" {
+				switch configID {
+				case "model", "thought_level":
 					_ = WriteLocalAgyModelDefault(homeOverride, modelLbl2, effVal2)
+				case "mode":
+					_ = WriteLocalAgyModeDefault(homeOverride, modeVal2)
 				}
 				SaveCachedCatalogForHome(homeOverride, snap2)
 			}

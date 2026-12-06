@@ -362,6 +362,15 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 	return res.ConfigOptions, nil
 }
 
+// FlushNotifications waits for previously queued `session/update` notifications
+// to finish dispatching before returning.
+func (c *Client) FlushNotifications(ctx context.Context) {
+	if c == nil || c.conn == nil {
+		return
+	}
+	c.conn.FlushNotifications(ctx)
+}
+
 // AllowRoot grants workspace filesystem access for an additional directory root.
 func (c *Client) AllowRoot(cwd string) {
 	norm := pathutil.NormalizeACPPath(cwd)

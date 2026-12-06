@@ -828,7 +828,7 @@ func TestSwarmBoardOverviewArtifactsAndSubagentNavigation(t *testing.T) {
 func TestVisualShowcaseInTernShot(t *testing.T) {
 	mode := os.Getenv("TAGY_VISUAL_DEMO")
 	if mode == "" {
-		t.Skip("set TAGY_VISUAL_DEMO=swarm|overview|questions to render live in tern shot")
+		t.Skip("set TAGY_VISUAL_DEMO=welcome|chat|swarm|overview|questions to render live in tern shot")
 	}
 
 	ctx := context.Background()
@@ -844,6 +844,149 @@ func TestVisualShowcaseInTernShot(t *testing.T) {
 		t.Fatalf("tern.Connect: %v", err)
 	}
 	defer sess.Close()
+
+	if mode == "welcome" {
+		fakeHome := t.TempDir()
+		cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+		_ = os.MkdirAll(cfgDir, 0o755)
+		_ = os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"model":"Gemini 4 Neon (High)","agentMode":"auto"}`), 0o644)
+		app := ui.NewApp(ctx, ui.Options{
+			Cwd:           "D:/projects/tern-agy",
+			HomeDir:       fakeHome,
+			InitialModel:  "gemini-4-neon",
+			InitialEffort: "high",
+			InitialMode:   "auto",
+			StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+				return nil, os.ErrInvalid
+			},
+		})
+		_ = app.RunTSP(sess, tty)
+		return
+	}
+
+	if mode == "chat" {
+		fakeHome := t.TempDir()
+		cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+		_ = os.MkdirAll(cfgDir, 0o755)
+		_ = os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"model":"Gemini 4 Neon (High)","agentMode":"auto"}`), 0o644)
+		sid := "demo-chat-1"
+		app := ui.NewApp(ctx, ui.Options{
+			Cwd:           "D:/projects/tern-agy",
+			HomeDir:       fakeHome,
+			InitialModel:  "gemini-4-neon",
+			InitialEffort: "high",
+			InitialMode:   "auto",
+			ResumeID:      sid,
+			StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+				clientInR, serverOutW := io.Pipe()
+				serverInR, clientOutW := io.Pipe()
+				go func() {
+					defer serverOutW.Close()
+					rd := bufio.NewReader(serverInR)
+					send := func(v any) {
+						b, _ := json.Marshal(v)
+						_, _ = serverOutW.Write(append(b, '\n'))
+					}
+					opts := ui.SeedConfigCatalog()
+					opts.ApplyModelSelection("gemini-4-neon", "high")
+					for {
+						line, err := rd.ReadBytes('\n')
+						if err != nil {
+							return
+						}
+						var msg map[string]any
+						_ = json.Unmarshal(line, &msg)
+						method, _ := msg["method"].(string)
+						id := msg["id"]
+						switch method {
+						case "initialize":
+							send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
+						case "session/load":
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "user_message_chunk",
+									"content":       map[string]any{"type": "text", "text": "Fix mode persistence so switching agent mode survives restarts and /resume."},
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "agent_thought_chunk",
+									"content":       map[string]any{"type": "text", "text": "Checking settings.json sync in internal/ui/logo.go and session/load mode synchronization in internal/ui/state.go."},
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "tool_call",
+									"toolCallId":    "tc-read-1",
+									"name":          "read_file",
+									"title":         "Read internal/ui/logo.go",
+									"kind":          "read",
+									"status":        "completed",
+									"locations":     []map[string]any{{"path": "D:/projects/tern-agy/internal/ui/logo.go", "line": 60}},
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "tool_call",
+									"toolCallId":    "tc-edit-1",
+									"name":          "edit_file",
+									"title":         "Edit internal/ui/logo.go",
+									"kind":          "edit",
+									"status":        "completed",
+									"locations":     []map[string]any{{"path": "D:/projects/tern-agy/internal/ui/logo.go", "line": 146}},
+									"content": []map[string]any{{
+										"type":    "diff",
+										"path":    "D:/projects/tern-agy/internal/ui/logo.go",
+										"oldText": "func WriteLocalAgyModelDefault(homeDir, modelLabel, effortValue string) error {\n\t// Only model was synced previously\n\treturn nil\n}",
+										"newText": "func WriteLocalAgyModeDefault(homeDir, modeValue string) error {\n\tstored := strings.ToLower(strings.TrimSpace(modeValue))\n\tif stored == \"default\" {\n\t\tstored = \"\"\n\t}\n\treturn updateLocalAgySettings(homeDir, func(doc map[string]any) bool {\n\t\tdoc[\"agentMode\"] = stored\n\t\tdelete(doc, \"mode\")\n\t\treturn true\n\t})\n}",
+									}},
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "tool_call",
+									"toolCallId":    "tc-run-1",
+									"name":          "run_command",
+									"title":         "go test -count=1 ./...",
+									"kind":          "execute",
+									"status":        "completed",
+									"args":          map[string]any{"CommandLine": "go test -count=1 ./..."},
+									"content":       []map[string]any{{"type": "content", "content": map[string]any{"type": "text", "text": "ok  github.com/XYZ1024-alt/tern-agy/cmd/tagy\nok  github.com/XYZ1024-alt/tern-agy/internal/acp\nok  github.com/XYZ1024-alt/tern-agy/internal/ui"}}},
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "agent_message_chunk",
+									"content":       map[string]any{"type": "text", "text": "Fixed agent mode persistence across restarts, new sessions, and `/resume`:\n\n- **Bi-directional `settings.json` sync**: `Shift+Tab` and `/mode` now write `agentMode` atomically (storing `\"\"` for `default` per native `agy` conventions).\n- **Session resume & fork sync**: Re-applies your active execution mode after `session/load` and `session/fork`, draining queued ACP updates via `FlushNotifications`.\n- **Regression suite**: Added `TestAgentModePersistsAcrossRestartsNewSessionAndResume` — all packages pass."},
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "usage_update",
+									"used":          68420,
+									"size":          1048576,
+								},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+								"sessionId":     sid,
+								"configOptions": opts.Options,
+							}})
+						}
+					}
+				}()
+				return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+			},
+		})
+		_ = app.RunTSP(sess, tty)
+		return
+	}
 
 	brainRoot := t.TempDir()
 	sid := "demo-swarm-1"
@@ -1432,5 +1575,212 @@ func TestCtrlVPastesImagesFilesAndText(t *testing.T) {
 	mainPlain := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 160)
 	if !strings.Contains(mainPlain, "Image #1") || !strings.Contains(mainPlain, "photo.jpg") {
 		t.Fatalf("expected sent user message card to render omp.user.images previews, got:\n%s", mainPlain)
+	}
+}
+
+func TestAgentModePersistsAcrossRestartsNewSessionAndResume(t *testing.T) {
+	fakeHome := t.TempDir()
+	ws := t.TempDir()
+	cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(cfgDir, "settings.json")
+	// Native `agy` stores `"agentMode": ""` for explicit `default` mode.
+	initialSettings := `{
+  "model": "Gemini 4 Neon (High)",
+  "agentMode": "",
+  "trustedWorkspaces": ["C:\\Users\\demo"]
+}`
+	if err := os.WriteFile(settingsPath, []byte(initialSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reading explicit `"agentMode": ""` must report HasMode=true and Mode="default".
+	defs0 := ui.ReadLocalAgyDefaults(fakeHome)
+	if !defs0.HasMode || defs0.Mode != "default" {
+		t.Fatalf("expected empty agentMode to parse as explicit default, got %+v", defs0)
+	}
+
+	noopBackend := func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
+		return nil, os.ErrInvalid
+	}
+
+	// 2. Launch #1 starts in default mode; user switches via CycleMode -> accept-edits,
+	//    then switches model (updating settings.json mtime). Mode must stay accept-edits
+	//    in both settings.json and the restarted app!
+	app1 := ui.NewApp(context.Background(), ui.Options{
+		Cwd:          ws,
+		HomeDir:      fakeHome,
+		StartBackend: noopBackend,
+	})
+	if dock1 := tern.Plain(tern.View{Dock: app1.SnapshotView().Dock}, 120); !strings.Contains(dock1, "Default") {
+		t.Fatalf("expected initial launch with agentMode=\"\" to show Default mode, got:\n%s", dock1)
+	}
+	app1.CycleMode() // default -> accept-edits
+	app1.SetOptionByUser("model", "gemini-4-carbon")
+	app1.Shutdown()
+
+	defs1 := ui.ReadLocalAgyDefaults(fakeHome)
+	if !defs1.HasMode || defs1.Mode != "accept-edits" {
+		t.Fatalf("expected CycleMode to persist accept-edits into settings.json, got %+v", defs1)
+	}
+
+	// 3. Launch #2 restarts: must preserve accept-edits (not reset to default),
+	//    and even when `agy acp` returns `mode: "default"` on `session/new` AND
+	//    emits stale `current_mode_update("default")` notifications, `ensureSession`
+	//    must synchronize and keep `accept-edits`.
+	sawNewMode := make(chan string, 2)
+	app2 := ui.NewApp(context.Background(), ui.Options{
+		Cwd:     ws,
+		HomeDir: fakeHome,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				curOpts := ui.SeedConfigCatalog()
+				setModeVal := func(val string) {
+					for i := range curOpts.Options {
+						if curOpts.Options[i].ID == "mode" {
+							curOpts.Options[i].CurrentValue = val
+						}
+					}
+				}
+				setModeVal("default")
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					_ = json.Unmarshal(line, &msg)
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
+					case "session/new":
+						setModeVal("default")
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": "sess-mode-new",
+								"update": map[string]any{
+									"sessionUpdate": "current_mode_update",
+									"currentModeId": "default",
+								},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"sessionId":     "sess-mode-new",
+								"modes":         map[string]any{"currentModeId": "default"},
+								"configOptions": curOpts.Options,
+							},
+						})
+					case "session/load":
+						// Simulate `agy acp` resetting loaded sessions to `"default"` mode.
+						setModeVal("default")
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"sessionId":     "sess-mode-resumed",
+								"modes":         map[string]any{"currentModeId": "default"},
+								"configOptions": curOpts.Options,
+							},
+						})
+					case "session/set_config_option":
+						cid, _ := params["configId"].(string)
+						val, _ := params["value"].(string)
+						if cid == "mode" {
+							setModeVal(val)
+							sawNewMode <- val
+						}
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"configOptions": curOpts.Options},
+						})
+					case "session/prompt":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app2.Shutdown()
+
+	if dock2 := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120); !strings.Contains(dock2, "Accept edits") {
+		t.Fatalf("expected restarted app to keep Accept edits mode, got:\n%s", dock2)
+	}
+
+	app2.SubmitPrompt("ping")
+	select {
+	case applied := <-sawNewMode:
+		if applied != "accept-edits" {
+			t.Fatalf("expected ensureSession to sync accept-edits, got %q", applied)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ensureSession to sync mode")
+	}
+	if dockAfterNew := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120); !strings.Contains(dockAfterNew, "Accept edits") {
+		t.Fatalf("expected mode to remain Accept edits after session/new, got:\n%s", dockAfterNew)
+	}
+
+	// 4. Resuming another conversation must ALSO re-apply `accept-edits` instead of reverting to `default`!
+	app2.SubmitPrompt("/resume sess-mode-resumed")
+	select {
+	case applied := <-sawNewMode:
+		if applied != "accept-edits" {
+			t.Fatalf("expected ensureConnectedAndLoad to sync accept-edits, got %q", applied)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ensureConnectedAndLoad to sync mode")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app2.SessionID() == "sess-mode-resumed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dockAfterResume := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120); !strings.Contains(dockAfterResume, "Accept edits") {
+		t.Fatalf("expected mode to stay Accept edits after /resume, got:\n%s", dockAfterResume)
+	}
+
+	// 5. Explicitly switching back to `default` writes `"agentMode": ""` to settings.json
+	//    and persists across restarts.
+	app2.SetOptionByUser("mode", "default")
+	rawFinal, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finalDoc map[string]any
+	if err := json.Unmarshal(rawFinal, &finalDoc); err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := finalDoc["agentMode"].(string); !ok || val != "" {
+		t.Fatalf("expected explicit default mode to store agentMode=\"\", got %#v", finalDoc["agentMode"])
+	}
+	app3 := ui.NewApp(context.Background(), ui.Options{
+		Cwd:          ws,
+		HomeDir:      fakeHome,
+		StartBackend: noopBackend,
+	})
+	defer app3.Shutdown()
+	if dock3 := tern.Plain(tern.View{Dock: app3.SnapshotView().Dock}, 120); !strings.Contains(dock3, "Default") {
+		t.Fatalf("expected explicit Default mode to persist across restart, got:\n%s", dock3)
 	}
 }

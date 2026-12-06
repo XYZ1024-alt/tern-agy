@@ -409,15 +409,15 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 		return SessionUpdate{}, fmt.Errorf("decode session/update envelope: %w", err)
 	}
 	var head struct {
-		SessionUpdate     UpdateKind     `json:"sessionUpdate"`
-		Content           *TextPayload   `json:"content,omitempty"`
-		Title             string         `json:"title,omitempty"`
-		CurrentModeID     string         `json:"currentModeId,omitempty"`
-		Used              int64          `json:"used,omitempty"`
-		Size              int64          `json:"size,omitempty"`
-		AvailableCommands []SlashCommand `json:"availableCommands,omitempty"`
-		ConfigOptions     []ConfigOption `json:"configOptions,omitempty"`
-		Entries           []PlanEntry    `json:"entries,omitempty"`
+		SessionUpdate     UpdateKind      `json:"sessionUpdate"`
+		Content           json.RawMessage `json:"content,omitempty"`
+		Title             string          `json:"title,omitempty"`
+		CurrentModeID     string          `json:"currentModeId,omitempty"`
+		Used              int64           `json:"used,omitempty"`
+		Size              int64           `json:"size,omitempty"`
+		AvailableCommands []SlashCommand  `json:"availableCommands,omitempty"`
+		ConfigOptions     []ConfigOption  `json:"configOptions,omitempty"`
+		Entries           []PlanEntry     `json:"entries,omitempty"`
 	}
 	if err := json.Unmarshal(env.Update, &head); err != nil {
 		return SessionUpdate{}, fmt.Errorf("decode session/update body: %w", err)
@@ -429,12 +429,15 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	}
 	switch head.SessionUpdate {
 	case UpdateAgentMessageChunk, UpdateAgentThoughtChunk, UpdateUserMessageChunk:
-		if head.Content != nil {
-			if strings.EqualFold(head.Content.Type, "image") && head.Content.Data != "" {
-				u.ImageData = head.Content.Data
-				u.ImageMime = head.Content.MimeType
-			} else {
-				u.Text = head.Content.Text
+		if len(head.Content) > 0 && string(head.Content) != "null" {
+			var payload TextPayload
+			if err := json.Unmarshal(head.Content, &payload); err == nil {
+				if strings.EqualFold(payload.Type, "image") && payload.Data != "" {
+					u.ImageData = payload.Data
+					u.ImageMime = payload.MimeType
+				} else {
+					u.Text = payload.Text
+				}
 			}
 		}
 	case UpdateToolCall, UpdateToolCallUpdate:
