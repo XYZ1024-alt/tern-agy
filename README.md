@@ -4,6 +4,17 @@ Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and 
 
 `tern-agy` brings Tern's native `omp` chat experience to your installed `agy` CLI — seated glass composer, pixel-art rainbow `A` welcome lockup, top-edge context window meter, inline image thumbnails with zoom & annotation, live `/swarm` board, structured interview modals, streaming Markdown, folding reasoning traces, and unified file diffs — while keeping 100% of your native `agy` OAuth credentials, `~/.gemini/antigravity-cli/settings.json` defaults, MCP servers, plugins, and custom `SKILL.md` skills untouched.
 
+![tern-agy native chat surface with inline diff and command cards in Tern](docs/preview.png)
+
+<details>
+<summary>More screenshots (Welcome Screen &amp; /swarm board)</summary>
+
+![Antigravity welcome view with floating glass composer](docs/welcome.png)
+
+![Live 3-pane /swarm board inside Tern](docs/swarm-board.png)
+
+</details>
+
 ---
 
 ## Highlights
@@ -48,7 +59,7 @@ tern plugin reload agy
 ### Local Development (`link`)
 
 ```sh
-git clone git@github.com:XYZ1024-alt/tern-agy.git
+git clone https://github.com/XYZ1024-alt/tern-agy.git
 cd tern-agy
 tern plugin link .
 tern plugin reload
@@ -143,3 +154,9 @@ gofmt -w .
 go vet ./...
 go test -count=1 -race ./...
 ```
+
+---
+
+## License
+
+[MIT](LICENSE)
