@@ -51,6 +51,7 @@ type LocalAgyDefaults struct {
 	ShortModel string
 	Effort     string
 	Mode       string
+	Exists     bool
 	HasModel   bool
 	HasMode    bool
 	ModTime    time.Time
@@ -126,6 +127,7 @@ func ReadLocalAgyDefaults(homeDir string) LocalAgyDefaults {
 	out.ShortModel = short
 	out.Effort = effort
 	out.Mode = mode
+	out.Exists = true
 	out.HasModel = short != ""
 	out.HasMode = hasMode
 	return out

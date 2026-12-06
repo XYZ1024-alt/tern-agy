@@ -5,9 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -627,6 +625,8 @@ func (a *App) ForkCurrentConversation() {
 	cl := a.client
 	sid := a.sessionID
 	cwd := a.cwd
+	wantModel := a.modelValue
+	wantEffort := a.effortValue
 	wantMode := a.modeValue
 	if cl != nil && sid != "" {
 		a.creatingSession = true
@@ -645,7 +645,7 @@ func (a *App) ForkCurrentConversation() {
 		a.pushToast("error", "Fork failed: "+err.Error())
 		return
 	}
-	a.syncSessionModeOnState(a.ctx, cl, st, wantMode)
+	a.syncSessionPreferencesOnState(a.ctx, cl, st, wantModel, wantEffort, wantMode)
 	cl.FlushNotifications(a.ctx)
 	a.mu.Lock()
 	a.creatingSession = false
@@ -653,24 +653,6 @@ func (a *App) ForkCurrentConversation() {
 	newID := a.sessionID
 	a.mu.Unlock()
 	a.pushToast("success", "Forked into parallel session "+newID)
-}
-
-func writeSystemClipboard(text string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = pathutil.BackgroundCommand("clip.exe")
-	case "darwin":
-		cmd = pathutil.BackgroundCommand("pbcopy")
-	default:
-		if _, err := exec.LookPath("wl-copy"); err == nil {
-			cmd = pathutil.BackgroundCommand("wl-copy")
-		} else {
-			cmd = pathutil.BackgroundCommand("xclip", "-selection", "clipboard")
-		}
-	}
-	cmd.Stdin = strings.NewReader(text)
-	return cmd.Run()
 }
 
 func stripANSICodes(s string) string {

@@ -13,6 +13,8 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -26,6 +28,8 @@ const (
 	cfUnicodeText = 13
 	cfHDrop       = 15
 
+	gmemMoveable = 0x0002
+
 	biRGB       = 0
 	biBitfields = 3
 )
@@ -35,11 +39,15 @@ var (
 	shell32DLL                     = syscall.NewLazyDLL("shell32.dll")
 	procOpenClipboard              = user32DLL.NewProc("OpenClipboard")
 	procCloseClipboard             = user32DLL.NewProc("CloseClipboard")
+	procEmptyClipboard             = user32DLL.NewProc("EmptyClipboard")
+	procSetClipboardData           = user32DLL.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable = user32DLL.NewProc("IsClipboardFormatAvailable")
 	procGetClipboardData           = user32DLL.NewProc("GetClipboardData")
 	procRegisterClipboardFormatW   = user32DLL.NewProc("RegisterClipboardFormatW")
 	procDragQueryFileW             = shell32DLL.NewProc("DragQueryFileW")
 	kernel32ClipDLL                = syscall.NewLazyDLL("kernel32.dll")
+	procGlobalAlloc                = kernel32ClipDLL.NewProc("GlobalAlloc")
+	procGlobalFree                 = kernel32ClipDLL.NewProc("GlobalFree")
 	procGlobalLock                 = kernel32ClipDLL.NewProc("GlobalLock")
 	procGlobalUnlock               = kernel32ClipDLL.NewProc("GlobalUnlock")
 	procGlobalSize                 = kernel32ClipDLL.NewProc("GlobalSize")
@@ -61,7 +69,17 @@ func readSystemClipboard(ctx context.Context, preferImage bool) (ClipboardPayloa
 	return payload, nil
 }
 
-func readWin32Clipboard(preferImage bool) (payload ClipboardPayload, needFallbackImage bool, err error) {
+// writeSystemClipboard writes UTF-16 text directly into the Win32 clipboard on
+// a pinned OS thread without spawning `clip.exe` (preventing GBK encoding
+// mojibake and console handle interference).
+func writeSystemClipboard(text string) error {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
+	u16 := append(utf16.Encode([]rune(normalized)), 0)
+	byteLen := uintptr(len(u16) * 2)
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	opened := false
 	for attempt := 0; attempt < 6; attempt++ {
 		r, _, _ := procOpenClipboard.Call(0)
@@ -72,44 +90,105 @@ func readWin32Clipboard(preferImage bool) (payload ClipboardPayload, needFallbac
 		time.Sleep(5 * time.Millisecond)
 	}
 	if !opened {
-		return ClipboardPayload{}, false, errors.New("clipboard is busy")
+		return errors.New("clipboard is busy")
 	}
 	defer procCloseClipboard.Call()
 
-	// 1. Check copied files in Explorer / chat apps (`CF_HDROP`).
-	files := readWin32HDropLocked()
-	if preferImage {
-		var imgFiles []string
-		for _, f := range files {
-			if isSupportedImagePath(f) {
-				imgFiles = append(imgFiles, f)
+	if r, _, _ := procEmptyClipboard.Call(); r == 0 {
+		return errors.New("failed to clear clipboard")
+	}
+
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, byteLen)
+	if hMem == 0 {
+		return errors.New("failed to allocate clipboard memory")
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		procGlobalFree.Call(hMem)
+		return errors.New("failed to lock clipboard memory")
+	}
+	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), byteLen)
+	procGlobalUnlock.Call(hMem)
+
+	if r, _, _ := procSetClipboardData.Call(cfUnicodeText, hMem); r == 0 {
+		procGlobalFree.Call(hMem)
+		return errors.New("failed to set clipboard text")
+	}
+	return nil
+}
+
+func readWin32Clipboard(preferImage bool) (payload ClipboardPayload, needFallbackImage bool, err error) {
+	var rawPNG []byte
+	var rawDIB []byte
+
+	// Win32 ties `OpenClipboard(0)` ownership to the calling OS thread; if the
+	// goroutine migrates to another M before `CloseClipboard()`, `CloseClipboard`
+	// silently fails with ERROR_CLIPBOARD_NOT_OPEN and leaves the global OS
+	// clipboard permanently locked for all applications until `tagy` exits!
+	err = func() error {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		opened := false
+		for attempt := 0; attempt < 6; attempt++ {
+			r, _, _ := procOpenClipboard.Call(0)
+			if r != 0 {
+				opened = true
+				break
 			}
+			time.Sleep(5 * time.Millisecond)
 		}
-		if len(imgFiles) > 0 {
-			return ClipboardPayload{Files: imgFiles}, false, nil
+		if !opened {
+			return errors.New("clipboard is busy")
 		}
-		if pngData, fb := readWin32ImagePNGDataLocked(); len(pngData) > 0 || fb {
-			return ClipboardPayload{ImagePNG: pngData}, fb, nil
+		defer procCloseClipboard.Call()
+
+		files := readWin32HDropLocked()
+		if preferImage {
+			var imgFiles []string
+			for _, f := range files {
+				if isSupportedImagePath(f) {
+					imgFiles = append(imgFiles, f)
+				}
+			}
+			if len(imgFiles) > 0 {
+				payload = ClipboardPayload{Files: imgFiles}
+				return nil
+			}
+			rawPNG, rawDIB = copyWin32RawImageBytesLocked()
+			return nil
 		}
-		return ClipboardPayload{}, false, nil
+
+		// For standard `Ctrl+V` (`preferImage == false`), prefer `CF_UNICODETEXT`
+		// first so rich-text copies that also attach `CF_HDROP` paste text cleanly.
+		if text := readWin32UnicodeTextLocked(); text != "" {
+			payload = ClipboardPayload{Text: text}
+			return nil
+		}
+		if len(files) > 0 {
+			payload = ClipboardPayload{Files: files}
+			return nil
+		}
+		rawPNG, rawDIB = copyWin32RawImageBytesLocked()
+		return nil
+	}()
+	if err != nil {
+		return ClipboardPayload{}, false, err
 	}
 
-	if len(files) > 0 {
-		return ClipboardPayload{Files: files}, false, nil
+	// Decode PNG / DIB outside the clipboard lock so the OS clipboard is held for <0.1ms.
+	if len(rawPNG) > 0 {
+		payload.ImagePNG = rawPNG
+		return payload, false, nil
 	}
-
-	// 2. Check Unicode text (`CF_UNICODETEXT`). Screenshots (`Win+Shift+S`, Snipaste,
-	// browser "Copy image") do not populate `CF_UNICODETEXT`, whereas code/spreadsheets do.
-	text := readWin32UnicodeTextLocked()
-	if text != "" {
-		return ClipboardPayload{Text: text}, false, nil
+	if len(rawDIB) >= 40 {
+		encoded, encErr := encodeDIBToPNG(rawDIB)
+		if encErr != nil {
+			return payload, true, nil
+		}
+		payload.ImagePNG = encoded
 	}
-
-	// 3. Extract clipboard screenshot / bitmap (`PNG` or `CF_DIB`).
-	if pngData, fb := readWin32ImagePNGDataLocked(); len(pngData) > 0 || fb {
-		return ClipboardPayload{ImagePNG: pngData}, fb, nil
-	}
-	return ClipboardPayload{}, false, nil
+	return payload, false, nil
 }
 
 func isClipFormatAvailable(format uintptr) bool {
@@ -206,32 +285,24 @@ func readWin32HDropLocked() []string {
 	return out
 }
 
-func readWin32ImagePNGDataLocked() (pngBytes []byte, needFallback bool) {
-	// Fast path 1: direct `"PNG"` or `"image/png"` clipboard stream (Snipping Tool, browsers, etc.).
+func copyWin32RawImageBytesLocked() (pngBytes []byte, dibBytes []byte) {
 	for _, name := range []string{"PNG", "image/png"} {
 		if fmtID := registerClipFormat(name); fmtID != 0 && isClipFormatAvailable(fmtID) {
 			h, _, _ := procGetClipboardData.Call(fmtID)
 			if raw := copyGlobalMemLocked(h); bytes.HasPrefix(raw, pngMagicHeader) {
-				return raw, false
+				return raw, nil
 			}
 		}
 	}
-
-	// Fast path 2: standard `CF_DIB` (synthesized by Windows for any `CF_BITMAP` / `CF_DIBV5`).
 	if !isClipFormatAvailable(cfDIB) {
-		return nil, false
+		return nil, nil
 	}
 	hDIB, _, _ := procGetClipboardData.Call(cfDIB)
 	dib := copyGlobalMemLocked(hDIB)
 	if len(dib) < 40 {
-		return nil, false
+		return nil, nil
 	}
-	encoded, err := encodeDIBToPNG(dib)
-	if err != nil {
-		// Unusual compressed/indexed DIB format: fall back to GDI+ via PowerShell.
-		return nil, true
-	}
-	return encoded, false
+	return nil, dib
 }
 
 func encodeDIBToPNG(dib []byte) ([]byte, error) {

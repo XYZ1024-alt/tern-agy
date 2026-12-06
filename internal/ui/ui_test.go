@@ -294,7 +294,13 @@ func TestAgyRainbowLogoAndLocalDefaults(t *testing.T) {
 		t.Fatalf("Mode = %q, want auto (native agy default)", defs.Mode)
 	}
 
-	app := ui.NewApp(context.Background(), ui.Options{Cwd: fakeHome})
+	app := ui.NewApp(context.Background(), ui.Options{
+		Cwd:     fakeHome,
+		HomeDir: fakeHome,
+		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			return nil, os.ErrInvalid
+		},
+	})
 	defer app.Shutdown()
 	v := app.SnapshotView()
 	mainKids := v.Main.Node().Children
@@ -1208,9 +1214,10 @@ func TestDefaultModelPersistsAcrossRestartsAndResumes(t *testing.T) {
 		t.Fatalf("expected Neon (XHigh) roundtrip in settings.json, got %+v", defsAfter2)
 	}
 
-	// 3. Launch #3: user resumes an older conversation that used Claude Sonnet 5.5,
-	//    then exits and opens a brand-new window (#4). Resuming an old session must
-	//    NOT overwrite the user's global default model (Neon + xhigh)!
+	// 3. Launch #3: user resumes an older conversation whose backend defaults
+	//    report Claude Sonnet 5.5 (`low`). `ensureConnectedAndLoad` must re-apply
+	//    the user's configured Neon + xhigh preference onto the resumed session
+	//    and keep `settings.json` intact!
 	app3 := ui.NewApp(context.Background(), ui.Options{
 		Cwd:     ws,
 		HomeDir: fakeHome,
@@ -1224,6 +1231,8 @@ func TestDefaultModelPersistsAcrossRestartsAndResumes(t *testing.T) {
 					b, _ := json.Marshal(v)
 					_, _ = serverOutW.Write(append(b, '\n'))
 				}
+				cur := ui.SeedConfigCatalog()
+				cur.ApplyModelSelection("claude-sonnet-5-5", "low")
 				for {
 					line, err := rd.ReadBytes('\n')
 					if err != nil {
@@ -1233,19 +1242,42 @@ func TestDefaultModelPersistsAcrossRestartsAndResumes(t *testing.T) {
 					_ = json.Unmarshal(line, &msg)
 					method, _ := msg["method"].(string)
 					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
 					switch method {
 					case "initialize":
 						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
 					case "session/load":
-						seed := ui.SeedConfigCatalog()
-						seed.ApplyModelSelection("claude-sonnet-5-5", "low")
 						send(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      id,
 							"result": map[string]any{
 								"sessionId":     "old-sonnet-sess",
-								"configOptions": seed.Options,
+								"configOptions": cur.Options,
 							},
+						})
+					case "session/set_config_option":
+						cid, _ := params["configId"].(string)
+						val, _ := params["value"].(string)
+						switch cid {
+						case "model":
+							cur.ApplyModelSelection(val, cur.PreferredEffort)
+						case "thought_level":
+							for i := range cur.Options {
+								if cur.Options[i].ID == "thought_level" {
+									cur.Options[i].CurrentValue = val
+								}
+							}
+						case "mode":
+							for i := range cur.Options {
+								if cur.Options[i].ID == "mode" {
+									cur.Options[i].CurrentValue = val
+								}
+							}
+						}
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"configOptions": cur.Options},
 						})
 					}
 				}
@@ -1256,10 +1288,14 @@ func TestDefaultModelPersistsAcrossRestartsAndResumes(t *testing.T) {
 	app3.SubmitPrompt("/resume old-sonnet-sess")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Dock: app3.SnapshotView().Dock}, 120), "Sonnet") {
+		if app3.SessionID() == "old-sonnet-sess" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	bar3 := tern.Plain(tern.View{Dock: app3.SnapshotView().Dock}, 120)
+	if !strings.Contains(bar3, "Neon") || !strings.Contains(bar3, "xhigh") {
+		t.Fatalf("expected resumed session to keep user's configured Neon + xhigh, got:\n%s", bar3)
 	}
 	app3.Shutdown()
 
@@ -1933,6 +1969,9 @@ func TestGrillMeElicitationSchemaAndTranscriptSummaryCard(t *testing.T) {
 	if strings.Contains(layerText, "1 / 1") {
 		t.Fatalf("expected single-question prompt to omit redundant 1 / 1 counter, got:\n%s", layerText)
 	}
+	if app.SnapshotView().Layer.Node().Props["foot"] != nil {
+		t.Fatalf("expected native ui.Questions overlay NOT to attach a duplicate Overlay.Foot bar, got props: %#v", app.SnapshotView().Layer.Node().Props)
+	}
 
 	// Pick option 2 ("Compact rows") and submit with Enter.
 	_ = app.HandleKey(tern.Key{Name: "2", Text: "2"})
@@ -2407,4 +2446,167 @@ func TestToolTimingExcludesPendingQueueApprovalAndReplay(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for replayed session tool")
+}
+
+func TestSettingsJsonBeatsNewerStaleCatalogAndSlashNewRestoresDefaults(t *testing.T) {
+	fakeHome := t.TempDir()
+	ws := t.TempDir()
+	cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Native `agy` stores Carbon (High) and omits `"agentMode"` when set to Auto.
+	settingsPath := filepath.Join(cfgDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{\n  \"model\": \"Gemini 4 Carbon (High)\"\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Set settings.json mtime in the past, then write a newer stale catalog cache
+	// claiming Neon (High) + Default mode to simulate background catalog flushes.
+	past := time.Now().Add(-10 * time.Minute)
+	_ = os.Chtimes(settingsPath, past, past)
+
+	staleCat := ui.SeedConfigCatalog()
+	staleCat.PreferredModel = "gemini-4-neon"
+	staleCat.PreferredEffort = "high"
+	staleCat.PreferredMode = "default"
+	staleCat.ApplyModelSelection("gemini-4-neon", "high")
+	ui.SaveCachedCatalogForHome(fakeHome, staleCat)
+
+	setCalls := make(chan [2]string, 8)
+	app := ui.NewApp(context.Background(), ui.Options{
+		Cwd:     ws,
+		HomeDir: fakeHome,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				curOpts := ui.SeedConfigCatalog()
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/load":
+						curOpts = ui.SeedConfigCatalog()
+						curOpts.ApplyModelSelection("gemini-4-neon", "high")
+						for i := range curOpts.Options {
+							if curOpts.Options[i].ID == "mode" {
+								curOpts.Options[i].CurrentValue = "default"
+							}
+						}
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+							"configOptions": curOpts.Options,
+						}})
+					case "session/new":
+						curOpts = ui.SeedConfigCatalog()
+						curOpts.ApplyModelSelection("gemini-4-neon", "high")
+						for i := range curOpts.Options {
+							if curOpts.Options[i].ID == "mode" {
+								curOpts.Options[i].CurrentValue = "default"
+							}
+						}
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+							"sessionId":     "fresh-carbon-sess",
+							"configOptions": curOpts.Options,
+						}})
+					case "session/set_config_option":
+						cid, _ := params["configId"].(string)
+						val, _ := params["value"].(string)
+						setCalls <- [2]string{cid, val}
+						switch cid {
+						case "model":
+							curOpts.ApplyModelSelection(val, "high")
+						default:
+							for i := range curOpts.Options {
+								if curOpts.Options[i].ID == cid {
+									curOpts.Options[i].CurrentValue = val
+								}
+							}
+						}
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+							"configOptions": curOpts.Options,
+						}})
+					case "session/prompt":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	// 1. Fresh launch MUST show Carbon + high + Auto (never Neon or Default).
+	full0 := tern.Plain(app.SnapshotView(), 120)
+	if !strings.Contains(full0, "Carbon") || !strings.Contains(full0, "high") || !strings.Contains(full0, "Auto") || strings.Contains(full0, "Default") || strings.Contains(full0, "Neon") {
+		t.Fatalf("expected Carbon + high + Auto from settings.json despite newer catalog cache, got:\n%s", full0)
+	}
+
+	// 2. Resuming an old Neon session MUST also synchronize Carbon + high + Auto
+	//    onto the resumed session (never reverting back to Neon), and `/new` keeps it too!
+	app.SubmitPrompt("/resume old-neon-sess")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.SessionID() == "old-neon-sess" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	dockResumed := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	if !strings.Contains(dockResumed, "Carbon") || !strings.Contains(dockResumed, "high") || strings.Contains(dockResumed, "Neon") {
+		t.Fatalf("expected resumed session to stay on Carbon + high instead of reverting to Neon, got:\n%s", dockResumed)
+	}
+	for len(setCalls) > 0 {
+		<-setCalls
+	}
+
+	app.SubmitPrompt("/new")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.SessionID() == "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	fullAfterNew := tern.Plain(app.SnapshotView(), 120)
+	if !strings.Contains(fullAfterNew, "Carbon") || !strings.Contains(fullAfterNew, "high") || !strings.Contains(fullAfterNew, "Auto") || strings.Contains(fullAfterNew, "Default") || strings.Contains(fullAfterNew, "Neon") {
+		t.Fatalf("expected /new after /resume to restore Carbon + high + Auto defaults, got:\n%s", fullAfterNew)
+	}
+
+	app.SubmitPrompt("hello fresh session")
+	deadline = time.Now().Add(2 * time.Second)
+	sawCarbon := false
+	sawAuto := false
+	for time.Now().Before(deadline) && (!sawCarbon || !sawAuto) {
+		select {
+		case kv := <-setCalls:
+			if kv[0] == "model" && kv[1] == "gemini-4-carbon" {
+				sawCarbon = true
+			}
+			if kv[0] == "mode" && kv[1] == "auto" {
+				sawAuto = true
+			}
+		default:
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if !sawCarbon || !sawAuto {
+		t.Fatalf("expected new session to sync model=gemini-4-carbon (%v) and mode=auto (%v)", sawCarbon, sawAuto)
+	}
 }

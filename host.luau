@@ -13,12 +13,21 @@ local SHIM_DIR = tern.plugin.data .. "/shims"
 local TAGY_EXE = BIN_DIR .. "/tagy" .. EXE_SUFFIX
 local TMP_BUILD_EXE = BIN_DIR .. "/tagy.next" .. EXE_SUFFIX
 local SHIM_AGY_EXE = SHIM_DIR .. "/agy" .. EXE_SUFFIX
+local INSTALL_CMD_FILE = BIN_DIR .. "/install-tagy.cmd"
 local STAMP_FILE = BIN_DIR .. "/build-stamp.txt"
+
+local function fileExistsSafe(p: string): boolean
+	if IS_IOS then
+		return false
+	end
+	local ok, exists = pcall(tern.fs.exists, p)
+	return ok and exists == true
+end
 
 local building = false
 local unloaded = false
-local cachedTagyPath: string? = nil
-local cachedShimReady = false
+local cachedTagyPath: string? = if fileExistsSafe(TAGY_EXE) then TAGY_EXE else nil
+local cachedShimReady = fileExistsSafe(SHIM_AGY_EXE)
 local cachedAgyPath: string? = nil
 local cachedAgyVersion: string? = nil
 local lastStatusState = "checking"
@@ -41,16 +50,49 @@ local function probeAgyVersionAsync(agyBin: string?)
 	end)
 end
 
+-- Ensures arbitrary process output (such as localized CP936/GBK error text from
+-- Windows `cmd.exe` or system tools) is strictly valid UTF-8 before handing it
+-- to Tern's Rust `WidgetView` / `tern.kv` bindings, which reject non-UTF-8 Lua
+-- byte strings with `a widget view's 'title' is a string`.
+local function sanitizeUtf8(raw: string?): string
+	if type(raw) ~= "string" or raw == "" then
+		return ""
+	end
+	local s = string.gsub(raw, "\r\n", "\n")
+	s = string.gsub(s, "\r", "\n")
+	if utf8.len(s) ~= nil then
+		return s
+	end
+	local out: { string } = {}
+	local idx = 1
+	local n = #s
+	while idx <= n do
+		local okLen, invalidPos = utf8.len(s, idx, n)
+		if okLen ~= nil then
+			table.insert(out, string.sub(s, idx, n))
+			break
+		end
+		local badAt = if type(invalidPos) == "number" and invalidPos >= idx then invalidPos else idx
+		if badAt > idx then
+			table.insert(out, string.sub(s, idx, badAt - 1))
+		end
+		table.insert(out, "?")
+		idx = badAt + 1
+	end
+	return table.concat(out, "")
+end
+
 local function setBuildState(state: string, binPath: string?, agyPath: string?, detail: string?)
+	local cleanDetail = sanitizeUtf8(detail)
 	lastStatusState = state
-	lastStatusDetail = detail or ""
+	lastStatusDetail = cleanDetail
 	cachedTagyPath = binPath
 	cachedAgyPath = agyPath
 	pcall(tern.kv.set, "build_state", {
 		state = state,
 		bin = binPath or "",
 		agy = agyPath or "",
-		detail = detail or "",
+		detail = cleanDetail,
 		updated_ms = math.floor(tern.now()),
 	})
 	pcall(tern.chrome.refresh)
@@ -329,7 +371,9 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 				end
 				if res.status ~= 0 then
 					building = false
-					local combined = if res.stderr ~= "" then res.stderr else res.stdout
+					local stderr = sanitizeUtf8(res.stderr)
+					local stdout = sanitizeUtf8(res.stdout)
+					local combined = if stderr ~= "" then stderr else stdout
 					tern.log.error("tagy build failed:\n" .. combined)
 					setBuildState("error", nil, agyPath, summarizeBuildFailure(combined))
 					return
@@ -341,22 +385,46 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 				end
 
 				-- Atomically install both `bin/tagy` and `shims/agy` from the single build output,
-				-- renaming any running `.exe` aside on Windows so live sessions never block updates.
+				-- renaming any running `.exe` aside to a timestamped `.old.<ms>` path via an env-driven
+				-- batch file on Windows so live sessions and MSVCRT quote escaping never block updates.
 				local installArgv: { string }
+				local installEnv: { [string]: string } = {}
 				if IS_WINDOWS then
+					local winScript = string.gsub(INSTALL_CMD_FILE, "/", "\\")
+					local stampSuffix = tostring(math.floor(tern.now()))
+					local winBinDir = string.gsub(BIN_DIR, "/", "\\")
+					local winShimDir = string.gsub(SHIM_DIR, "/", "\\")
 					local winTagy = string.gsub(TAGY_EXE, "/", "\\")
 					local winShim = string.gsub(SHIM_AGY_EXE, "/", "\\")
 					local winTmp = string.gsub(TMP_BUILD_EXE, "/", "\\")
-					local script = string.format(
-						'del /f /q "%s.old" "%s.old" >nul 2>nul & (if exist "%s" move /y "%s" "%s.old" >nul 2>nul) & (if exist "%s" move /y "%s" "%s.old" >nul 2>nul) & copy /y "%s" "%s" >nul && move /y "%s" "%s" >nul && (del /f /q "%s.old" "%s.old" >nul 2>nul & exit /b 0)',
-						winTagy, winShim,
-						winTagy, winTagy, winTagy,
-						winShim, winShim, winShim,
-						winTmp, winTagy,
-						winTmp, winShim,
-						winTagy, winShim
-					)
-					installArgv = { "cmd.exe", "/d", "/c", script }
+					local batchBody = table.concat({
+						"@echo off",
+						"chcp 65001 >nul",
+						'del /f /q "%TAGY_BIN_DIR%\\*.old*" "%TAGY_SHIM_DIR%\\*.old*" >nul 2>nul',
+						'if exist "%TAGY_DST%" move /y "%TAGY_DST%" "%TAGY_OLD_DST%" >nul',
+						'if exist "%TAGY_SHIM%" move /y "%TAGY_SHIM%" "%TAGY_OLD_SHIM%" >nul',
+						'copy /y "%TAGY_TMP%" "%TAGY_DST%" >nul || exit /b 1',
+						'move /y "%TAGY_TMP%" "%TAGY_SHIM%" >nul || exit /b 1',
+						'del /f /q "%TAGY_OLD_DST%" "%TAGY_OLD_SHIM%" >nul 2>nul',
+						"exit /b 0",
+						"",
+					}, "\r\n")
+					local okWriteScript, writeScriptErr = pcall(tern.fs.write, INSTALL_CMD_FILE, batchBody)
+					if not okWriteScript then
+						building = false
+						setBuildState("error", TAGY_EXE, agyPath, "Failed to write installer script: " .. tostring(writeScriptErr))
+						return
+					end
+					installEnv = {
+						TAGY_BIN_DIR = winBinDir,
+						TAGY_SHIM_DIR = winShimDir,
+						TAGY_TMP = winTmp,
+						TAGY_DST = winTagy,
+						TAGY_SHIM = winShim,
+						TAGY_OLD_DST = winTagy .. ".old." .. stampSuffix,
+						TAGY_OLD_SHIM = winShim .. ".old." .. stampSuffix,
+					}
+					installArgv = { "cmd.exe", "/d", "/c", winScript }
 				else
 					installArgv = { "/bin/sh", "-c", 'cp -f "$1" "$2" && mv -f "$1" "$3"', "sh", TMP_BUILD_EXE, TAGY_EXE, SHIM_AGY_EXE }
 				end
@@ -366,6 +434,7 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 						installArgv,
 						{
 							cwd = tern.plugin.dir,
+							env = installEnv,
 							timeout_ms = 15000,
 						},
 						function(instRes: ProcessResult)
@@ -374,7 +443,9 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 								return
 							end
 							if instRes.status ~= 0 or tern.fs.exists(TMP_BUILD_EXE) or not tern.fs.exists(TAGY_EXE) then
-								local detail = if instRes.stderr ~= "" then instRes.stderr else instRes.stdout
+								local stderr = sanitizeUtf8(instRes.stderr)
+								local stdout = sanitizeUtf8(instRes.stdout)
+								local detail = if stderr ~= "" then stderr else stdout
 								tern.log.error("tagy install failed (exit " .. tostring(instRes.status) .. "):\n" .. detail)
 								setBuildState("error", TAGY_EXE, agyPath, "Failed to install rebuilt binary: " .. summarizeBuildFailure(detail))
 								return
@@ -409,19 +480,22 @@ tern.chrome.widget("status", {
 	description = "Shows background build status of the tagy frontend binary",
 	icon = "sparkle",
 	render = function(_pane: StatusPaneInfo?): WidgetView?
+		local cleanTitle = sanitizeUtf8(lastStatusDetail)
+		local tooltip: string? = if cleanTitle ~= "" then cleanTitle else nil
 		if lastStatusState == "building" then
 			return {
 				text = "Building tagy…",
 				icon = "sparkle",
 				tone = "accent",
-				title = lastStatusDetail,
+				title = tooltip,
 			}
 		elseif lastStatusState == "error" then
 			return {
 				text = "tagy build failed",
 				icon = "x-circle",
 				tone = "error",
-				title = lastStatusDetail,
+				title = tooltip,
+				command = "plugin.agy.rebuild",
 			}
 		end
 		return nil
@@ -445,11 +519,30 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 		spec.env["TAGY_AGY_VERSION"] = cachedAgyVersion
 	end
 	if cachedShimReady and tern.getenv("TAGY_NO_SHIM") ~= "1" then
-		local basePath = tern.getenv("PATH") or tern.getenv("Path") or ""
+		local shimEntry = if IS_WINDOWS then string.gsub(SHIM_DIR, "/", "\\") else SHIM_DIR
+		local binEntry = if IS_WINDOWS then string.gsub(BIN_DIR, "/", "\\") else BIN_DIR
+		local pathKey = if IS_WINDOWS then "Path" else "PATH"
+		local basePath = ""
+		for k, v in spec.env do
+			if string.lower(k) == "path" then
+				if basePath == "" and v ~= "" then
+					basePath = v
+				end
+				spec.env[k] = nil
+			end
+		end
+		if basePath == "" then
+			basePath = tern.getenv("PATH") or tern.getenv("Path") or ""
+		end
+		local prefix = shimEntry .. PATH_SEP .. binEntry
 		if basePath ~= "" then
-			spec.env["PATH"] = SHIM_DIR .. PATH_SEP .. BIN_DIR .. PATH_SEP .. basePath
+			if string.sub(string.lower(basePath), 1, #prefix) == string.lower(prefix) then
+				spec.env[pathKey] = basePath
+			else
+				spec.env[pathKey] = prefix .. PATH_SEP .. basePath
+			end
 		else
-			spec.env["PATH"] = SHIM_DIR .. PATH_SEP .. BIN_DIR
+			spec.env[pathKey] = prefix
 		end
 	end
 

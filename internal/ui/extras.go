@@ -251,13 +251,7 @@ func (a *App) HandleClipboardPaste(preferImage bool) {
 		return
 	}
 
-	// 1. Copied files from Explorer / Finder / desktop chat apps (`CF_HDROP`).
-	if len(payload.Files) > 0 {
-		a.applyPastedFiles(payload.Files, preferImage)
-		return
-	}
-
-	// 2. Plain text (`Ctrl+V` when clipboard holds text).
+	// 1. Plain text (`Ctrl+V` when clipboard holds text).
 	if !preferImage && payload.Text != "" {
 		a.mu.Lock()
 		if time.Since(a.lastNativeEdit) < 60*time.Millisecond {
@@ -268,6 +262,12 @@ func (a *App) HandleClipboardPaste(preferImage bool) {
 		a.refreshCompletionLocked(false)
 		a.mu.Unlock()
 		a.requestRedraw()
+		return
+	}
+
+	// 2. Copied files from Explorer / Finder / desktop chat apps (`CF_HDROP`).
+	if len(payload.Files) > 0 {
+		a.applyPastedFiles(payload.Files, preferImage)
 		return
 	}
 

@@ -536,6 +536,16 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 		}
 		return false, false
 
+	case k.Name == "paste" && q.AllowOther && k.Text != "":
+		q.CursorIdx = len(q.Options)
+		q.EditingOther = true
+		q.OtherText += strings.ReplaceAll(k.Text, "\n", " ")
+		q.Skipped = false
+		if !q.Multi {
+			q.Selected = nil
+		}
+		return false, false
+
 	case k.Is("enter"):
 		if !q.Multi && len(q.Selected) == 0 && strings.TrimSpace(q.OtherText) == "" && q.CursorIdx >= 0 && q.CursorIdx < len(q.Options) {
 			q.Selected = []string{q.Options[q.CursorIdx].Value}
@@ -673,15 +683,15 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 		title = "Clarifying Questions"
 	}
 
+	supportsQuestionsKind := a.session == nil || a.session.Caps().HasKind("questions")
+
 	var metaRich ui.Rich
-	if len(es.Questions) > 1 {
+	if !supportsQuestionsKind && len(es.Questions) > 1 {
 		metaRich = ui.Spans(ui.Span{
 			T: fmt.Sprintf("%d / %d", min(es.Step+1, len(es.Questions)), len(es.Questions)),
 			S: "dim mono",
 		})
 	}
-
-	supportsQuestionsKind := a.session == nil || a.session.Caps().HasKind("questions")
 
 	var body []tern.Element
 	if intro := strings.TrimSpace(es.Req.Message); intro != "" && len(es.Questions) > 1 {
@@ -692,11 +702,40 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 		})
 	}
 
+	cancelBtn := ui.Button{
+		Common: ui.Common{
+			Key: "cancel",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.resolveElicitationLocked(false)
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    "Cancel",
+		Keys:    []string{"esc"},
+		Variant: ui.ButtonQuiet,
+		Size:    ui.SizeSM,
+	}
+
 	if supportsQuestionsKind {
 		body = append(body, a.buildNativeQuestionsWidgetLocked(es))
-	} else {
-		body = append(body, a.buildFallbackQuestionCardsLocked(es))
+		// Native `ui.Questions` renders its own progress header, `1-9` key badges,
+		// custom answer input, and Back / Skip / Submit bar; avoid duplicating a
+		// second footer bar underneath it.
+		return ui.Overlay{
+			Common:   ui.Common{Key: "elic", Role: "tagy.questions.modal", Tone: ui.ToneAccent},
+			Anchor:   ui.AnchorCenter,
+			Size:     ui.SizeLG,
+			Modal:    true,
+			Icon:     "sparkle",
+			Head:     ui.Spans(ui.Span{T: title, S: "strong"}),
+			End:      cancelBtn,
+			Children: body,
+		}
 	}
+
+	body = append(body, a.buildFallbackQuestionCardsLocked(es))
 
 	submitLabel := "Submit"
 	if es.Step+1 < len(es.Questions) {
@@ -735,21 +774,7 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 		})
 	}
 	footKids = append(footKids,
-		ui.Button{
-			Common: ui.Common{
-				Key: "cancel",
-				OnClick: func(*tern.Action) {
-					a.mu.Lock()
-					a.resolveElicitationLocked(false)
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-			},
-			Text:    "Cancel",
-			Keys:    []string{"esc"},
-			Variant: ui.ButtonQuiet,
-			Size:    ui.SizeSM,
-		},
+		cancelBtn,
 		ui.Button{
 			Common: ui.Common{
 				Key: "confirm",
@@ -813,6 +838,20 @@ func (a *App) buildNativeQuestionsWidgetLocked(es *elicitationSession) tern.Elem
 			otherChildren = append(otherChildren, ui.Input{
 				Common: ui.Common{
 					Key: q.Key + ".other",
+					OnFocus: func(ev *tern.Focus) {
+						a.mu.Lock()
+						for idx := range es.Questions {
+							if es.Questions[idx].Key == qKey {
+								es.Questions[idx].EditingOther = true
+								break
+							}
+						}
+						surf := a.surface
+						a.mu.Unlock()
+						if surf != nil {
+							_ = surf.Focus(ev.ID)
+						}
+					},
 					OnEdit: func(ev *tern.Edit) {
 						a.mu.Lock()
 						for idx := range es.Questions {
@@ -929,7 +968,6 @@ func (a *App) buildNativeQuestionsWidgetLocked(es *elicitationSession) tern.Elem
 		Items:    items,
 		Step:     es.Step,
 		Answers:  answers,
-		Submit:   "Submit",
 		Children: otherChildren,
 	}
 }

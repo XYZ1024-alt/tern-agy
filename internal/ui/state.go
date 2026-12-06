@@ -289,69 +289,17 @@ func NewApp(parent context.Context, opts Options) *App {
 	initialVer := strings.TrimSpace(os.Getenv("TAGY_AGY_VERSION"))
 
 	var catalog ConfigCatalog
-	var catalogModTime time.Time
 	var fromDisk bool
 	var initialSkills []LocalSkillSpec
 	if opts.StartBackend == nil || opts.HomeDir != "" {
-		catalog, catalogModTime, fromDisk = LoadCachedOrSeedCatalogForHome(opts.HomeDir)
+		catalog, _, fromDisk = LoadCachedOrSeedCatalogForHome(opts.HomeDir)
 		initialSkills = DiscoverLocalSkills(opts.Cwd, opts.HomeDir)
 	} else {
 		catalog = SeedConfigCatalog()
 		initialSkills = DiscoverLocalSkills(opts.Cwd, opts.Cwd)
 	}
 
-	// Determine whether `~/.gemini/antigravity-cli/settings.json` was edited externally
-	// more recently than our catalog cache (or if we have no saved preference yet).
-	settingsNewer := localDefaults.HasModel &&
-		(catalog.PreferredModel == "" || (!catalogModTime.IsZero() && localDefaults.ModTime.After(catalogModTime.Add(2*time.Second))))
-
-	var desiredModel, desiredEffort string
-	switch {
-	case strings.TrimSpace(opts.InitialModel) != "":
-		desiredModel = strings.TrimSpace(opts.InitialModel)
-		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), catalog.PreferredEffort, localDefaults.Effort)
-	case settingsNewer:
-		desiredModel = localDefaults.ShortModel
-		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), localDefaults.Effort, catalog.PreferredEffort)
-	case catalog.PreferredModel != "":
-		desiredModel = catalog.PreferredModel
-		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), catalog.PreferredEffort, localDefaults.Effort)
-	default:
-		desiredModel = localDefaults.ShortModel
-		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), localDefaults.Effort)
-	}
-
-	modeSettingsNewer := localDefaults.HasMode &&
-		(catalog.PreferredMode == "" || (!catalogModTime.IsZero() && localDefaults.ModTime.After(catalogModTime.Add(2*time.Second))))
-	var modeVal string
-	switch {
-	case strings.TrimSpace(opts.InitialMode) != "":
-		modeVal = strings.TrimSpace(opts.InitialMode)
-	case modeSettingsNewer:
-		modeVal = localDefaults.Mode
-	default:
-		modeVal = firstNonEmptyStr(catalog.PreferredMode, localDefaults.Mode, "auto")
-	}
-
-	modelVal := desiredModel
-	if matchedModel := resolveConfigChoice(catalog.Options, "model", desiredModel); matchedModel != "" {
-		modelVal = matchedModel
-	} else if modelVal == "" {
-		if mOpt, ok := acp.FindConfig(catalog.Options, "model"); ok && mOpt.CurrentValue != "" {
-			modelVal = mOpt.CurrentValue
-		}
-	}
-
-	activeEffort := catalog.ApplyModelSelection(modelVal, desiredEffort)
-	if matchedMode := resolveConfigChoice(catalog.Options, "mode", modeVal); matchedMode != "" {
-		modeVal = matchedMode
-		for i := range catalog.Options {
-			if catalog.Options[i].ID == "mode" {
-				catalog.Options[i].CurrentValue = modeVal
-				break
-			}
-		}
-	}
+	modelVal, activeEffort, modeVal := applyAuthoritativeDefaults(opts, localDefaults, &catalog)
 
 	displayModel := firstNonEmptyStr(modelVal, "Auto")
 	welcomeModel := strings.TrimSpace(opts.InitialModel)
@@ -398,6 +346,73 @@ func NewApp(parent context.Context, opts Options) *App {
 	}
 	go a.probeGitBranchAsync()
 	return a
+}
+
+// applyAuthoritativeDefaults resolves the active default model, thinking level,
+// and agent mode using `~/.gemini/antigravity-cli/settings.json` as the single
+// source of truth whenever present (falling back to the cached catalog only when
+// `settings.json` does not exist or omits `"model"`). This prevents background
+// catalog cache rewrites from clobbering model/mode changes made in native `agy`.
+func applyAuthoritativeDefaults(opts Options, localDefaults LocalAgyDefaults, catalog *ConfigCatalog) (modelVal, activeEffort, modeVal string) {
+	var desiredModel, desiredEffort string
+	switch {
+	case strings.TrimSpace(opts.InitialModel) != "":
+		desiredModel = strings.TrimSpace(opts.InitialModel)
+		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), catalog.PreferredEffort, localDefaults.Effort)
+	case localDefaults.HasModel:
+		desiredModel = localDefaults.ShortModel
+		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), localDefaults.Effort)
+		if desiredEffort == "" && strings.EqualFold(resolveConfigChoice(catalog.Options, "model", localDefaults.ShortModel), catalog.PreferredModel) {
+			desiredEffort = catalog.PreferredEffort
+		}
+	case catalog.PreferredModel != "":
+		desiredModel = catalog.PreferredModel
+		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), catalog.PreferredEffort, localDefaults.Effort)
+	default:
+		desiredModel = localDefaults.ShortModel
+		desiredEffort = firstNonEmptyStr(strings.TrimSpace(opts.InitialEffort), localDefaults.Effort)
+	}
+
+	switch {
+	case strings.TrimSpace(opts.InitialMode) != "":
+		modeVal = strings.TrimSpace(opts.InitialMode)
+	case localDefaults.Exists:
+		// Native `agy` omits `"agentMode"` when set to `"auto"` and writes `""`
+		// when set to `"default"`. Whenever `settings.json` exists, `localDefaults.Mode`
+		// reflects the exact mode configured by the user.
+		modeVal = firstNonEmptyStr(localDefaults.Mode, "auto")
+	default:
+		modeVal = firstNonEmptyStr(catalog.PreferredMode, localDefaults.Mode, "auto")
+	}
+
+	modelVal = desiredModel
+	if matchedModel := resolveConfigChoice(catalog.Options, "model", desiredModel); matchedModel != "" {
+		modelVal = matchedModel
+	} else if modelVal == "" {
+		if mOpt, ok := acp.FindConfig(catalog.Options, "model"); ok && mOpt.CurrentValue != "" {
+			modelVal = mOpt.CurrentValue
+		}
+	}
+
+	activeEffort = catalog.ApplyModelSelection(modelVal, desiredEffort)
+	if matchedMode := resolveConfigChoice(catalog.Options, "mode", modeVal); matchedMode != "" {
+		modeVal = matchedMode
+		for i := range catalog.Options {
+			if catalog.Options[i].ID == "mode" {
+				catalog.Options[i].CurrentValue = modeVal
+				break
+			}
+		}
+	}
+
+	if localDefaults.HasModel {
+		catalog.PreferredModel = modelVal
+		catalog.PreferredEffort = activeEffort
+	}
+	if localDefaults.Exists {
+		catalog.PreferredMode = modeVal
+	}
+	return modelVal, activeEffort, modeVal
 }
 
 type osDiscard struct{}
@@ -732,29 +747,7 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	}
 	a.mu.Unlock()
 
-	// Synchronize the user's selected model, per-model reasoning level, and agent
-	// mode onto the new ACP session BEFORE exposing `serverOpts` to the UI so the
-	// model pill never flickers or reverts to a stale backend default.
-	curModel := ""
-	if m, ok := acp.FindConfig(serverOpts, "model"); ok {
-		curModel = m.CurrentValue
-	} else {
-		curModel = st.Models.CurrentModelID
-	}
-	if targetModel := resolveConfigChoice(serverOpts, "model", wantModel); targetModel != "" && targetModel != curModel {
-		if updated, setErr := cl.SetConfigOption(ctx, sid, "model", targetModel); setErr == nil && len(updated) > 0 {
-			serverOpts = updated
-		}
-	}
-
-	if tl, hasTL := acp.FindConfig(serverOpts, "thought_level"); hasTL && wantEffort != "" {
-		if targetEffort := resolveConfigChoice(serverOpts, "thought_level", wantEffort); targetEffort != "" && targetEffort != tl.CurrentValue {
-			if updated, setErr := cl.SetConfigOption(ctx, sid, "thought_level", targetEffort); setErr == nil && len(updated) > 0 {
-				serverOpts = updated
-			}
-		}
-	}
-	serverOpts = a.syncSessionModeOptions(ctx, cl, sid, serverOpts, wantMode)
+	serverOpts = a.syncSessionConfigOptions(ctx, cl, sid, serverOpts, st.Models.CurrentModelID, wantModel, wantEffort, wantMode)
 	// Drain any stale `config_option_update` / `current_mode_update` frames queued
 	// during `session/new` or earlier `SetConfigOption` calls while `creatingSession`
 	// is still true so they cannot revert the synchronized mode back to `"default"`.
@@ -771,34 +764,57 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	return cl, sid, nil
 }
 
-func (a *App) syncSessionModeOptions(ctx context.Context, cl *acp.Client, sid string, serverOpts []acp.ConfigOption, wantMode string) []acp.ConfigOption {
-	wantMode = strings.TrimSpace(wantMode)
-	if cl == nil || sid == "" || wantMode == "" {
+func (a *App) syncSessionConfigOptions(ctx context.Context, cl *acp.Client, sid string, serverOpts []acp.ConfigOption, fallbackModelID, wantModel, wantEffort, wantMode string) []acp.ConfigOption {
+	if cl == nil || sid == "" {
 		return serverOpts
 	}
-	if md, hasMode := acp.FindConfig(serverOpts, "mode"); hasMode {
-		if targetMode := resolveConfigChoice(serverOpts, "mode", wantMode); targetMode != "" && targetMode != md.CurrentValue {
-			if updated, setErr := cl.SetConfigOption(ctx, sid, "mode", targetMode); setErr == nil && len(updated) > 0 {
-				return updated
+	if strings.TrimSpace(wantModel) != "" {
+		curModel := fallbackModelID
+		if m, ok := acp.FindConfig(serverOpts, "model"); ok {
+			curModel = m.CurrentValue
+		}
+		if targetModel := resolveConfigChoice(serverOpts, "model", wantModel); targetModel != "" && targetModel != curModel {
+			if updated, setErr := cl.SetConfigOption(ctx, sid, "model", targetModel); setErr == nil && len(updated) > 0 {
+				serverOpts = updated
+			}
+		}
+		if tl, hasTL := acp.FindConfig(serverOpts, "thought_level"); hasTL && strings.TrimSpace(wantEffort) != "" {
+			if targetEffort := resolveConfigChoice(serverOpts, "thought_level", wantEffort); targetEffort != "" && targetEffort != tl.CurrentValue {
+				if updated, setErr := cl.SetConfigOption(ctx, sid, "thought_level", targetEffort); setErr == nil && len(updated) > 0 {
+					serverOpts = updated
+				}
+			}
+		}
+	}
+	wantMode = strings.TrimSpace(wantMode)
+	if wantMode != "" {
+		if md, hasMode := acp.FindConfig(serverOpts, "mode"); hasMode {
+			if targetMode := resolveConfigChoice(serverOpts, "mode", wantMode); targetMode != "" && targetMode != md.CurrentValue {
+				if updated, setErr := cl.SetConfigOption(ctx, sid, "mode", targetMode); setErr == nil && len(updated) > 0 {
+					serverOpts = updated
+				}
 			}
 		}
 	}
 	return serverOpts
 }
 
-func (a *App) syncSessionModeOnState(ctx context.Context, cl *acp.Client, st *acp.SessionState, wantMode string) {
-	wantMode = strings.TrimSpace(wantMode)
-	if cl == nil || st == nil || st.SessionID == "" || wantMode == "" {
+func (a *App) syncSessionPreferencesOnState(ctx context.Context, cl *acp.Client, st *acp.SessionState, wantModel, wantEffort, wantMode string) {
+	if cl == nil || st == nil || st.SessionID == "" {
 		return
 	}
 	if len(st.ConfigOptions) > 0 {
-		st.ConfigOptions = a.syncSessionModeOptions(ctx, cl, st.SessionID, st.ConfigOptions, wantMode)
+		st.ConfigOptions = a.syncSessionConfigOptions(ctx, cl, st.SessionID, st.ConfigOptions, st.Models.CurrentModelID, wantModel, wantEffort, wantMode)
+		if m, ok := acp.FindConfig(st.ConfigOptions, "model"); ok && m.CurrentValue != "" {
+			st.Models.CurrentModelID = m.CurrentValue
+		}
 		if md, ok := acp.FindConfig(st.ConfigOptions, "mode"); ok && md.CurrentValue != "" {
 			st.Modes.CurrentModeID = md.CurrentValue
 		}
 		return
 	}
-	if st.Modes.CurrentModeID != "" && !strings.EqualFold(st.Modes.CurrentModeID, wantMode) {
+	wantMode = strings.TrimSpace(wantMode)
+	if wantMode != "" && st.Modes.CurrentModeID != "" && !strings.EqualFold(st.Modes.CurrentModeID, wantMode) {
 		if updated, setErr := cl.SetConfigOption(ctx, st.SessionID, "mode", wantMode); setErr == nil {
 			if len(updated) > 0 {
 				st.ConfigOptions = updated
@@ -851,6 +867,12 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 		return err
 	}
 	a.mu.Lock()
+	wantModel := a.catalog.PreferredModel
+	wantEffort := a.catalog.PreferredEffort
+	if wantModel == "" && strings.TrimSpace(a.opts.InitialModel) != "" {
+		wantModel = a.modelValue
+		wantEffort = a.effortValue
+	}
 	wantMode := a.modeValue
 	a.turns = nil
 	a.toolIndex = make(map[string]*TurnItem)
@@ -867,9 +889,10 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 
 	st, err := cl.LoadSession(ctx, targetSessionID, a.cwd)
 	if err == nil && st != nil {
-		// `agy acp` resets newly loaded sessions to `"default"` mode; re-apply the
-		// user's active execution mode so resuming a conversation keeps their mode.
-		a.syncSessionModeOnState(ctx, cl, st, wantMode)
+		// `agy acp` re-initializes loaded sessions with its backend default model
+		// and `"default"` mode; re-apply the user's configured model, thinking level,
+		// and execution mode so `--continue` and `/resume` never revert settings.json.
+		a.syncSessionPreferencesOnState(ctx, cl, st, wantModel, wantEffort, wantMode)
 	}
 	cl.FlushNotifications(ctx)
 	a.mu.Lock()
@@ -2842,6 +2865,24 @@ func (a *App) ResetToNewSession() {
 	a.localCmdCancel = nil
 	a.running = false
 	a.lastAct = Activity{State: "idle"}
+	if a.opts.StartBackend == nil || a.opts.HomeDir != "" {
+		defs := ReadLocalAgyDefaults(a.opts.HomeDir)
+		applyAuthoritativeDefaults(Options{HomeDir: a.opts.HomeDir}, defs, &a.catalog)
+		a.syncStateFromCatalogLocked()
+	} else if a.catalog.PreferredModel != "" || a.catalog.PreferredMode != "" {
+		if a.catalog.PreferredModel != "" {
+			a.catalog.ApplyModelSelection(a.catalog.PreferredModel, a.catalog.PreferredEffort)
+		}
+		if a.catalog.PreferredMode != "" {
+			for i := range a.catalog.Options {
+				if a.catalog.Options[i].ID == "mode" {
+					a.catalog.Options[i].CurrentValue = a.catalog.PreferredMode
+					break
+				}
+			}
+		}
+		a.syncStateFromCatalogLocked()
+	}
 	a.mu.Unlock()
 
 	if bangCancel != nil {
