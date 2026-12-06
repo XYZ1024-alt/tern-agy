@@ -60,6 +60,7 @@ func TestClientStreamingPermissionAndConfigRoundtrip(t *testing.T) {
 		updates     []acp.SessionUpdate
 		permReqs    []acp.PermissionRequest
 		elicReqs    []acp.ElicitationRequest
+		rawInitCaps map[string]any
 		rawNewParam map[string]any
 	)
 
@@ -134,6 +135,11 @@ func TestClientStreamingPermissionAndConfigRoundtrip(t *testing.T) {
 
 			switch method {
 			case "initialize":
+				initParams, _ := msg["params"].(map[string]any)
+				capsMap, _ := initParams["clientCapabilities"].(map[string]any)
+				mu.Lock()
+				rawInitCaps = capsMap
+				mu.Unlock()
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      id,
@@ -350,6 +356,17 @@ func TestClientStreamingPermissionAndConfigRoundtrip(t *testing.T) {
 	if initRes.AgentInfo.Version != "1.5.21" {
 		t.Fatalf("unexpected agent version: %s", initRes.AgentInfo.Version)
 	}
+	mu.Lock()
+	topElic, _ := rawInitCaps["elicitation"].(map[string]any)
+	metaCaps, _ := rawInitCaps["_meta"].(map[string]any)
+	metaElic, _ := metaCaps["elicitation"].(map[string]any)
+	mu.Unlock()
+	if topElic == nil || topElic["form"] == nil {
+		t.Fatalf("expected top-level clientCapabilities.elicitation.form, got %#v", rawInitCaps)
+	}
+	if metaElic == nil || metaElic["form"] == nil {
+		t.Fatalf("expected clientCapabilities._meta.elicitation.form for agy acp ask_question, got %#v", rawInitCaps)
+	}
 
 	sess, err := client.NewSession(ctx, wsDir)
 	if err != nil {
@@ -492,5 +509,38 @@ func TestParseSessionUpdateToolCallWithArrayContent(t *testing.T) {
 	}
 	if len(upd.ToolCall.Content) != 1 || upd.ToolCall.Content[0].Type != "diff" {
 		t.Fatalf("expected diff ToolContent preserved, got %+v", upd.ToolCall.Content)
+	}
+}
+
+func TestComputeDiffAndSnippetBaseLineRebasing(t *testing.T) {
+	var src strings.Builder
+	for i := 1; i <= 160; i++ {
+		if i == 146 {
+			src.WriteString("func targetHelper() string {\n")
+			src.WriteString("\treturn \"new-value\"\n")
+			src.WriteString("}\n")
+			i += 2
+			continue
+		}
+		fmt.Fprintf(&src, "// filler line %d\n", i)
+	}
+	fullDiskAfterEdit := src.String()
+	oldSnippet := "func targetHelper() string {\n\treturn \"old-value\"\n}\n"
+	newSnippet := "func targetHelper() string {\n\treturn \"new-value\"\n}\n"
+
+	base := acp.ResolveSnippetBaseLine(fullDiskAfterEdit, oldSnippet, newSnippet, 145)
+	if base != 146 {
+		t.Fatalf("ResolveSnippetBaseLine = %d, want 146", base)
+	}
+
+	res := acp.ComputeDiff("/repo/helper.go", oldSnippet, newSnippet, base)
+	if res.Added != 1 || res.Deleted != 1 {
+		t.Fatalf("ComputeDiff counts = +%d -%d, want +1 -1", res.Added, res.Deleted)
+	}
+	if len(res.Hunks) != 1 {
+		t.Fatalf("expected 1 hunk, got %d", len(res.Hunks))
+	}
+	if res.Hunks[0].OldStart != 146 || res.Hunks[0].NewStart != 146 {
+		t.Fatalf("expected hunk rebased onto line 146, got old=%d new=%d", res.Hunks[0].OldStart, res.Hunks[0].NewStart)
 	}
 }

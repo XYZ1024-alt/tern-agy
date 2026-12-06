@@ -12,12 +12,13 @@ import (
 	"image/png"
 	"math/bits"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
+
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 )
 
 const (
@@ -365,7 +366,7 @@ func fallbackPowerShellClipboardPNG(ctx context.Context) ([]byte, error) {
 	tmpPath := filepath.Join(os.TempDir(), "tern-agy-fallback-clip.png")
 	defer os.Remove(tmpPath)
 	psScript := `Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 2 }; $img.Save($args[0], [System.Drawing.Imaging.ImageFormat]::Png)`
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Sta", "-Command", psScript, tmpPath)
+	cmd := pathutil.BackgroundCommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Sta", "-Command", psScript, tmpPath)
 	if err := cmd.Run(); err != nil {
 		return nil, err
 	}

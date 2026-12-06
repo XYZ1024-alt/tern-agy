@@ -4,6 +4,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 const (
@@ -81,6 +83,107 @@ func (c *Composer) UTF16Len() int {
 // CursorUTF16 returns the caret position in UTF-16 code units as required by `ui.Editor`.
 func (c *Composer) CursorUTF16() int {
 	return len(utf16.Encode(c.text[:c.cursor]))
+}
+
+// Decor returns semantic UTF-16 highlight spans for leading `/commands`,
+// `!shell` invocations, and inline `@file` / `@worker` tokens inside `ui.Editor`.
+func (c *Composer) Decor() []ui.Decor {
+	n := len(c.text)
+	if n == 0 {
+		return nil
+	}
+
+	// Precompute cumulative UTF-16 offsets per rune index for O(1) span slicing.
+	offsets := make([]int, n+1)
+	for i, r := range c.text {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		offsets[i+1] = offsets[i] + w
+	}
+
+	var out []ui.Decor
+
+	// Skip leading horizontal spaces on first line.
+	firstNonSpace := 0
+	for firstNonSpace < n && (c.text[firstNonSpace] == ' ' || c.text[firstNonSpace] == '\t') {
+		firstNonSpace++
+	}
+
+	if firstNonSpace < n {
+		switch c.text[firstNonSpace] {
+		case '!':
+			lineEnd := firstNonSpace + 1
+			for lineEnd < n && c.text[lineEnd] != '\n' {
+				lineEnd++
+			}
+			out = append(out, ui.Decor{
+				From: offsets[firstNonSpace],
+				To:   offsets[firstNonSpace+1],
+				S:    "warning strong",
+			})
+			if lineEnd > firstNonSpace+1 {
+				out = append(out, ui.Decor{
+					From: offsets[firstNonSpace+1],
+					To:   offsets[lineEnd],
+					S:    "code",
+				})
+			}
+			return out
+
+		case '/':
+			cmdEnd := firstNonSpace + 1
+			for cmdEnd < n && !unicode.IsSpace(c.text[cmdEnd]) {
+				cmdEnd++
+			}
+			if cmdEnd > firstNonSpace+1 && !strings.ContainsRune(string(c.text[firstNonSpace+1:cmdEnd]), '/') {
+				// Also highlight `/swarm board` or `/skills reload` two-word commands.
+				if strings.EqualFold(string(c.text[firstNonSpace:cmdEnd]), "/swarm") && cmdEnd+6 <= n && strings.EqualFold(string(c.text[cmdEnd:cmdEnd+6]), " board") {
+					if cmdEnd+6 == n || unicode.IsSpace(c.text[cmdEnd+6]) {
+						cmdEnd += 6
+					}
+				}
+				out = append(out, ui.Decor{
+					From: offsets[firstNonSpace],
+					To:   offsets[cmdEnd],
+					S:    "accent strong",
+				})
+			}
+		}
+	}
+
+	// Scan inline `@file` / `@worker` tokens preceded by start-of-buffer or whitespace.
+	for i := 0; i < n; i++ {
+		if c.text[i] != '@' {
+			continue
+		}
+		if i > 0 && !unicode.IsSpace(c.text[i-1]) {
+			continue
+		}
+		end := i + 1
+		for end < n && !unicode.IsSpace(c.text[end]) {
+			end++
+		}
+		// Trim trailing punctuation from token decoration.
+		for end > i+1 && strings.ContainsRune(",.;:!?)'\"", c.text[end-1]) {
+			end--
+		}
+		if end > i+1 {
+			tokenBody := string(c.text[i+1 : end])
+			style := "info strong"
+			if strings.ContainsAny(tokenBody, "/\\.") {
+				style = "path accent"
+			}
+			out = append(out, ui.Decor{
+				From: offsets[i],
+				To:   offsets[end],
+				S:    style,
+			})
+			i = end - 1
+		}
+	}
+	return out
 }
 
 // ApplyNativeEdit applies a `tern.Edit` event whose offsets are in UTF-16 units.

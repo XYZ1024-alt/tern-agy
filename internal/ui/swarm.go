@@ -839,35 +839,64 @@ func (a *App) buildSwarmStatusBarLocked() []tern.Element {
 	)
 
 	if working > 0 {
-		toggleLabel := fmt.Sprintf("▸ %d workers", working)
+		toggleLabel := fmt.Sprintf("%d workers", working)
 		if working == 1 {
-			toggleLabel = "▸ 1 worker"
+			toggleLabel = "1 worker"
 		}
+		toggleIcon := ui.IconName("chevron-right")
 		if sw.WorkersExpanded {
-			toggleLabel = "▾ Collapse"
+			toggleIcon = "chevron-down"
 		}
-		rowKids = append(rowKids, ompButton("toggle_workers", toggleLabel, "", "", func() {
-			a.mu.Lock()
-			a.swarm.WorkersExpanded = !a.swarm.WorkersExpanded
-			a.mu.Unlock()
-			a.requestRedraw()
-		}))
+		rowKids = append(rowKids, ui.Button{
+			Common: ui.Common{
+				Key: "toggle_workers",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.swarm.WorkersExpanded = !a.swarm.WorkersExpanded
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+			},
+			Icon:    toggleIcon,
+			Text:    toggleLabel,
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonQuiet,
+			On:      sw.WorkersExpanded,
+		})
 	}
 
 	rowKids = append(rowKids,
-		ompButton("board", "Board", "alt+s", "accent", func() {
-			a.mu.Lock()
-			a.swarm.BoardOpen = true
-			a.mu.Unlock()
-			a.requestRedraw()
-		}),
-		ompButton("dismiss", "×", "", "", func() {
-			a.mu.Lock()
-			a.swarm.Hidden = true
-			a.swarm.WorkersExpanded = false
-			a.mu.Unlock()
-			a.requestRedraw()
-		}),
+		ui.Button{
+			Common: ui.Common{
+				Key: "board",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.swarm.BoardOpen = true
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+			},
+			Text:    "Board",
+			Keys:    []string{"alt", "s"},
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonDefault,
+		},
+		ui.Button{
+			Common: ui.Common{
+				Key:   "dismiss",
+				Title: "Hide swarm status (Alt+X)",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.swarm.Hidden = true
+					a.swarm.WorkersExpanded = false
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+			},
+			Icon:    "x",
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonQuiet,
+		},
 	)
 
 	headerRow := ui.Row{
@@ -949,39 +978,63 @@ func (a *App) buildSwarmBoardOverlayLocked() tern.Element {
 	}
 
 	postCount := len(sw.Posts)
-	headEnd := ui.Row{
-		Common: ui.Common{Key: "head_end"},
-		Align:  ui.AlignCenter,
-		Gap:    ui.GapSM,
-		Children: ui.Nodes(
-			ui.Badge{Common: ui.Common{Key: "live", Tone: liveTone}, Text: liveText},
-			ui.Badge{Common: ui.Common{Key: "cnt"}, Text: formatPostCount(postCount)},
-			ui.Tabs{
-				Common: ui.Common{
-					Key: "tabs",
-					OnSelect: func(ev *tern.Select) {
-						a.mu.Lock()
-						a.swarm.Tab = ev.Item
-						a.mu.Unlock()
-						a.requestRedraw()
-					},
-				},
-				Variant: ui.TabsSegmented,
-				Active:  firstNonEmptyStr(sw.Tab, "board"),
-				Items: []ui.Tab{
-					{ID: "board", Label: ui.T("Board")},
-					{ID: "overview", Label: ui.T("Overview")},
+	var headEndKids []tern.Element
+	if len(sw.Members) > 0 {
+		faces := make([]ui.Face, 0, len(sw.Members))
+		for _, m := range sw.Members {
+			if m.Killed {
+				continue
+			}
+			faces = append(faces, ui.Face{
+				Text:    strings.ToUpper(m.Name),
+				Seed:    m.Name,
+				Variant: ui.AvatarSquare,
+				Title:   fmt.Sprintf("@%s (%s)", m.Name, m.Status),
+			})
+		}
+		if len(faces) > 0 {
+			headEndKids = append(headEndKids, ui.Avatars{
+				Common: ui.Common{Key: "faces"},
+				Items:  faces,
+				Max:    5,
+				Size:   ui.SizeXS,
+			})
+		}
+	}
+	headEndKids = append(headEndKids,
+		ui.Badge{Common: ui.Common{Key: "live", Tone: liveTone}, Text: liveText},
+		ui.Badge{Common: ui.Common{Key: "cnt"}, Text: formatPostCount(postCount)},
+		ui.Tabs{
+			Common: ui.Common{
+				Key: "tabs",
+				OnSelect: func(ev *tern.Select) {
+					a.mu.Lock()
+					a.swarm.Tab = ev.Item
+					a.mu.Unlock()
+					a.requestRedraw()
 				},
 			},
-		),
+			Variant: ui.TabsSegmented,
+			Active:  firstNonEmptyStr(sw.Tab, "board"),
+			Items: []ui.Tab{
+				{ID: "board", Label: ui.T("Board")},
+				{ID: "overview", Label: ui.T("Overview")},
+			},
+		},
+	)
+	headEnd := ui.Row{
+		Common:   ui.Common{Key: "head_end"},
+		Align:    ui.AlignCenter,
+		Gap:      ui.GapSM,
+		Children: headEndKids,
 	}
 
 	var body []tern.Element
 	if len(sw.Members) == 0 && len(sw.Posts) == 0 {
 		body = append(body, ui.Empty{
 			CommonWithoutTitle: ui.CommonWithoutTitle{Key: "empty"},
-			Title:              ui.T("No active swarm in this conversation"),
-			Text:               ui.T("Run `/swarm <task>` in the prompt to coordinate parallel named workers and a verifier on a shared board."),
+			Title:              ui.T("No active swarm"),
+			Text:               ui.T("Run `/swarm <task>` to coordinate parallel workers on a shared board."),
 		})
 	} else if sw.Tab == "overview" {
 		body = append(body, a.buildSwarmOverviewTabLocked())
@@ -990,80 +1043,119 @@ func (a *App) buildSwarmBoardOverlayLocked() tern.Element {
 	}
 
 	var footKids []tern.Element
-	followLabel := "Follow: OFF"
-	followTone := ""
-	if sw.Follow {
-		followLabel = "Follow: ON"
-		followTone = "accent"
-	}
-	footKids = append(footKids, ompButton("follow", followLabel, "f", followTone, func() {
-		a.mu.Lock()
-		a.swarm.Follow = !a.swarm.Follow
-		if a.swarm.Follow {
-			a.swarm.PostSel = max(0, len(a.swarm.FilteredPosts())-1)
-		}
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	footKids = append(footKids, ui.Button{
+		Common: ui.Common{
+			Key: "follow",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.swarm.Follow = !a.swarm.Follow
+				if a.swarm.Follow {
+					a.swarm.PostSel = max(0, len(a.swarm.FilteredPosts())-1)
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    "Follow",
+		Keys:    []string{"f"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonDefault,
+		On:      sw.Follow,
+	})
 
-	filterLabel := "Filter Member"
-	filterTone := ""
+	filterLabel := "Filter"
 	if sw.FilterMember != "" {
-		filterLabel = "Filter: @" + sw.FilterMember + " ×"
-		filterTone = "warning"
+		filterLabel = "@" + sw.FilterMember + " ×"
 	}
-	footKids = append(footKids, ompButton("filter", filterLabel, "p", filterTone, func() {
-		a.mu.Lock()
-		if a.swarm.FilterMember != "" {
-			a.swarm.FilterMember = ""
-		} else if a.swarm.RosterSel >= 0 && a.swarm.RosterSel < len(a.swarm.Members) {
-			a.swarm.FilterMember = a.swarm.Members[a.swarm.RosterSel].Name
-		}
-		a.swarm.clampSelections()
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	footKids = append(footKids, ui.Button{
+		Common: ui.Common{
+			Key: "filter",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				if a.swarm.FilterMember != "" {
+					a.swarm.FilterMember = ""
+				} else if a.swarm.RosterSel >= 0 && a.swarm.RosterSel < len(a.swarm.Members) {
+					a.swarm.FilterMember = a.swarm.Members[a.swarm.RosterSel].Name
+				}
+				a.swarm.clampSelections()
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    filterLabel,
+		Keys:    []string{"p"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonDefault,
+		On:      sw.FilterMember != "",
+	})
 
-	zoomLabel := "Zoom Pane"
+	zoomLabel := "Zoom"
 	if sw.Zoomed {
-		zoomLabel = "Restore Split"
+		zoomLabel = "Split"
 	}
-	footKids = append(footKids, ompButton("zoom", zoomLabel, "z", "", func() {
-		a.mu.Lock()
-		a.swarm.Zoomed = !a.swarm.Zoomed
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	footKids = append(footKids, ui.Button{
+		Common: ui.Common{
+			Key: "zoom",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.swarm.Zoomed = !a.swarm.Zoomed
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    zoomLabel,
+		Keys:    []string{"z"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonQuiet,
+		On:      sw.Zoomed,
+	})
 
 	if nPerm := len(a.permQueue) + len(a.elicQueue); nPerm > 0 {
 		footKids = append(footKids, ui.Badge{
 			Common: ui.Common{Key: "ask_wait", Tone: ui.ToneWarning},
-			Text:   fmt.Sprintf("%d approval waiting (press q to respond)", nPerm),
+			Text:   fmt.Sprintf("%d waiting approval", nPerm),
 		})
 	}
 
 	footKids = append(footKids, ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}})
 	footKids = append(footKids, ui.Row{
 		Common: ui.Common{Key: "hints", Role: "omp.overlay.hints"},
-		Gap:    ui.GapXS,
+		Gap:    ui.GapSM,
 		Align:  ui.AlignCenter,
 		Children: ui.Nodes(
-			ui.Kbd{Common: ui.Common{Key: "kv"}, Keys: []string{"1/2"}},
-			ui.Text{Common: ui.Common{Key: "lv"}, Spans: []ui.Span{{T: "view · ", S: "muted"}}},
-			ui.Kbd{Common: ui.Common{Key: "kt"}, Keys: []string{"tab"}},
-			ui.Text{Common: ui.Common{Key: "lt"}, Spans: []ui.Span{{T: "pane · ", S: "muted"}}},
-			ui.Kbd{Common: ui.Common{Key: "kj"}, Keys: []string{"j/k"}},
-			ui.Text{Common: ui.Common{Key: "lj"}, Spans: []ui.Span{{T: "move · ", S: "muted"}}},
-			ui.Kbd{Common: ui.Common{Key: "ko"}, Keys: []string{"o"}},
-			ui.Text{Common: ui.Common{Key: "lo"}, Spans: []ui.Span{{T: "worker chat", S: "muted"}}},
+			ui.Row{Common: ui.Common{Key: "hv"}, Gap: ui.GapXS, Align: ui.AlignCenter, Children: ui.Nodes(
+				ui.Kbd{Common: ui.Common{Key: "kv"}, Keys: []string{"1/2"}},
+				ui.Text{Common: ui.Common{Key: "lv"}, Spans: []ui.Span{{T: "view", S: "muted"}}},
+			)},
+			ui.Row{Common: ui.Common{Key: "hp"}, Gap: ui.GapXS, Align: ui.AlignCenter, Children: ui.Nodes(
+				ui.Kbd{Common: ui.Common{Key: "kt"}, Keys: []string{"tab"}},
+				ui.Text{Common: ui.Common{Key: "lt"}, Spans: []ui.Span{{T: "pane", S: "muted"}}},
+			)},
+			ui.Row{Common: ui.Common{Key: "hm"}, Gap: ui.GapXS, Align: ui.AlignCenter, Children: ui.Nodes(
+				ui.Kbd{Common: ui.Common{Key: "kj"}, Keys: []string{"j/k"}},
+				ui.Text{Common: ui.Common{Key: "lj"}, Spans: []ui.Span{{T: "move", S: "muted"}}},
+			)},
+			ui.Row{Common: ui.Common{Key: "ho"}, Gap: ui.GapXS, Align: ui.AlignCenter, Children: ui.Nodes(
+				ui.Kbd{Common: ui.Common{Key: "ko"}, Keys: []string{"o"}},
+				ui.Text{Common: ui.Common{Key: "lo"}, Spans: []ui.Span{{T: "chat", S: "muted"}}},
+			)},
 		),
 	})
-	footKids = append(footKids, ompButton("close", "Close", "q", "", func() {
-		a.mu.Lock()
-		a.swarm.BoardOpen = false
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	footKids = append(footKids, ui.Button{
+		Common: ui.Common{
+			Key: "close",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.swarm.BoardOpen = false
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    "Close",
+		Keys:    []string{"q"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonQuiet,
+	})
 
 	return ui.Overlay{
 		Common:   ui.Common{Key: "swarm_board", Role: "tagy.swarm.modal"},
@@ -1121,7 +1213,8 @@ func (a *App) buildSwarmThreePaneBoardLocked() tern.Element {
 		Variant:  ui.SplitGutter,
 		Dir:      ui.SplitRow,
 		Sizes:    sizes,
-		H:        ui.Lines(28),
+		Min:      []ui.Extent{ui.Ch(24), ui.Ch(30), ui.Ch(36)},
+		H:        ui.Frac(1),
 		Children: ui.Nodes(rosterPane, postsPane, msgPane),
 	}
 }
@@ -1206,7 +1299,6 @@ func (a *App) buildSwarmRosterPaneLocked() tern.Element {
 					OnActivate: func(ev *tern.Activate) { pickMember(ev.Item, true) },
 				},
 				Selected: selectedID,
-				Max:      ui.MaxLines(24),
 				Empty:    ui.T("No members registered yet"),
 				Children: rows,
 			},
@@ -1285,7 +1377,6 @@ func (a *App) buildSwarmPostsPaneLocked() tern.Element {
 					OnActivate: func(ev *tern.Activate) { pickPost(ev.Item) },
 				},
 				Selected: selectedID,
-				Max:      ui.MaxLines(24),
 				Virtual:  len(rows) > 40,
 				Empty:    ui.T("No posts match the current filter"),
 				Children: rows,
@@ -1323,73 +1414,112 @@ func (a *App) buildSwarmMessagePaneLocked() tern.Element {
 		}
 	}
 
-	var metaChips []tern.Element
-	metaChips = append(metaChips,
-		ui.Avatar{
-			Common:  ui.Common{Key: "av"},
-			Variant: ui.AvatarSquare,
-			Text:    strings.ToUpper(post.Agent),
-			Seed:    post.Agent,
-			Size:    ui.SizeSM,
+	var msgChildren []tern.Element
+	if len(post.Mentions) > 0 || post.Done {
+		var chips []tern.Element
+		for mi, ment := range post.Mentions {
+			chips = append(chips, ui.Badge{
+				Common: ui.Common{Key: fmt.Sprintf("m%d", mi), Tone: ui.ToneAccent},
+				Text:   "@" + ment,
+			})
+		}
+		if post.Done {
+			chips = append(chips, ui.Badge{
+				Common: ui.Common{Key: "done", Tone: ui.ToneSuccess},
+				Text:   "done",
+			})
+		}
+		msgChildren = append(msgChildren, ui.Row{
+			Common:   ui.Common{Key: "chips"},
+			Align:    ui.AlignCenter,
+			Gap:      ui.GapXS,
+			Wrap:     true,
+			Children: chips,
+		})
+	}
+	msgChildren = append(msgChildren, ui.Md{
+		Common: ui.Common{
+			Key:     "md",
+			Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
 		},
-		ui.Text{
-			Common: ui.Common{Key: "author"},
-			Spans:  []ui.Span{{T: "@" + post.Agent, S: "strong mono"}},
-		},
-	)
-	for mi, ment := range post.Mentions {
-		metaChips = append(metaChips, ui.Badge{
-			Common: ui.Common{Key: fmt.Sprintf("m%d", mi), Tone: ui.ToneAccent},
-			Text:   "@" + ment,
-		})
-	}
-	if post.Done {
-		metaChips = append(metaChips, ui.Badge{
-			Common: ui.Common{Key: "done", Tone: ui.ToneSuccess},
-			Text:   "done",
-		})
-	}
-	metaChips = append(metaChips, ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}})
-	if post.Time != "" {
-		metaChips = append(metaChips, ui.Text{
-			Common: ui.Common{Key: "tm"},
-			Spans:  []ui.Span{{T: post.Time, S: "dim mono"}},
-		})
-	}
+		Cwd:  a.cwd,
+		Text: post.Text,
+	})
 
 	var navBtns []tern.Element
 	if senderConvID != "" && senderConvID != a.sessionID {
 		cid := senderConvID
 		agentLabel := "@" + post.Agent
-		navBtns = append(navBtns, ompButton("open_chat", "Open "+agentLabel, "o", "accent", func() {
-			a.mu.Lock()
-			a.swarm.BoardOpen = false
-			a.mu.Unlock()
-			a.requestRedraw()
-			go a.JumpToSubagentSession(cid, agentLabel)
-		}))
+		navBtns = append(navBtns, ui.Button{
+			Common: ui.Common{
+				Key: "open_chat",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.swarm.BoardOpen = false
+					a.mu.Unlock()
+					a.requestRedraw()
+					go a.JumpToSubagentSession(cid, agentLabel)
+				},
+			},
+			Text:    "Open " + agentLabel,
+			Keys:    []string{"o"},
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonQuiet,
+		})
 	}
-	navBtns = append(navBtns,
-		ompButton("prev", "‹", "[", "", func() {
-			a.mu.Lock()
-			if a.swarm.PostSel > 0 {
-				a.swarm.Follow = false
-				a.swarm.PostSel--
-			}
-			a.mu.Unlock()
-			a.requestRedraw()
-		}),
-		ompButton("next", "›", "]", "", func() {
-			a.mu.Lock()
-			v := a.swarm.FilteredPosts()
-			if a.swarm.PostSel+1 < len(v) {
-				a.swarm.PostSel++
-				a.swarm.Follow = a.swarm.PostSel == len(v)-1
-			}
-			a.mu.Unlock()
-			a.requestRedraw()
-		}),
-	)
+
+	var prevDis, nextDis ui.Disabled
+	if idx <= 0 {
+		prevDis = ui.Off
+	}
+	if idx >= len(vis)-1 {
+		nextDis = ui.Off
+	}
+	navBtns = append(navBtns, ui.Buttons{
+		Common:  ui.Common{Key: "step"},
+		Variant: ui.ButtonsJoined,
+		Size:    ui.SizeSM,
+		Label:   "Navigate posts",
+		Children: ui.Nodes(
+			ui.Button{
+				Common: ui.Common{
+					Key:   "prev",
+					Title: "Previous post ([)",
+					OnClick: func(*tern.Action) {
+						a.mu.Lock()
+						if a.swarm.PostSel > 0 {
+							a.swarm.Follow = false
+							a.swarm.PostSel--
+						}
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+				Text:     "‹",
+				Keys:     []string{"["},
+				Disabled: prevDis,
+			},
+			ui.Button{
+				Common: ui.Common{
+					Key:   "next",
+					Title: "Next post (])",
+					OnClick: func(*tern.Action) {
+						a.mu.Lock()
+						v := a.swarm.FilteredPosts()
+						if a.swarm.PostSel+1 < len(v) {
+							a.swarm.PostSel++
+							a.swarm.Follow = a.swarm.PostSel == len(v)-1
+						}
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+				Text:     "›",
+				Keys:     []string{"]"},
+				Disabled: nextDis,
+			},
+		),
+	})
 
 	return ui.Card{
 		Common:   ui.Common{Key: "message"},
@@ -1397,24 +1527,22 @@ func (a *App) buildSwarmMessagePaneLocked() tern.Element {
 		Head:     ui.Spans(ui.Span{T: fmt.Sprintf("Post #%d", post.Seq), S: "strong"}),
 		End:      ui.Row{Common: ui.Common{Key: "nav"}, Gap: ui.GapXS, Align: ui.AlignCenter, Children: navBtns},
 		Children: ui.Nodes(
-			ui.Row{
-				Common:   ui.Common{Key: "meta"},
-				Align:    ui.AlignCenter,
-				Gap:      ui.GapXS,
-				Wrap:     true,
-				Children: metaChips,
-			},
-			ui.Rule{Common: ui.Common{Key: "div"}},
 			ui.Scroll{
-				Common: ui.Common{Key: "body", Max: &ui.Bounds{H: ui.Lines(21)}},
+				Common: ui.Common{Key: "body", Grow: 1},
 				Children: ui.Nodes(
-					ui.Md{
-						Common: ui.Common{
-							Key:     "md",
-							Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
+					ui.Message{
+						CommonWithoutActions: ui.CommonWithoutActions{Key: "msg"},
+						Variant:              ui.MessageFlat,
+						Author:               "@" + post.Agent,
+						Time:                 post.Time,
+						Avatar: ui.Avatar{
+							Common:  ui.Common{Key: "av"},
+							Variant: ui.AvatarSquare,
+							Text:    strings.ToUpper(post.Agent),
+							Seed:    post.Agent,
+							Size:    ui.SizeSM,
 						},
-						Cwd:  a.cwd,
-						Text: post.Text,
+						Children: msgChildren,
 					},
 				),
 			},

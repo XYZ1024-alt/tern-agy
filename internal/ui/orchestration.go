@@ -30,6 +30,9 @@ type artifactModalState struct {
 	Open           bool
 	SelectedIndex  int
 	DismissedStamp int64
+	Editing        bool
+	CommentSeq     int
+	CommentsByPath map[string][]ui.DocComment
 }
 
 type parentSessionCrumb struct {
@@ -150,15 +153,174 @@ func (a *App) OpenArtifactViewer() {
 	a.mu.Lock()
 	a.syncArtifactsLocked()
 	if len(a.artifacts) == 0 {
-		a.enqueueToastLocked(ui.ToneInfo, "No artifacts in this conversation yet (run /plan or /teamwork)")
+		a.enqueueToastLocked(ui.ToneInfo, "No artifacts in this conversation yet")
 		a.mu.Unlock()
 		a.requestRedraw()
 		return
 	}
 	a.artifactModal.Open = true
+	a.artifactModal.Editing = false
 	a.artifactModal.SelectedIndex = max(0, min(a.artifactModal.SelectedIndex, len(a.artifacts)-1))
 	a.mu.Unlock()
 	a.requestRedraw()
+}
+
+// AddArtifactComment records or updates a margin comment on an artifact document.
+func (a *App) AddArtifactComment(artifactPath, quote, note string, at *int) string {
+	a.mu.Lock()
+	id := a.upsertArtifactCommentLocked(artifactPath, "", quote, note, at)
+	a.mu.Unlock()
+	a.requestRedraw()
+	return id
+}
+
+func (a *App) upsertArtifactCommentLocked(artifactPath, commentID, quote, note string, at *int) string {
+	note = strings.TrimSpace(note)
+	if artifactPath == "" || note == "" {
+		return ""
+	}
+	if a.artifactModal.CommentsByPath == nil {
+		a.artifactModal.CommentsByPath = make(map[string][]ui.DocComment)
+	}
+	list := a.artifactModal.CommentsByPath[artifactPath]
+	if commentID != "" {
+		for i := range list {
+			if list[i].ID == commentID {
+				list[i].Note = note
+				a.artifactModal.CommentsByPath[artifactPath] = list
+				return commentID
+			}
+		}
+	}
+	a.artifactModal.CommentSeq++
+	id := fmt.Sprintf("c%d", a.artifactModal.CommentSeq)
+	list = append(list, ui.DocComment{
+		ID:    id,
+		Quote: strings.TrimSpace(quote),
+		At:    at,
+		Note:  note,
+	})
+	a.artifactModal.CommentsByPath[artifactPath] = list
+	return id
+}
+
+func (a *App) deleteArtifactCommentLocked(artifactPath, commentID string) {
+	if artifactPath == "" || commentID == "" || a.artifactModal.CommentsByPath == nil {
+		return
+	}
+	list := a.artifactModal.CommentsByPath[artifactPath]
+	list = slices.DeleteFunc(list, func(c ui.DocComment) bool {
+		return c.ID == commentID
+	})
+	if len(list) == 0 {
+		delete(a.artifactModal.CommentsByPath, artifactPath)
+	} else {
+		a.artifactModal.CommentsByPath[artifactPath] = list
+	}
+}
+
+func (a *App) applyArtifactEdit(artifactPath, newText string) {
+	if artifactPath == "" {
+		return
+	}
+	_ = os.WriteFile(artifactPath, []byte(newText), 0o644)
+	var modTime time.Time
+	if info, err := os.Stat(artifactPath); err == nil {
+		modTime = info.ModTime()
+	}
+	a.mu.Lock()
+	for i := range a.artifacts {
+		if a.artifacts[i].Path == artifactPath {
+			a.artifacts[i].Content = newText
+			if !modTime.IsZero() {
+				a.artifacts[i].UpdatedAt = modTime
+				if modTime.UnixNano() > a.artifactsStamp {
+					a.artifactsStamp = modTime.UnixNano()
+				}
+			}
+			break
+		}
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func formatArtifactFeedbackPrompt(artName string, comments []ui.DocComment) string {
+	var b strings.Builder
+	b.WriteString("Feedback on `")
+	b.WriteString(artName)
+	b.WriteString("`:\n\n")
+	for i, c := range comments {
+		fmt.Fprintf(&b, "%d. ", i+1)
+		if c.Quote != "" {
+			quoted := strings.ReplaceAll(strings.TrimSpace(c.Quote), "\n", "\n   > ")
+			fmt.Fprintf(&b, "> %s\n   ", quoted)
+		}
+		b.WriteString(strings.TrimSpace(c.Note))
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (a *App) handleArtifactModalKeyLocked(k tern.Key) bool {
+	if !a.artifactModal.Open {
+		return false
+	}
+	if a.artifactModal.Editing {
+		if k.Is("escape") {
+			a.artifactModal.Editing = false
+		}
+		return true
+	}
+	if len(a.artifacts) == 0 {
+		a.artifactModal.Open = false
+		return true
+	}
+	idx := max(0, min(a.artifactModal.SelectedIndex, len(a.artifacts)-1))
+	cur := a.artifacts[idx]
+
+	switch {
+	case k.Is("escape"), k.Is("q"):
+		a.artifactModal.Open = false
+		a.artifactModal.Editing = false
+		return true
+
+	case k.Is("[") && len(a.artifacts) > 1:
+		a.artifactModal.SelectedIndex = (idx - 1 + len(a.artifacts)) % len(a.artifacts)
+		return true
+
+	case k.Is("]") && len(a.artifacts) > 1:
+		a.artifactModal.SelectedIndex = (idx + 1) % len(a.artifacts)
+		return true
+
+	case k.Is("c"):
+		contentCopy := cur.Content
+		go func() {
+			if err := writeSystemClipboard(contentCopy); err != nil {
+				a.pushToast("error", "Clipboard error: "+err.Error())
+			} else {
+				a.pushToast("success", "Copied Markdown to clipboard")
+			}
+		}()
+		return true
+
+	case k.Is("enter") && !a.running:
+		comments := slices.Clone(a.artifactModal.CommentsByPath[cur.Path])
+		if len(comments) > 0 {
+			prompt := formatArtifactFeedbackPrompt(cur.Name, comments)
+			delete(a.artifactModal.CommentsByPath, cur.Path)
+			a.artifactModal.Open = false
+			go a.SubmitPrompt(prompt)
+			return true
+		}
+		if cur.RequestFeedback {
+			a.artifactModal.Open = false
+			a.artifactModal.DismissedStamp = a.artifactsStamp
+			go a.SubmitPrompt("Proceed with the plan.")
+			return true
+		}
+	}
+	return true
 }
 
 func (a *App) buildArtifactBannerLocked() tern.Element {
@@ -176,7 +338,7 @@ func (a *App) buildArtifactBannerLocked() tern.Element {
 		badgeText = "Teamwork Draft"
 		tone = ui.ToneAccent
 	} else if top.RequestFeedback {
-		badgeText = "Plan Review"
+		badgeText = "Plan"
 		tone = ui.ToneWarning
 	}
 
@@ -191,25 +353,51 @@ func (a *App) buildArtifactBannerLocked() tern.Element {
 			Truncate: ui.TruncateEnd,
 			Spans:    []ui.Span{{T: summary, S: "muted"}},
 		},
-		ompButton("review", "Review", "ctrl+r", "accent", func() {
-			a.OpenArtifactViewer()
-		}),
+		ui.Button{
+			Common: ui.Common{
+				Key: "review",
+				OnClick: func(*tern.Action) {
+					a.OpenArtifactViewer()
+				},
+			},
+			Text:    "Review",
+			Keys:    []string{"ctrl", "r"},
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonDefault,
+		},
 	)
 	if top.RequestFeedback && !a.running {
-		kids = append(kids, ompButton("proceed", "Proceed", "", "success", func() {
-			a.mu.Lock()
-			a.artifactModal.DismissedStamp = a.artifactsStamp
-			a.mu.Unlock()
-			a.requestRedraw()
-			go a.SubmitPrompt("Proceed with the plan.")
-		}))
+		kids = append(kids, ui.Button{
+			Common: ui.Common{
+				Key: "proceed",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.artifactModal.DismissedStamp = a.artifactsStamp
+					a.mu.Unlock()
+					a.requestRedraw()
+					go a.SubmitPrompt("Proceed with the plan.")
+				},
+			},
+			Text:    "Proceed",
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonPrimary,
+		})
 	}
-	kids = append(kids, ompButton("hide", "×", "", "", func() {
-		a.mu.Lock()
-		a.artifactModal.DismissedStamp = a.artifactsStamp
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	kids = append(kids, ui.Button{
+		Common: ui.Common{
+			Key:   "hide",
+			Title: "Dismiss banner",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.artifactModal.DismissedStamp = a.artifactsStamp
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Icon:    "x",
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonQuiet,
+	})
 
 	return ui.Row{
 		Common:   ui.Common{Key: "artifact_bar", Role: "agent.task"},
@@ -225,6 +413,12 @@ func (a *App) buildArtifactOverlayLocked() tern.Element {
 	}
 	idx := max(0, min(a.artifactModal.SelectedIndex, len(a.artifacts)-1))
 	cur := a.artifacts[idx]
+	curPath := cur.Path
+	curName := cur.Name
+	var comments []ui.DocComment
+	if a.artifactModal.CommentsByPath != nil {
+		comments = slices.Clone(a.artifactModal.CommentsByPath[curPath])
+	}
 
 	var headEnd tern.Element
 	if len(a.artifacts) > 1 {
@@ -244,6 +438,7 @@ func (a *App) buildArtifactOverlayLocked() tern.Element {
 						a.mu.Lock()
 						if sel >= 0 && sel < len(a.artifacts) {
 							a.artifactModal.SelectedIndex = sel
+							a.artifactModal.Editing = false
 						}
 						a.mu.Unlock()
 						a.requestRedraw()
@@ -256,32 +451,147 @@ func (a *App) buildArtifactOverlayLocked() tern.Element {
 		}
 	}
 
+	supportsDoc := a.session == nil || a.session.Caps().HasKind("doc")
+
 	var footBtns []tern.Element
+	hasPrimary := false
+	if len(comments) > 0 && !a.running {
+		hasPrimary = true
+		fbLabel := "Send Feedback"
+		if len(comments) > 1 {
+			fbLabel = fmt.Sprintf("Send Feedback (%d)", len(comments))
+		}
+		footBtns = append(footBtns, ui.Button{
+			Common: ui.Common{
+				Key: "feedback",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					pending := slices.Clone(a.artifactModal.CommentsByPath[curPath])
+					delete(a.artifactModal.CommentsByPath, curPath)
+					a.artifactModal.Open = false
+					a.artifactModal.Editing = false
+					a.mu.Unlock()
+					a.requestRedraw()
+					if len(pending) > 0 {
+						go a.SubmitPrompt(formatArtifactFeedbackPrompt(curName, pending))
+					}
+				},
+			},
+			Text:    fbLabel,
+			Keys:    []string{"enter"},
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonPrimary,
+		})
+	}
 	if cur.RequestFeedback && !a.running {
-		footBtns = append(footBtns, ompButton("approve", "Approve & Proceed", "enter", "accent", func() {
-			a.mu.Lock()
-			a.artifactModal.Open = false
-			a.artifactModal.DismissedStamp = a.artifactsStamp
-			a.mu.Unlock()
-			a.requestRedraw()
-			go a.SubmitPrompt("Proceed with the plan.")
-		}))
+		approveVariant := ui.ButtonPrimary
+		var approveKeys []string
+		if hasPrimary {
+			approveVariant = ui.ButtonDefault
+		} else {
+			approveKeys = []string{"enter"}
+		}
+		footBtns = append(footBtns, ui.Button{
+			Common: ui.Common{
+				Key: "approve",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.artifactModal.Open = false
+					a.artifactModal.Editing = false
+					a.artifactModal.DismissedStamp = a.artifactsStamp
+					a.mu.Unlock()
+					a.requestRedraw()
+					go a.SubmitPrompt("Proceed with the plan.")
+				},
+			},
+			Text:    "Proceed",
+			Keys:    approveKeys,
+			Size:    ui.SizeSM,
+			Variant: approveVariant,
+		})
 	}
 	contentCopy := cur.Content
-	footBtns = append(footBtns, ompButton("copy", "Copy Markdown", "c", "", func() {
-		if err := writeSystemClipboard(contentCopy); err != nil {
-			a.pushToast("error", "Clipboard error: "+err.Error())
-		} else {
-			a.pushToast("success", "Copied artifact Markdown to clipboard")
-		}
-	}))
+	footBtns = append(footBtns, ui.Button{
+		Common: ui.Common{
+			Key: "copy",
+			OnClick: func(*tern.Action) {
+				if err := writeSystemClipboard(contentCopy); err != nil {
+					a.pushToast("error", "Clipboard error: "+err.Error())
+				} else {
+					a.pushToast("success", "Copied Markdown to clipboard")
+				}
+			},
+		},
+		Text:    "Copy",
+		Keys:    []string{"c"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonDefault,
+	})
 	footBtns = append(footBtns, ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}})
-	footBtns = append(footBtns, ompButton("close", "Close", "esc", "", func() {
-		a.mu.Lock()
-		a.artifactModal.Open = false
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	if supportsDoc {
+		footBtns = append(footBtns, ui.Text{
+			Common: ui.Common{Key: "doc_hint"},
+			Spans:  []ui.Span{{T: "Double-click to edit · Select text to comment", S: "muted"}},
+		})
+	}
+	footBtns = append(footBtns, ui.Button{
+		Common: ui.Common{
+			Key: "close",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.artifactModal.Open = false
+				a.artifactModal.Editing = false
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    "Close",
+		Keys:    []string{"esc"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonQuiet,
+	})
+
+	var docNode tern.Element
+	if supportsDoc {
+		docNode = ui.Doc{
+			Common: ui.Common{
+				Key: "doc",
+				OnEditing: func(ev *tern.Editing) {
+					a.mu.Lock()
+					a.artifactModal.Editing = ev.On
+					a.mu.Unlock()
+				},
+				OnChange: func(ev *tern.Change) {
+					a.applyArtifactEdit(curPath, ev.Text)
+				},
+				OnComment: func(ev *tern.Comment) {
+					a.mu.Lock()
+					a.upsertArtifactCommentLocked(curPath, ev.Comment, ev.Quote, ev.Note, ev.At)
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+				OnUncomment: func(ev *tern.Uncomment) {
+					a.mu.Lock()
+					a.deleteArtifactCommentLocked(curPath, ev.Comment)
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+			},
+			Text:     cur.Content,
+			Edit:     true,
+			Comment:  true,
+			Comments: comments,
+		}
+	} else {
+		docNode = ui.Md{
+			Common: ui.Common{
+				Key:     "md",
+				Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
+			},
+			Cwd:  a.cwd,
+			Text: cur.Content,
+		}
+	}
 
 	var body []tern.Element
 	if cur.Summary != "" {
@@ -292,17 +602,8 @@ func (a *App) buildArtifactOverlayLocked() tern.Element {
 		}, ui.Rule{Common: ui.Common{Key: "r"}})
 	}
 	body = append(body, ui.Scroll{
-		Common: ui.Common{Key: "sc", Max: &ui.Bounds{H: ui.Lines(26)}},
-		Children: ui.Nodes(
-			ui.Md{
-				Common: ui.Common{
-					Key:     "md",
-					Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
-				},
-				Cwd:  a.cwd,
-				Text: cur.Content,
-			},
-		),
+		Common:   ui.Common{Key: "sc", Grow: 1},
+		Children: ui.Nodes(docNode),
 	})
 
 	return ui.Overlay{
@@ -385,12 +686,21 @@ func (a *App) buildSubagentBreadcrumbBarLocked() tern.Element {
 				Spans: []ui.Span{
 					{T: "Viewing ", S: "muted"},
 					{T: subLabel, S: "strong accent"},
-					{T: " · messages here go directly to this worker", S: "muted"},
 				},
 			},
-			ompButton("back", "← Back to "+parent.Label, "alt+b", "accent", func() {
-				go a.ReturnToParentSession()
-			}),
+			ui.Button{
+				Common: ui.Common{
+					Key: "back",
+					OnClick: func(*tern.Action) {
+						go a.ReturnToParentSession()
+					},
+				},
+				Icon:    "arrow-left",
+				Text:    parent.Label,
+				Keys:    []string{"alt", "b"},
+				Size:    ui.SizeSM,
+				Variant: ui.ButtonDefault,
+			},
 		),
 	}
 }

@@ -135,25 +135,24 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 	if used == 0 && len(a.turns) == 0 {
 		body = append(body, ui.Text{
 			Common: ui.Common{Key: "idle_hint"},
-			Spans:  []ui.Span{{T: "No messages sent in this session yet. Live token counts stream automatically from `agy acp` (`usage_update`) once a turn begins.", S: "muted"}},
+			Spans:  []ui.Span{{T: "Token usage appears after the first turn.", S: "muted"}},
 			Wrap:   ui.WrapWord,
 		})
 	} else {
 		var rows []tern.Element
 		rows = append(rows,
-			contextDetailItem("in", "Input Tokens (cumulative)", formatWithCommas(sumInput)),
-			contextDetailItem("cache", "Cached Context Reads", formatWithCommas(sumCached)),
-			contextDetailItem("think", "Reasoning / Thought Tokens", formatWithCommas(sumThought)),
-			contextDetailItem("out", "Output Tokens", formatWithCommas(sumOutput)),
+			contextDetailItem("in", "Input", formatWithCommas(sumInput)),
+			contextDetailItem("cache", "Cached Reads", formatWithCommas(sumCached)),
+			contextDetailItem("think", "Reasoning", formatWithCommas(sumThought)),
+			contextDetailItem("out", "Output", formatWithCommas(sumOutput)),
 		)
 		if sumTotal > 0 {
-			rows = append(rows, contextDetailItem("tot", "Total Processed Across Turns", formatWithCommas(sumTotal)))
+			rows = append(rows, contextDetailItem("tot", "Total", formatWithCommas(sumTotal)))
 		}
 		body = append(body, ui.Card{
 			Common:   ui.Common{Key: "throughput"},
 			Inset:    true,
-			Head:     ui.Spans(ui.Span{T: "Cumulative Session Token Throughput", S: "strong"}),
-			Meta:     ui.Spans(ui.Span{T: "from agy ACP", S: "dim mono"}),
+			Head:     ui.Spans(ui.Span{T: "Session Tokens", S: "strong"}),
 			Children: ui.Nodes(ui.List{CommonWithoutMax: ui.CommonWithoutMax{Key: "list"}, Children: rows}),
 		})
 	}
@@ -174,9 +173,9 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 	}
 
 	if a.swarm.Active {
-		scopeNote := "This meter reflects the current Coordinator session's own context window. Parallel Swarm workers (@worker) each run in their own isolated context window — press Alt+S then `o` on any worker to inspect its session."
+		scopeNote := "Showing coordinator context. Each @worker uses an isolated window."
 		if len(a.parentStack) > 0 && a.viewingSubagentLabel != "" {
-			scopeNote = fmt.Sprintf("Currently inspecting %s's isolated worker context window.", a.viewingSubagentLabel)
+			scopeNote = fmt.Sprintf("Showing %s context.", a.viewingSubagentLabel)
 		}
 		body = append(body, ui.Text{
 			Common: ui.Common{Key: "swarm_note"},
@@ -187,29 +186,56 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 
 	var footBtns []tern.Element
 	if !a.running && len(a.turns) > 0 {
-		footBtns = append(footBtns, ompButton("compact", "Compact Context", "c", "accent", func() {
-			a.mu.Lock()
-			a.contextModal.Open = false
-			a.mu.Unlock()
-			a.requestRedraw()
-			go a.SubmitPrompt("/compact")
-		}))
+		footBtns = append(footBtns, ui.Button{
+			Common: ui.Common{
+				Key: "compact",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.contextModal.Open = false
+					a.mu.Unlock()
+					a.requestRedraw()
+					go a.SubmitPrompt("/compact")
+				},
+			},
+			Text:    "Compact",
+			Keys:    []string{"c"},
+			Size:    ui.SizeSM,
+			Variant: ui.ButtonPrimary,
+		})
 	}
-	footBtns = append(footBtns, ompButton("quota", "Account Quota", "u", "", func() {
-		a.mu.Lock()
-		a.contextModal.Open = false
-		a.usageModal.Open = true
-		a.mu.Unlock()
-		a.requestRedraw()
-		go a.RefreshAccountUsage(false)
-	}))
+	footBtns = append(footBtns, ui.Button{
+		Common: ui.Common{
+			Key: "quota",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.contextModal.Open = false
+				a.usageModal.Open = true
+				a.mu.Unlock()
+				a.requestRedraw()
+				go a.RefreshAccountUsage(false)
+			},
+		},
+		Text:    "Account Quota",
+		Keys:    []string{"u"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonDefault,
+	})
 	footBtns = append(footBtns, ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}})
-	footBtns = append(footBtns, ompButton("close", "Close", "esc", "", func() {
-		a.mu.Lock()
-		a.contextModal.Open = false
-		a.mu.Unlock()
-		a.requestRedraw()
-	}))
+	footBtns = append(footBtns, ui.Button{
+		Common: ui.Common{
+			Key: "close",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				a.contextModal.Open = false
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    "Close",
+		Keys:    []string{"esc"},
+		Size:    ui.SizeSM,
+		Variant: ui.ButtonQuiet,
+	})
 
 	return ui.Overlay{
 		Common:   ui.Common{Key: "context_modal", Role: "tagy.usage.modal"},

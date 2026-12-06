@@ -76,7 +76,7 @@ func StartProcess(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	args := BuildACPArgs(cfg)
-	cmd := exec.Command(bin, args...)
+	cmd := pathutil.BackgroundCommand(bin, args...)
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
@@ -232,6 +232,10 @@ func (c *Client) Close() error {
 
 // Initialize performs the ACP `initialize` handshake.
 func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
+	elicCaps := &ElicitationCapabilities{
+		Form: &ElicitationCapabilityFlag{},
+		URL:  &ElicitationCapabilityFlag{},
+	}
 	params := InitializeParams{
 		ProtocolVersion: ProtocolVersion,
 		ClientInfo: ClientInfo{
@@ -243,10 +247,10 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 				ReadTextFile:  true,
 				WriteTextFile: true,
 			},
-			Terminal: false,
-			Elicitation: &ElicitationCapabilities{
-				Form: map[string]any{},
-				URL:  map[string]any{},
+			Terminal:    false,
+			Elicitation: elicCaps,
+			Meta: &ClientCapabilitiesMeta{
+				Elicitation: elicCaps,
 			},
 		},
 	}
@@ -292,6 +296,9 @@ func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*Ses
 	if err := c.conn.Call(ctx, "session/resume", params, &res); err != nil {
 		return nil, err
 	}
+	if res.SessionID == "" {
+		res.SessionID = sessionID
+	}
 	return &res, nil
 }
 
@@ -307,6 +314,9 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string) (*Sessi
 	var res SessionState
 	if err := c.conn.Call(ctx, "session/load", params, &res); err != nil {
 		return nil, err
+	}
+	if res.SessionID == "" {
+		res.SessionID = sessionID
 	}
 	return &res, nil
 }

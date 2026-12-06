@@ -1,27 +1,46 @@
 /* Scoped strictly to tagy surfaces (`data-surface='tagy.chat'`) so real `omp` sessions stay untouched. */
 .sf-region[data-surface='tagy.chat'] {
-	--rd-omp:
-		light-dark(#e07a1f, #f2922e), light-dark(#4ea854, #7cc251), light-dark(#0f9fb5, #5ad8e6),
-		#3d89fb;
-	--rd-aurora:
-		light-dark(#e07a1f, #f2922e), light-dark(#4ea854, #7cc251), light-dark(#0f9fb5, #5ad8e6),
-		#3d89fb, light-dark(#e07a1f, #f2922e);
+	--tagy-amber: light-dark(#e07a1f, #f2922e);
+	--tagy-green: light-dark(#4ea854, #7cc251);
+	--tagy-cyan: light-dark(#0f9fb5, #5ad8e6);
+	--tagy-blue: #3d89fb;
+	--rd-omp: var(--tagy-amber), var(--tagy-green), var(--tagy-cyan), var(--tagy-blue);
+	--rd-aurora: var(--tagy-amber), var(--tagy-green), var(--tagy-cyan), var(--tagy-blue), var(--tagy-amber);
 }
 
+/* Remove omp's ASCII dot-matrix backdrop and harsh horizon laser line; replace with a calm ambient glow. */
 .sf-region[data-surface='tagy.chat'] .sf-slot::after,
 .sf-region[data-surface='tagy.chat'] .sf-slot.open::after {
 	content: none !important;
 	display: none !important;
 	background: none !important;
-	background-image: none !important;
 	animation: none !important;
 	opacity: 0 !important;
 }
 
+.sf-region[data-surface='tagy.chat'] .sf-slot::before,
 .sf-region[data-surface='tagy.chat'] .sf-slot.open::before {
-	animation:
-		rd-fade-in 0.45s var(--out) 0s both,
-		rd-intro-clock 3600s steps(36000) infinite !important;
+	content: "" !important;
+	color: transparent !important;
+	font-size: 0 !important;
+	text-shadow: none !important;
+	mask-image: none !important;
+	-webkit-mask-image: none !important;
+	border: none !important;
+	box-shadow: none !important;
+	background:
+		radial-gradient(46% 34% at 50% 42%, color-mix(in oklab, var(--tagy-blue) 11%, transparent) 0%, transparent 72%),
+		radial-gradient(34% 26% at 38% 46%, color-mix(in oklab, var(--tagy-amber) 7%, transparent) 0%, transparent 70%),
+		radial-gradient(36% 28% at 62% 45%, color-mix(in oklab, var(--tagy-cyan) 8%, transparent) 0%, transparent 72%) !important;
+	animation: rd-fade-in 0.5s var(--out, ease-out) 0s both !important;
+	pointer-events: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sf-region[data-surface='tagy.chat'] .sf-slot::before,
+	.sf-region[data-surface='tagy.chat'] .sf-slot.open::before {
+		animation: none !important;
+	}
 }
 
 .sf-region[data-surface='tagy.chat'] .sf-deco.sf-brand {

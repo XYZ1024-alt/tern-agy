@@ -255,7 +255,7 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 		return
 	end
 
-	if not forceRebuild and tern.fs.exists(TAGY_EXE) and tern.fs.exists(SHIM_AGY_EXE) and tern.fs.exists(STAMP_FILE) then
+	if not forceRebuild and not tern.fs.exists(TMP_BUILD_EXE) and tern.fs.exists(TAGY_EXE) and tern.fs.exists(SHIM_AGY_EXE) and tern.fs.exists(STAMP_FILE) then
 		local okRead, savedStamp = pcall(tern.fs.read, STAMP_FILE, 1024)
 		if okRead and savedStamp == currentStamp then
 			cachedShimReady = true
@@ -344,14 +344,17 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 				-- renaming any running `.exe` aside on Windows so live sessions never block updates.
 				local installArgv: { string }
 				if IS_WINDOWS then
+					local winTagy = string.gsub(TAGY_EXE, "/", "\\")
+					local winShim = string.gsub(SHIM_AGY_EXE, "/", "\\")
+					local winTmp = string.gsub(TMP_BUILD_EXE, "/", "\\")
 					local script = string.format(
-						'del /f /q "%s.old" "%s.old" >nul 2>nul & (if exist "%s" move /y "%s" "%s.old" >nul 2>nul) & (if exist "%s" move /y "%s" "%s.old" >nul 2>nul) & copy /y "%s" "%s" >nul & move /y "%s" "%s" >nul & del /f /q "%s.old" "%s.old" >nul 2>nul',
-						TAGY_EXE, SHIM_AGY_EXE,
-						TAGY_EXE, TAGY_EXE, TAGY_EXE,
-						SHIM_AGY_EXE, SHIM_AGY_EXE, SHIM_AGY_EXE,
-						TMP_BUILD_EXE, TAGY_EXE,
-						TMP_BUILD_EXE, SHIM_AGY_EXE,
-						TAGY_EXE, SHIM_AGY_EXE
+						'del /f /q "%s.old" "%s.old" >nul 2>nul & (if exist "%s" move /y "%s" "%s.old" >nul 2>nul) & (if exist "%s" move /y "%s" "%s.old" >nul 2>nul) & copy /y "%s" "%s" >nul && move /y "%s" "%s" >nul && (del /f /q "%s.old" "%s.old" >nul 2>nul & exit /b 0)',
+						winTagy, winShim,
+						winTagy, winTagy, winTagy,
+						winShim, winShim, winShim,
+						winTmp, winTagy,
+						winTmp, winShim,
+						winTagy, winShim
 					)
 					installArgv = { "cmd.exe", "/d", "/c", script }
 				else
@@ -365,9 +368,15 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 							cwd = tern.plugin.dir,
 							timeout_ms = 15000,
 						},
-						function(_instRes: ProcessResult)
+						function(instRes: ProcessResult)
 							building = false
 							if unloaded then
+								return
+							end
+							if instRes.status ~= 0 or tern.fs.exists(TMP_BUILD_EXE) or not tern.fs.exists(TAGY_EXE) then
+								local detail = if instRes.stderr ~= "" then instRes.stderr else instRes.stdout
+								tern.log.error("tagy install failed (exit " .. tostring(instRes.status) .. "):\n" .. detail)
+								setBuildState("error", TAGY_EXE, agyPath, "Failed to install rebuilt binary: " .. summarizeBuildFailure(detail))
 								return
 							end
 							cachedShimReady = tern.fs.exists(SHIM_AGY_EXE)
@@ -381,8 +390,7 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 				end)
 				if not okInstall then
 					building = false
-					cachedShimReady = tern.fs.exists(SHIM_AGY_EXE)
-					setBuildState("ready", TAGY_EXE, agyPath, "tagy ready")
+					setBuildState("error", TAGY_EXE, agyPath, "Failed to launch binary installer")
 				end
 			end
 		)

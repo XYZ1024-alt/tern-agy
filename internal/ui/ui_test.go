@@ -231,14 +231,17 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 	// Queue second prompt while first is still running and waiting for permission.
 	app.SubmitPrompt("queued follow-up")
 
-	// Wait for permission modal to appear in Layer, verify TSP Plain render, then press 'y'!
+	// Wait for inline permission card + Dock approval bar to appear, verify TSP Plain render, then press 'y'!
 	deadline := time.Now().Add(2 * time.Second)
-	sawPermModal := false
+	sawPermAsk := false
 	for time.Now().Before(deadline) {
 		v := app.SnapshotView()
 		rendered := tern.Plain(v, 100)
-		if v.Layer != nil && len(rendered) > 0 {
-			sawPermModal = true
+		if strings.Contains(rendered, "[ask]") && strings.Contains(rendered, "Approval needed") {
+			if v.Layer != nil {
+				t.Fatalf("expected inline tool approval without blocking Layer modal, got Layer: %v", v.Layer)
+			}
+			sawPermAsk = true
 			if err := app.HandleKey(tern.Key{Name: "y", Text: "y"}); err != nil {
 				t.Fatalf("HandleKey('y') failed: %v", err)
 			}
@@ -246,8 +249,8 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !sawPermModal {
-		t.Fatal("expected permission confirmation modal in Layer before approving")
+	if !sawPermAsk {
+		t.Fatal("expected inline permission confirmation card before approving")
 	}
 	close(releaseFirstTurn)
 
@@ -1689,13 +1692,13 @@ func TestAgentModePersistsAcrossRestartsNewSessionAndResume(t *testing.T) {
 							},
 						})
 					case "session/load":
-						// Simulate `agy acp` resetting loaded sessions to `"default"` mode.
+						// Simulate real `agy acp` omitting `sessionId` in `session/load` result
+						// and resetting loaded sessions to `"default"` mode.
 						setModeVal("default")
 						send(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      id,
 							"result": map[string]any{
-								"sessionId":     "sess-mode-resumed",
 								"modes":         map[string]any{"currentModeId": "default"},
 								"configOptions": curOpts.Options,
 							},
@@ -1783,4 +1786,625 @@ func TestAgentModePersistsAcrossRestartsNewSessionAndResume(t *testing.T) {
 	if dock3 := tern.Plain(tern.View{Dock: app3.SnapshotView().Dock}, 120); !strings.Contains(dock3, "Default") {
 		t.Fatalf("expected explicit Default mode to persist across restart, got:\n%s", dock3)
 	}
+}
+
+func TestComposerDecorUTF16Highlighting(t *testing.T) {
+	var bang ui.Composer
+	bang.Set("!go test ./...")
+	bangDecor := bang.Decor()
+	if len(bangDecor) != 2 || bangDecor[0].From != 0 || bangDecor[0].To != 1 || bangDecor[0].S != "warning strong" || bangDecor[1].From != 1 || bangDecor[1].To != 14 || bangDecor[1].S != "code" {
+		t.Fatalf("unexpected !shell decor: %+v", bangDecor)
+	}
+
+	var prompt ui.Composer
+	// "/swarm board"(12) + " 🚀 "(4 UTF-16 units: space + 2 surrogate units + space) = offset 16
+	// "@internal/ui/view.go"(20 units: 16..36) + " "(1 unit: 36..37) + "@verifier"(9 units: 37..46)
+	prompt.Set("/swarm board 🚀 @internal/ui/view.go @verifier")
+	decor := prompt.Decor()
+	if len(decor) != 3 {
+		t.Fatalf("expected 3 decor spans (/swarm board, @file, @worker), got %+v", decor)
+	}
+	if decor[0].From != 0 || decor[0].To != 12 || decor[0].S != "accent strong" {
+		t.Fatalf("unexpected slash command decor: %+v", decor[0])
+	}
+	if decor[1].From != 16 || decor[1].To != 36 || decor[1].S != "path accent" {
+		t.Fatalf("unexpected @file UTF-16 decor after emoji surrogate pair: %+v", decor[1])
+	}
+	if decor[2].From != 37 || decor[2].To != 46 || decor[2].S != "info strong" {
+		t.Fatalf("unexpected @worker decor: %+v", decor[2])
+	}
+}
+
+func TestGrillMeElicitationSchemaAndTranscriptSummaryCard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	elicReplyCh := make(chan map[string]any, 1)
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						elicReplyCh <- msg
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "grill-sess"}})
+					case "session/prompt":
+						go func(reqID any) {
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "grill-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "tc-ask-1",
+										"name":          "ask_question",
+										"title":         "Ask clarifying question",
+										"status":        "in_progress",
+									},
+								},
+							})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "elic-grill-1",
+								"method":  "elicitation/create",
+								"params": map[string]any{
+									"sessionId":  "grill-sess",
+									"toolCallId": "tc-ask-1",
+									"title":      "Design Alignment",
+									"requestedSchema": map[string]any{
+										"type":     "object",
+										"required": []string{"q0"},
+										"properties": map[string]any{
+											"q0": map[string]any{
+												"title": "Which layout density fits best?",
+												"anyOf": []map[string]any{
+													{"type": "string", "enum": []string{"(Recommended) Balanced spacing", "Compact rows"}},
+													{"type": "string"},
+												},
+											},
+										},
+									},
+								},
+							})
+							ans := <-elicReplyCh
+							elicReplyCh <- ans // put back for outer assertion
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "grill-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call_update",
+										"toolCallId":    "tc-ask-1",
+										"status":        "completed",
+									},
+								},
+							})
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	app.SubmitPrompt("/grill-me refine UI")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		v := app.SnapshotView()
+		if v.Layer != nil && strings.Contains(tern.Plain(tern.View{Layer: v.Layer}, 120), "Which layout density fits best?") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	layerText := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if !strings.Contains(layerText, "Balanced spacing") || !strings.Contains(layerText, "Compact rows") {
+		t.Fatalf("expected nested-enum options rendered in Questions overlay, got:\n%s", layerText)
+	}
+	if strings.Contains(layerText, "1 / 1") {
+		t.Fatalf("expected single-question prompt to omit redundant 1 / 1 counter, got:\n%s", layerText)
+	}
+
+	// Pick option 2 ("Compact rows") and submit with Enter.
+	_ = app.HandleKey(tern.Key{Name: "2", Text: "2"})
+	_ = app.HandleKey(tern.Key{Name: "enter"})
+
+	select {
+	case reply := <-elicReplyCh:
+		res, _ := reply["result"].(map[string]any)
+		content, _ := res["content"].(map[string]any)
+		if res["action"] != "accept" || content["q0"] != "Compact rows" {
+			t.Fatalf("unexpected elicitation response: %#v", reply)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for elicitation response")
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mainText := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 120)
+		if strings.Contains(mainText, "Clarifying Question") && strings.Contains(mainText, "Compact rows") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected resolved ask_question Q&A summary card in Main transcript, got:\n%s", tern.Plain(tern.View{Main: app.SnapshotView().Main}, 120))
+}
+
+func TestInlineToolPermissionApprovalAndTraceGrouping(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	permDone := make(chan string, 1)
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: ws,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				permCh := make(chan map[string]any, 1)
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						permCh <- msg
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "trace-sess"}})
+					case "session/prompt":
+						go func(reqID any) {
+							// 3 consecutive exploration items -> must group into 1 ui.Trace!
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "trace-sess",
+								"update":    map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "Inspecting module"}},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "trace-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "r1", "name": "read_file", "kind": "read", "status": "completed", "locations": []map[string]any{{"path": filepath.Join(ws, "a.go"), "line": 10}}},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "trace-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "s1", "name": "grep_search", "kind": "search", "status": "completed", "args": map[string]any{"Query": "BuildView"}},
+							}})
+							// Mount tool_call BEFORE requesting permission -> must render inline Asking without Layer modal!
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "trace-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "exec-1", "name": "run_command", "kind": "execute", "status": "pending", "args": map[string]any{"CommandLine": "go vet ./..."}},
+							}})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "perm-inline-1",
+								"method":  "session/request_permission",
+								"params": map[string]any{
+									"sessionId": "trace-sess",
+									"toolCall": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "exec-1",
+										"name":          "run_command",
+										"kind":          "execute",
+										"status":        "pending",
+									},
+									"options": []map[string]any{
+										{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+										{"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
+									},
+								},
+							})
+							reply := <-permCh
+							res, _ := reply["result"].(map[string]any)
+							outc, _ := res["outcome"].(map[string]any)
+							optID, _ := outc["optionId"].(string)
+							permDone <- optID
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	app.SubmitPrompt("audit and vet")
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawInlineAsk := false
+	for time.Now().Before(deadline) {
+		v := app.SnapshotView()
+		mainStr := tern.Plain(tern.View{Main: v.Main}, 140)
+		dockStr := tern.Plain(tern.View{Dock: v.Dock}, 140)
+		if strings.Contains(mainStr, "[ask]") && strings.Contains(dockStr, "Approval needed") {
+			if v.Layer != nil {
+				t.Fatalf("expected inline tool approval NOT to block Layer with a modal, got Layer: %v", tern.Plain(tern.View{Layer: v.Layer}, 120))
+			}
+			// Verify exploration steps grouped into a KindTrace node inside the reply card.
+			mainKids := v.Main.Node().Children
+			foundTrace := false
+			for _, mk := range mainKids {
+				for _, rk := range mk.Node().Children {
+					if rk.Node().Kind == tern.KindTrace {
+						foundTrace = true
+					}
+				}
+			}
+			if !foundTrace {
+				t.Fatalf("expected Thought + Read + Search grouped into ui.Trace, got:\n%s", mainStr)
+			}
+			sawInlineAsk = true
+			_ = app.HandleKey(tern.Key{Name: "y", Text: "y"})
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sawInlineAsk {
+		t.Fatalf("expected inline [ask] tool card and Dock approval bar, got:\n%s", tern.Plain(app.SnapshotView(), 140))
+	}
+
+	select {
+	case gotOpt := <-permDone:
+		if gotOpt != "allow_once" {
+			t.Fatalf("expected allow_once, got %q", gotOpt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for inline permission confirmation")
+	}
+}
+
+func TestNativePrefsModalAndArtifactDocComments(t *testing.T) {
+	brainRoot := t.TempDir()
+	sid := "doc-sess-1"
+	sDir := filepath.Join(brainRoot, sid)
+	if err := os.MkdirAll(sDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(sDir, "implementation_plan.md")
+	if err := os.WriteFile(planPath, []byte("# UI Polish Plan\n\nUse native `ui.Doc` for artifact review.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planPath+".metadata.json", []byte(`{"summary":"UI Polish Plan","userFacing":true,"requestFeedback":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	submittedCh := make(chan string, 2)
+	app := ui.NewApp(context.Background(), ui.Options{
+		Cwd:        t.TempDir(),
+		BrainRoots: []string{brainRoot},
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					_ = json.Unmarshal(line, &msg)
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/load":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": sid}})
+					case "session/prompt":
+						blocks, _ := params["prompt"].([]any)
+						if len(blocks) > 0 {
+							b0, _ := blocks[0].(map[string]any)
+							txt, _ := b0["text"].(string)
+							submittedCh <- txt
+						}
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	// 1. `/config` opens native `ui.Prefs` sheet synchronously.
+	app.SubmitPrompt("/config")
+	prefsPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	for _, want := range []string{"Antigravity Settings", "Reasoning & Execution", "Agent Mode", "Transcript Display"} {
+		if !strings.Contains(prefsPlain, want) {
+			t.Fatalf("expected /config ui.Prefs modal to contain %q, got:\n%s", want, prefsPlain)
+		}
+	}
+	_ = app.HandleKey(tern.Key{Name: "escape"})
+	if app.SnapshotView().Layer != nil {
+		t.Fatal("expected Escape to close /config modal")
+	}
+
+	// 2. Load session with artifact, open `/artifact`, add margin comment, and press Enter to send feedback.
+	app.SubmitPrompt("/resume " + sid)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.SessionID() == sid {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	app.OpenArtifactViewer()
+	layerNode := app.SnapshotView().Layer.Node()
+	if len(layerNode.Children) == 0 {
+		t.Fatal("expected artifact overlay children")
+	}
+	artPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if !strings.Contains(artPlain, "UI Polish Plan") || !strings.Contains(artPlain, "[Proceed]") {
+		t.Fatalf("expected artifact viewer with [Proceed], got:\n%s", artPlain)
+	}
+
+	at := 18
+	if cid := app.AddArtifactComment(planPath, "native `ui.Doc`", "Keep keyboard shortcuts active outside edit mode.", &at); cid == "" {
+		t.Fatal("expected non-empty comment ID")
+	}
+	artWithComment := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if !strings.Contains(artWithComment, "[Send Feedback]") {
+		t.Fatalf("expected [Send Feedback] primary action once a margin comment exists, got:\n%s", artWithComment)
+	}
+
+	_ = app.HandleKey(tern.Key{Name: "enter"})
+	select {
+	case fb := <-submittedCh:
+		if !strings.Contains(fb, "implementation_plan.md") || !strings.Contains(fb, "Keep keyboard shortcuts active") {
+			t.Fatalf("unexpected submitted artifact feedback prompt:\n%s", fb)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for artifact comment feedback submission")
+	}
+}
+
+func TestToolTimingExcludesPendingQueueApprovalAndReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	finishTool3 := make(chan struct{})
+	turnDone := make(chan struct{})
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				permReply := make(chan map[string]any, 1)
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						permReply <- msg
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "timer-sess"}})
+					case "session/load":
+						// Replay historical tool call + completion back-to-back -> must NOT record fake 1ms `took`.
+						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+							"sessionId": "replay-sess",
+							"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "hist-1", "name": "run_command", "kind": "execute", "status": "pending", "title": "go build"},
+						}})
+						time.Sleep(5 * time.Millisecond)
+						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+							"sessionId": "replay-sess",
+							"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "hist-1", "status": "completed"},
+						}})
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+					case "session/prompt":
+						go func(reqID any) {
+							// Batch two `pending` tools at T=0; t1 takes 130ms, then t2 runs for 25ms.
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "timer-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "run_command", "kind": "execute", "status": "pending", "title": "cmd1"},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "timer-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "name": "run_command", "kind": "execute", "status": "pending", "title": "cmd2"},
+							}})
+							time.Sleep(130 * time.Millisecond)
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "timer-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"},
+							}})
+							time.Sleep(25 * time.Millisecond)
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "timer-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": "completed"},
+							}})
+
+							// Tool 3 requires user approval: waits in `ask`, then runs until finishTool3 closes.
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "timer-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t3", "name": "run_command", "kind": "execute", "status": "pending", "title": "cmd3"},
+							}})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "perm-t3",
+								"method":  "session/request_permission",
+								"params": map[string]any{
+									"sessionId": "timer-sess",
+									"toolCall":  map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t3", "name": "run_command", "kind": "execute", "status": "pending"},
+									"options":   []map[string]any{{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"}},
+								},
+							})
+							<-permReply
+							<-finishTool3
+							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+								"sessionId": "timer-sess",
+								"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t3", "status": "completed"},
+							}})
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
+							close(turnDone)
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	findToolProps := func(v tern.View, key string) map[string]any {
+		if v.Main == nil {
+			return nil
+		}
+		for _, turnNode := range v.Main.Node().Children {
+			for _, child := range turnNode.Node().Children {
+				n := child.Node()
+				if n.Kind == tern.KindTool && n.Props["key"] == key {
+					return n.Props
+				}
+			}
+		}
+		return nil
+	}
+
+	app.SubmitPrompt("run tools")
+
+	// Wait until t3 is waiting on permission (`ask`).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if pr := findToolProps(app.SnapshotView(), "tc_t3"); pr != nil && pr["status"] == "ask" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Hold approval for 140ms to prove approval wait is NOT counted and `ask` has no running `age`.
+	time.Sleep(140 * time.Millisecond)
+	askProps := findToolProps(app.SnapshotView(), "tc_t3")
+	if askProps == nil || askProps["age"] != nil {
+		t.Fatalf("expected Asking tool to have nil age while waiting for user approval, got %#v", askProps)
+	}
+
+	// Verify t2 excluded t1's 130ms runtime!
+	t2Props := findToolProps(app.SnapshotView(), "tc_t2")
+	t2TookNum, ok := t2Props["took"].(json.Number)
+	if !ok {
+		t.Fatalf("expected numeric took on t2, got %#v", t2Props)
+	}
+	t2TookMs, _ := t2TookNum.Float64()
+	if t2TookMs >= 110 {
+		t.Fatalf("t2 took = %.0fms; expected < 110ms (must exclude t1's 130ms queue wait)", t2TookMs)
+	}
+
+	// Approve t3, verify live timer sends zero jitter `set age` ops across redraws, then complete after 35ms.
+	_ = app.HandleKey(tern.Key{Name: "y", Text: "y"})
+	rec := tern.NewReconciler("s1")
+	if _, err := rec.Diff(app.SnapshotView()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	ops, err := rec.Diff(app.SnapshotView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 0 {
+		b, _ := tern.Marshal(ops)
+		t.Fatalf("expected 0 redundant age-reset frame ops while tool runs, got: %s", string(b))
+	}
+
+	close(finishTool3)
+	<-turnDone
+	time.Sleep(20 * time.Millisecond)
+
+	t3Props := findToolProps(app.SnapshotView(), "tc_t3")
+	t3TookNum, ok := t3Props["took"].(json.Number)
+	if !ok {
+		t.Fatalf("expected numeric took on completed t3, got %#v", t3Props)
+	}
+	t3TookMs, _ := t3TookNum.Float64()
+	if t3TookMs >= 120 {
+		t.Fatalf("t3 took = %.0fms; expected < 120ms (must exclude 140ms approval wait)", t3TookMs)
+	}
+
+	// Finally verify `/resume` history replay does NOT stamp fake 1ms `took` onto replayed tools.
+	app.SubmitPrompt("/resume replay-sess")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pr := findToolProps(app.SnapshotView(), "tc_hist-1"); pr != nil {
+			if pr["took"] != nil {
+				t.Fatalf("expected replayed historical tool to have nil took, got %#v", pr["took"])
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for replayed session tool")
 }

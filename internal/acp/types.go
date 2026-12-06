@@ -43,13 +43,23 @@ type ClientCapabilities struct {
 	FS          FSCapabilities           `json:"fs"`
 	Terminal    bool                     `json:"terminal"`
 	Elicitation *ElicitationCapabilities `json:"elicitation,omitempty"`
+	Meta        *ClientCapabilitiesMeta  `json:"_meta,omitempty"`
 }
+
+// ClientCapabilitiesMeta carries standard ACP `_meta` capability extensions
+// expected by `agy acp` (`clientCapabilities._meta.elicitation.form`).
+type ClientCapabilitiesMeta struct {
+	Elicitation *ElicitationCapabilities `json:"elicitation,omitempty"`
+}
+
+// ElicitationCapabilityFlag serializes as `{}` when non-nil even with `omitempty`.
+type ElicitationCapabilityFlag struct{}
 
 // ElicitationCapabilities declares support for structured form (`ask_question`
 // in `/teamwork` & `/grill-me`) and URL confirmation elicitations.
 type ElicitationCapabilities struct {
-	Form map[string]any `json:"form,omitempty"`
-	URL  map[string]any `json:"url,omitempty"`
+	Form *ElicitationCapabilityFlag `json:"form,omitempty"`
+	URL  *ElicitationCapabilityFlag `json:"url,omitempty"`
 }
 
 // FSCapabilities declares workspace text file read/write support.
@@ -527,6 +537,7 @@ type PermissionOutcome struct {
 type ElicitationRequest struct {
 	RequestID       string          `json:"-"`
 	SessionID       string          `json:"sessionId,omitempty"`
+	ToolCallID      string          `json:"toolCallId,omitempty"`
 	ElicitationID   string          `json:"elicitationId,omitempty"`
 	Mode            string          `json:"mode,omitempty"`
 	Title           string          `json:"title,omitempty"`

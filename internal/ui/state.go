@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -65,10 +64,11 @@ const (
 	ItemNotice
 )
 
-// DiffBlock holds a precomputed unified diff and line counts for a tool call.
+// DiffBlock holds structured diff hunks, unified diff fallback, and line counts for a tool call.
 type DiffBlock struct {
 	Path    string
 	Unified string
+	Hunks   []ui.Hunk
 	Added   int
 	Deleted int
 }
@@ -86,9 +86,15 @@ type ToolEntry struct {
 	Output     string
 	ExitCode   *int
 	Diffs      []DiffBlock
+	QueuedAt   time.Time
 	StartedAt  time.Time
 	EndedAt    time.Time
 	Approved   ui.Approval
+
+	// Structured question summary captured for `ask_question` tool steps.
+	IsQuestion      bool
+	QuestionPrompts []string
+	QuestionSummary []ui.Pair
 
 	// Subagent / Swarm / Teamwork metadata extracted when Name is invoke_subagent / swarm / run_workflow.
 	IsSubagent        bool
@@ -102,17 +108,19 @@ type ToolEntry struct {
 
 // TurnItem is one chronological block in the transcript.
 type TurnItem struct {
-	ID        string
-	Kind      ItemKind
-	Text      string
-	Title     string
-	Tone      ui.Tone
-	Streaming bool
-	StartedAt time.Time
-	EndedAt   time.Time
-	Files     []string
-	Images    []ImageAttachment
-	Tool      *ToolEntry
+	ID         string
+	Kind       ItemKind
+	Text       string
+	Title      string
+	Meta       string
+	Tone       ui.Tone
+	Streaming  bool
+	StartedAt  time.Time
+	EndedAt    time.Time
+	Files      []string
+	Images     []ImageAttachment
+	Tool       *ToolEntry
+	Structured []tern.Element
 }
 
 // TurnFooter summarizes token usage or errors at the end of an assistant turn.
@@ -219,6 +227,9 @@ type App struct {
 
 	turns           []*ConversationTurn
 	toolIndex       map[string]*TurnItem
+	foldOverrides   map[string]bool
+	liveTimers      map[string]float64
+	activeTimerPass map[string]bool
 	plan            []acp.PlanEntry
 	showPlan        bool
 	expandAll       bool
@@ -240,6 +251,7 @@ type App struct {
 	completion           CompletionState
 	picker               *PickerMenu
 	showShortcuts        bool
+	prefsModal           prefsModalState
 	usageModal           usageModalState
 	contextModal         contextModalState
 	swarm                SwarmState
@@ -379,10 +391,12 @@ func NewApp(parent context.Context, opts Options) *App {
 		modeValue:       modeVal,
 		modeLabel:       prettyModeName(modeVal),
 		toolIndex:       make(map[string]*TurnItem),
+		foldOverrides:   make(map[string]bool),
 		swarm:           newSwarmState(),
 		autoFold:        true,
 		lastAct:         Activity{State: "idle"},
 	}
+	go a.probeGitBranchAsync()
 	return a
 }
 
@@ -512,7 +526,7 @@ func (a *App) renderLoop() {
 			pruned := a.pruneToastsLocked(time.Now())
 			swarmChanged := a.swarm.SyncFromDisk(a.sessionID, a.opts.BrainRoots)
 			artChanged := a.syncArtifactsLocked()
-			needTick := pruned || swarmChanged || artChanged || a.running
+			needTick := pruned || swarmChanged || artChanged
 			a.mu.Unlock()
 			if !needTick {
 				continue
@@ -524,7 +538,7 @@ func (a *App) renderLoop() {
 		view := a.BuildViewLocked()
 		act := a.computeActivityLocked()
 		isStreaming := a.running
-		wantEditorFocus := a.picker == nil && !a.showShortcuts && !a.usageModal.Open && !a.contextModal.Open && !a.swarm.BoardOpen && !a.artifactModal.Open && len(a.permQueue) == 0 && len(a.elicQueue) == 0
+		wantEditorFocus := a.picker == nil && !a.showShortcuts && !a.prefsModal.Open && !a.usageModal.Open && !a.contextModal.Open && !a.swarm.BoardOpen && !a.artifactModal.Open && len(a.permQueue) == 0 && len(a.elicQueue) == 0
 		a.mu.Unlock()
 
 		if a.tty != nil {
@@ -572,7 +586,7 @@ func (a *App) probeAgyVersionIfEmpty() {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	out, err := pathutil.BackgroundCommandContext(ctx, bin, "--version").Output()
 	if err != nil {
 		return
 	}
@@ -840,6 +854,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	wantMode := a.modeValue
 	a.turns = nil
 	a.toolIndex = make(map[string]*TurnItem)
+	a.liveTimers = nil
 	a.plan = nil
 	a.swarm.Reset()
 	a.artifacts = nil
@@ -900,7 +915,9 @@ func (a *App) applySessionStateLocked(st *acp.SessionState) {
 	if st == nil {
 		return
 	}
-	a.sessionID = st.SessionID
+	if st.SessionID != "" {
+		a.sessionID = st.SessionID
+	}
 	if st.Meta.Antigravity.Tier.Name != "" {
 		a.tierName = st.Meta.Antigravity.Tier.Name
 	}
@@ -1098,13 +1115,15 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 				it.EndedAt = now
 			}
 		}
-		if it.Tool != nil && (it.Tool.Status == "in_progress" || it.Tool.Status == "pending") {
+		if it.Tool != nil && (it.Tool.Status == "in_progress" || it.Tool.Status == "running" || it.Tool.Status == "pending") {
 			if err != nil {
 				it.Tool.Status = "cancelled"
 			} else {
 				it.Tool.Status = "completed"
 			}
-			it.Tool.EndedAt = now
+			if !it.Tool.StartedAt.IsZero() && it.Tool.EndedAt.IsZero() {
+				it.Tool.EndedAt = now
+			}
 		}
 	}
 
@@ -1338,12 +1357,16 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		}
 		a.closeStreamingItemsLocked(turn, now)
 		a.seqCounter++
+		var started time.Time
+		if !a.replaying {
+			started = now
+		}
 		turn.Items = append(turn.Items, &TurnItem{
 			ID:        fmt.Sprintf("th%d", a.seqCounter),
 			Kind:      ItemThought,
 			Text:      upd.Text,
 			Streaming: !a.replaying,
-			StartedAt: now,
+			StartedAt: started,
 		})
 
 	case acp.UpdateAgentMessageChunk:
@@ -1387,7 +1410,7 @@ func (a *App) closeStreamingItemsLocked(turn *ConversationTurn, now time.Time) {
 	for _, it := range turn.Items {
 		if it.Streaming {
 			it.Streaming = false
-			if it.EndedAt.IsZero() {
+			if !a.replaying && !it.StartedAt.IsZero() && it.EndedAt.IsZero() {
 				it.EndedAt = now
 			}
 		}
@@ -1413,15 +1436,19 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 
 	item, exists := a.toolIndex[id]
 	if !exists {
+		var queuedAt time.Time
+		if !a.replaying {
+			queuedAt = now
+		}
 		entry := &ToolEntry{
-			ID:        id,
-			StartedAt: now,
+			ID:       id,
+			QueuedAt: queuedAt,
 		}
 		item = &TurnItem{
 			ID:        "tc_" + sanitizeKey(id),
 			Kind:      ItemTool,
 			Tool:      entry,
-			StartedAt: now,
+			StartedAt: queuedAt,
 		}
 		a.toolIndex[id] = item
 		turn.Items = append(turn.Items, item)
@@ -1439,8 +1466,36 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 	}
 	if tc.Status != "" {
 		e.Status = tc.Status
-		if (tc.Status == "completed" || tc.Status == "failed" || tc.Status == "cancelled") && e.EndedAt.IsZero() {
-			e.EndedAt = now
+		if !a.replaying {
+			switch tc.Status {
+			case "in_progress", "running":
+				if e.StartedAt.IsZero() {
+					e.StartedAt = now
+					item.StartedAt = now
+				}
+			case "ask":
+				e.StartedAt = time.Time{}
+			case "completed", "done", "failed", "error", "cancelled":
+				if e.EndedAt.IsZero() {
+					if e.StartedAt.IsZero() && exists && !e.QueuedAt.IsZero() && tc.Status != "cancelled" {
+						start := e.QueuedAt
+						for _, prev := range turn.Items {
+							if prev == item {
+								break
+							}
+							if prev.Tool != nil && !prev.Tool.EndedAt.IsZero() && prev.Tool.EndedAt.After(start) && !prev.Tool.EndedAt.After(now) {
+								start = prev.Tool.EndedAt
+							}
+						}
+						e.StartedAt = start
+						item.StartedAt = start
+					}
+					if !e.StartedAt.IsZero() {
+						e.EndedAt = now
+						item.EndedAt = now
+					}
+				}
+			}
 		}
 	}
 
@@ -1451,6 +1506,32 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 	}
 	if e.IsSubagent {
 		item.Kind = ItemSubagent
+	}
+	if !a.replaying {
+		a.promoteLeadingPendingToolLocked(turn, now)
+	}
+}
+
+// promoteLeadingPendingToolLocked starts the execution clock on the first active
+// `"pending"` tool in `turn` when no earlier tool is running or waiting on user approval.
+func (a *App) promoteLeadingPendingToolLocked(turn *ConversationTurn, now time.Time) {
+	if turn == nil || len(a.permQueue) > 0 || len(a.elicQueue) > 0 {
+		return
+	}
+	for _, it := range turn.Items {
+		if it.Tool == nil {
+			continue
+		}
+		switch it.Tool.Status {
+		case "in_progress", "running", "ask":
+			return
+		case "pending", "":
+			if it.Tool.StartedAt.IsZero() {
+				it.Tool.StartedAt = now
+				it.StartedAt = now
+			}
+			return
+		}
 	}
 }
 
@@ -1487,6 +1568,14 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 		default:
 			e.SubagentRole = "Swarm"
 			e.SubagentTask = firstNonEmptyStr(act, e.Title)
+		}
+
+	case "ask_question", "default_api:ask_question":
+		e.IsQuestion = true
+		e.QuestionPrompts = extractQuestionPromptsFromArgs(tc.Args)
+		if len(e.QuestionPrompts) > 0 {
+			e.Target = e.QuestionPrompts[0]
+			e.TargetKind = ui.TargetText
 		}
 
 	case "invoke_subagent", "run_workflow":
@@ -1540,17 +1629,35 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 		e.Output = out
 	}
 
+	hintLine := 0
+	if len(tc.Locations) > 0 && tc.Locations[0].Line > 0 {
+		hintLine = tc.Locations[0].Line
+	}
+
 	var diffs []DiffBlock
 	for _, c := range tc.Content {
 		if c.Type == "diff" {
 			disp := pathutil.DisplayPath(c.Path, cwd)
-			patch, add, del := acp.UnifiedDiff(disp, c.OldText, c.NewText)
-			if patch != "" {
+			diskText := readDiskSnippetSource(c.Path, cwd)
+			baseLine := acp.ResolveSnippetBaseLine(diskText, c.OldText, c.NewText, hintLine)
+			res := acp.ComputeDiff(disp, c.OldText, c.NewText, baseLine)
+			if res.Unified != "" || len(res.Hunks) > 0 {
+				uiHunks := make([]ui.Hunk, 0, len(res.Hunks))
+				for _, hk := range res.Hunks {
+					osLine := hk.OldStart
+					nsLine := hk.NewStart
+					uiHunks = append(uiHunks, ui.Hunk{
+						OldStart: &osLine,
+						NewStart: &nsLine,
+						Lines:    hk.Lines,
+					})
+				}
 				diffs = append(diffs, DiffBlock{
 					Path:    disp,
-					Unified: patch,
-					Added:   add,
-					Deleted: del,
+					Unified: res.Unified,
+					Hunks:   uiHunks,
+					Added:   res.Added,
+					Deleted: res.Deleted,
 				})
 			}
 		}
@@ -1579,6 +1686,7 @@ func (a *App) onPermissionRequest(ctx context.Context, req acp.PermissionRequest
 		a.upsertToolCallLocked(req.ToolCall, time.Now())
 		if it, ok := a.toolIndex[req.ToolCall.ToolCallID]; ok && it.Tool != nil {
 			it.Tool.Status = "ask"
+			it.Tool.StartedAt = time.Time{}
 		}
 	}
 	a.mu.Unlock()
@@ -1632,9 +1740,14 @@ func (a *App) resolvePermissionLocked(allow bool, always bool, cancelTurn bool) 
 		if it, ok := a.toolIndex[tcID]; ok && it.Tool != nil {
 			it.Tool.Approved = badge
 			if allow && !cancelTurn {
+				now := time.Now()
 				it.Tool.Status = "in_progress"
+				it.Tool.StartedAt = now
+				it.StartedAt = now
 			} else {
 				it.Tool.Status = "cancelled"
+				it.Tool.StartedAt = time.Time{}
+				it.Tool.EndedAt = time.Time{}
 			}
 		}
 	}
@@ -1677,10 +1790,35 @@ func (a *App) resolveElicitationLocked(accept bool) {
 			Action:  "accept",
 			Content: front.BuildAcceptContent(),
 		}
+		a.attachElicitationSummaryLocked(front)
 	}
 	select {
 	case front.ReplyCh <- resp:
 	default:
+	}
+}
+
+func (a *App) attachElicitationSummaryLocked(es *elicitationSession) {
+	pairs := es.SummaryPairs()
+	if len(pairs) == 0 {
+		return
+	}
+	if tcID := es.Req.ToolCallID; tcID != "" {
+		if it, ok := a.toolIndex[tcID]; ok && it.Tool != nil {
+			it.Tool.QuestionSummary = pairs
+			return
+		}
+	}
+	if len(a.turns) == 0 {
+		return
+	}
+	last := a.turns[len(a.turns)-1]
+	for i := len(last.Items) - 1; i >= 0; i-- {
+		it := last.Items[i]
+		if it.Tool != nil && it.Tool.IsQuestion {
+			it.Tool.QuestionSummary = pairs
+			return
+		}
 	}
 }
 
@@ -1770,30 +1908,7 @@ func (a *App) HandleKey(k tern.Key) error {
 
 	// 2c. Artifact Review sheet (`/artifact`, `Ctrl+R`).
 	if a.artifactModal.Open {
-		switch {
-		case k.Is("escape"), k.Is("q"):
-			a.artifactModal.Open = false
-		case k.Is("[") && a.artifactModal.SelectedIndex > 0:
-			a.artifactModal.SelectedIndex--
-		case k.Is("]") && a.artifactModal.SelectedIndex+1 < len(a.artifacts):
-			a.artifactModal.SelectedIndex++
-		case k.Is("c") && len(a.artifacts) > 0:
-			txt := a.artifacts[max(0, min(a.artifactModal.SelectedIndex, len(a.artifacts)-1))].Content
-			go func() {
-				if err := writeSystemClipboard(txt); err == nil {
-					a.pushToast("success", "Copied artifact Markdown to clipboard")
-				}
-			}()
-		case k.Is("enter") && len(a.artifacts) > 0 && !a.running:
-			cur := a.artifacts[max(0, min(a.artifactModal.SelectedIndex, len(a.artifacts)-1))]
-			if cur.RequestFeedback {
-				a.artifactModal.Open = false
-				a.artifactModal.DismissedStamp = a.artifactsStamp
-				go a.SubmitPrompt("Proceed with the plan.")
-			} else {
-				a.artifactModal.Open = false
-			}
-		}
+		a.handleArtifactModalKeyLocked(k)
 		return nil
 	}
 
@@ -1802,6 +1917,12 @@ func (a *App) HandleKey(k tern.Key) error {
 		if k.Is("escape") || k.Is("enter") || k.Is("q") || k.Text == "?" {
 			a.showShortcuts = false
 		}
+		return nil
+	}
+
+	// 3a. Native settings sheet (`/config`).
+	if a.prefsModal.Open {
+		a.handlePrefsModalKeyLocked(k)
 		return nil
 	}
 
@@ -1885,6 +2006,7 @@ func (a *App) HandleKey(k tern.Key) error {
 		return nil
 	case k.Is("ctrl+o"):
 		a.expandAll = !a.expandAll
+		clear(a.foldOverrides)
 		return nil
 	case empty && k.Text == "?" && !k.Ctrl && !k.Alt && !k.Meta:
 		a.showShortcuts = true
@@ -2132,7 +2254,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 
 	switch cmd {
 	case "config", "settings":
-		go a.OpenSettingsMenu()
+		a.prefsModal.Open = true
 		return true
 
 	case "model", "models":
@@ -2428,54 +2550,6 @@ func (a *App) applyOptimisticOptionLocked(configID, value string) {
 	}
 }
 
-// OpenSettingsMenu opens the native `/config` menu matching `agy`'s configuration options.
-func (a *App) OpenSettingsMenu() {
-	a.mu.Lock()
-	curModel := a.modelLabel
-	curEffort := a.effortLabel
-	curMode := a.modeLabel
-	_, hasTL := acp.FindConfig(a.configOpts, "thought_level")
-	items := []PickerChoice{
-		{
-			ID:     "mode",
-			Label:  "Agent Mode",
-			Detail: curMode + " · Shift+Tab to cycle",
-			OnPick: func() {
-				a.OpenConfigPicker("mode", "Agent Mode", "sliders", "Search agent modes…")
-			},
-		},
-		{
-			ID:     "model",
-			Label:  "Model",
-			Detail: curModel,
-			OnPick: func() {
-				a.OpenConfigPicker("model", "Select Model", "model", "Search models…")
-			},
-		},
-	}
-	if hasTL {
-		items = append(items, PickerChoice{
-			ID:     "effort",
-			Label:  "Thinking Level",
-			Detail: curEffort,
-			OnPick: func() {
-				a.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-			},
-		})
-	}
-	menu := &PickerMenu{
-		Title:       "Antigravity Configuration",
-		Subtitle:    "Select a setting to change",
-		Icon:        "sliders",
-		Placeholder: "Filter settings…",
-		Noun:        "settings",
-		Items:       items,
-	}
-	a.picker = menu
-	a.mu.Unlock()
-	a.requestRedraw()
-}
-
 // RefreshAccountUsage opens/updates the `/usage` modal by invoking `agy usage --json`
 // with a generous 35s timeout (since `agy usage` performs a live remote quota fetch
 // that typically takes ~9-13s on cold start).
@@ -2513,7 +2587,7 @@ func (a *App) RefreshAccountUsage(force bool) {
 
 	ctx, cancel := context.WithTimeout(a.ctx, 35*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "usage", "--json").Output()
+	out, err := pathutil.BackgroundCommandContext(ctx, bin, "usage", "--json").Output()
 	if err != nil {
 		a.mu.Lock()
 		a.usageModal.Loading = false
@@ -2748,11 +2822,14 @@ func (a *App) ResetToNewSession() {
 	a.drainBlockedRequestsLocked(true)
 	a.turns = nil
 	a.toolIndex = make(map[string]*TurnItem)
+	clear(a.foldOverrides)
+	clear(a.liveTimers)
 	a.plan = nil
 	a.swarm.Reset()
 	a.artifacts = nil
 	a.artifactsStamp = 0
 	a.artifactModal = artifactModalState{}
+	a.prefsModal = prefsModalState{}
 	a.contextModal = contextModalState{}
 	a.parentStack = nil
 	a.viewingSubagentLabel = ""
@@ -2863,6 +2940,96 @@ func (a *App) computeActivityLocked() Activity {
 	return a.lastAct
 }
 
+func (a *App) probeGitBranchAsync() {
+	a.mu.Lock()
+	cwd := a.cwd
+	a.mu.Unlock()
+	if strings.TrimSpace(cwd) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 400*time.Millisecond)
+	defer cancel()
+	out, err := pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	if err != nil {
+		return
+	}
+	b := strings.TrimSpace(string(out))
+	if b != "" && b != "HEAD" {
+		a.mu.Lock()
+		a.gitBranch = b
+		a.gitBranchChecked = time.Now()
+		a.mu.Unlock()
+		a.requestRedraw()
+	}
+}
+
+func readDiskSnippetSource(rawPath, cwd string) string {
+	norm := pathutil.NormalizeACPPath(rawPath)
+	if norm == "" {
+		return ""
+	}
+	if !filepath.IsAbs(norm) && cwd != "" {
+		norm = filepath.Join(cwd, norm)
+	}
+	info, err := os.Stat(norm)
+	if err != nil || info.IsDir() || info.Size() > 2*1024*1024 {
+		return ""
+	}
+	data, err := os.ReadFile(norm)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func extractQuestionPromptsFromArgs(args map[string]any) []string {
+	rawQs, ok := args["questions"]
+	if !ok {
+		return nil
+	}
+	list, ok := rawQs.([]any)
+	if !ok {
+		return nil
+	}
+	var prompts []string
+	for _, elem := range list {
+		if m, ok := elem.(map[string]any); ok {
+			if q, ok := m["question"].(string); ok && strings.TrimSpace(q) != "" {
+				prompts = append(prompts, strings.TrimSpace(q))
+			}
+		}
+	}
+	return prompts
+}
+
+func (a *App) appendStructuredNoticeLocked(title, meta string, tone ui.Tone, children ...tern.Element) {
+	a.seqCounter++
+	turn := a.currentTurnLocked(time.Now())
+	turn.Items = append(turn.Items, &TurnItem{
+		ID:         fmt.Sprintf("notice%d", a.seqCounter),
+		Kind:       ItemNotice,
+		Title:      title,
+		Meta:       meta,
+		Tone:       tone,
+		Structured: children,
+	})
+}
+
+func (a *App) hasInlinePermissionCardLocked() bool {
+	if len(a.permQueue) == 0 {
+		return false
+	}
+	if a.swarm.BoardOpen || a.artifactModal.Open || a.prefsModal.Open || a.usageModal.Open || a.contextModal.Open || a.showShortcuts || a.picker != nil {
+		return false
+	}
+	tcID := a.permQueue[0].Req.ToolCall.ToolCallID
+	if tcID == "" {
+		return false
+	}
+	it, ok := a.toolIndex[tcID]
+	return ok && it != nil && it.Tool != nil
+}
+
 func (a *App) gitBranchLocked() string {
 	if time.Since(a.gitBranchChecked) < 10*time.Second {
 		return a.gitBranch
@@ -2870,7 +3037,7 @@ func (a *App) gitBranchLocked() string {
 	a.gitBranchChecked = time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", a.cwd, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	out, err := pathutil.BackgroundCommandContext(ctx, "git", "-C", a.cwd, "rev-parse", "--abbrev-ref", "HEAD").Output()
 	if err == nil {
 		b := strings.TrimSpace(string(out))
 		if b != "" && b != "HEAD" {

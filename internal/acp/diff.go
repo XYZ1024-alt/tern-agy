@@ -10,9 +10,34 @@ const (
 	maxLCSCells      = 4_000_000
 )
 
+// DiffHunk represents one structured unified diff hunk with 1-based line numbers.
+type DiffHunk struct {
+	OldStart int
+	NewStart int
+	Lines    []string
+}
+
+// DiffResult holds both structured hunks and unified diff text for a file change.
+type DiffResult struct {
+	Unified string
+	Hunks   []DiffHunk
+	Added   int
+	Deleted int
+}
+
 // UnifiedDiff computes a standard unified diff and line-change counts from
-// oldText and newText for rendering in TSP `ui.Diff` nodes.
+// oldText and newText starting at line 1.
 func UnifiedDiff(path, oldText, newText string) (diff string, added int, deleted int) {
+	res := ComputeDiff(path, oldText, newText, 1)
+	return res.Unified, res.Added, res.Deleted
+}
+
+// ComputeDiff computes structured diff hunks and unified diff text, rebasing
+// snippet line numbers onto baseLine (1-based) when > 1.
+func ComputeDiff(path, oldText, newText string, baseLine int) DiffResult {
+	if baseLine < 1 {
+		baseLine = 1
+	}
 	oldLines := splitDiffLines(oldText)
 	newLines := splitDiffLines(newText)
 	if len(oldLines) == len(newLines) {
@@ -24,11 +49,12 @@ func UnifiedDiff(path, oldText, newText string) (diff string, added int, deleted
 			}
 		}
 		if same {
-			return "", 0, 0
+			return DiffResult{}
 		}
 	}
 
 	ops := computeEditOps(oldLines, newLines)
+	added, deleted := 0, 0
 	for _, op := range ops {
 		switch op.kind {
 		case '+':
@@ -38,7 +64,7 @@ func UnifiedDiff(path, oldText, newText string) (diff string, added int, deleted
 		}
 	}
 	if added == 0 && deleted == 0 {
-		return "", 0, 0
+		return DiffResult{}
 	}
 
 	headerPath := strings.TrimPrefix(strings.ReplaceAll(path, "\\", "/"), "/")
@@ -65,6 +91,8 @@ func UnifiedDiff(path, oldText, newText string) (diff string, added int, deleted
 		}
 	}
 
+	lineOffset := baseLine - 1
+	hunks := make([]DiffHunk, 0, len(changes))
 	for _, h := range changes {
 		oldStart, oldCount := 0, 0
 		newStart, newCount := 0, 0
@@ -89,16 +117,104 @@ func UnifiedDiff(path, oldText, newText string) (diff string, added int, deleted
 		if newStart == 0 {
 			newStart = 1
 		}
+		oldStart += lineOffset
+		newStart += lineOffset
+
 		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldStart, oldCount, newStart, newCount)
+		hunkLines := make([]string, 0, h.end-h.start)
 		for i := h.start; i < h.end; i++ {
 			op := ops[i]
-			b.WriteByte(op.kind)
-			b.WriteString(op.text)
+			line := string(op.kind) + op.text
+			hunkLines = append(hunkLines, line)
+			b.WriteString(line)
 			b.WriteByte('\n')
+		}
+		hunks = append(hunks, DiffHunk{
+			OldStart: oldStart,
+			NewStart: newStart,
+			Lines:    hunkLines,
+		})
+	}
+
+	return DiffResult{
+		Unified: strings.TrimRight(b.String(), "\n"),
+		Hunks:   hunks,
+		Added:   added,
+		Deleted: deleted,
+	}
+}
+
+// ResolveSnippetBaseLine determines the 1-based starting line of an edit snippet
+// within fullFileContent (when available), falling back to hintLine for partial snippets.
+func ResolveSnippetBaseLine(fullFileContent, oldText, newText string, hintLine int) int {
+	normFile := normalizeLF(fullFileContent)
+	normOld := strings.TrimSuffix(normalizeLF(oldText), "\n")
+	normNew := strings.TrimSuffix(normalizeLF(newText), "\n")
+
+	if normFile != "" {
+		trimmedFile := strings.TrimSuffix(normFile, "\n")
+		if (normOld != "" && normOld == trimmedFile) || (normNew != "" && normNew == trimmedFile) {
+			return 1
+		}
+		if normOld != "" {
+			if ln := findNearestOccurrenceLine(normFile, normOld, hintLine); ln > 0 {
+				return ln
+			}
+		}
+		if normNew != "" {
+			if ln := findNearestOccurrenceLine(normFile, normNew, hintLine); ln > 0 {
+				return ln
+			}
 		}
 	}
 
-	return strings.TrimRight(b.String(), "\n"), added, deleted
+	if hintLine > 1 {
+		return hintLine
+	}
+	return 1
+}
+
+func findNearestOccurrenceLine(haystack, needle string, hintLine int) int {
+	if needle == "" || haystack == "" {
+		return 0
+	}
+	bestLine := 0
+	bestDist := int(^uint(0) >> 1)
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			break
+		}
+		pos := offset + idx
+		// Ensure match aligns on line boundaries when possible.
+		atLineStart := pos == 0 || haystack[pos-1] == '\n'
+		endPos := pos + len(needle)
+		atLineEnd := endPos == len(haystack) || haystack[endPos] == '\n'
+		if atLineStart && atLineEnd {
+			line := 1 + strings.Count(haystack[:pos], "\n")
+			if hintLine <= 0 {
+				return line
+			}
+			dist := line - hintLine
+			if dist < 0 {
+				dist = -dist
+			}
+			if dist < bestDist {
+				bestDist = dist
+				bestLine = line
+			}
+		}
+		offset = pos + 1
+		if offset >= len(haystack) {
+			break
+		}
+	}
+	return bestLine
+}
+
+func normalizeLF(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
 }
 
 type editOp struct {
@@ -112,7 +228,7 @@ func splitDiffLines(s string) []string {
 	if s == "" {
 		return nil
 	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = normalizeLF(s)
 	s = strings.TrimSuffix(s, "\n")
 	return strings.Split(s, "\n")
 }
@@ -136,7 +252,7 @@ func computeEditOps(oldLines, newLines []string) []editOp {
 	}
 
 	midOld := oldLines[prefix:oldEnd]
-	midNew := newLines[prefix:newEnd]
+	midNew := oldLinesSlice(newLines, prefix, newEnd)
 	m, n := len(midOld), len(midNew)
 
 	if m == 0 {
@@ -148,7 +264,6 @@ func computeEditOps(oldLines, newLines []string) []editOp {
 			ops = append(ops, editOp{kind: '-', text: midOld[i], oldLine: prefix + i + 1})
 		}
 	} else if m*n > maxLCSCells {
-		// Fallback for massive whole-file rewrites to keep memory bounded.
 		for i := 0; i < m; i++ {
 			ops = append(ops, editOp{kind: '-', text: midOld[i], oldLine: prefix + i + 1})
 		}
@@ -194,4 +309,8 @@ func computeEditOps(oldLines, newLines []string) []editOp {
 		})
 	}
 	return ops
+}
+
+func oldLinesSlice(lines []string, start, end int) []string {
+	return lines[start:end]
 }

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
+	"github.com/stencil-hq/tern-sdk/go/tern"
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 // OpenSkillsPicker opens an interactive searchable `ui.Picker` displaying all
@@ -57,12 +59,12 @@ func (a *App) OpenSkillsPicker() {
 		}
 		seen[key] = true
 		cmdToken := "/" + c.Name + " "
-		preview := fmt.Sprintf("### `/%s`\n\n- **Source**: `agy acp`\n\n%s", c.Name, firstNonEmptyStr(c.Description, "_No description_"))
+		preview := fmt.Sprintf("### `/%s`\n\n%s", c.Name, firstNonEmptyStr(c.Description, "_No description_"))
 		choices = append(choices, PickerChoice{
 			ID:      c.Name,
 			Label:   "/" + c.Name,
 			Detail:  truncateSingleLine(c.Description, 72),
-			Badges:  []string{"acp"},
+			Badges:  []string{"session"},
 			Preview: preview,
 			OnPick: func() {
 				a.insertSkillIntoComposer(cmdToken)
@@ -104,7 +106,7 @@ func (a *App) ReloadLocalSkills() {
 }
 
 // RunAgyCLICard executes a non-interactive `agy` management subcommand (`mcp`,
-// `plugin`, `agents`, `changelog`) and appends a clean markdown card to the view.
+// `plugin`, `agents`, `changelog`) and appends a structured table or markdown card.
 func (a *App) RunAgyCLICard(title string, args ...string) {
 	a.mu.Lock()
 	bin := a.opts.AgyBinary
@@ -124,19 +126,39 @@ func (a *App) RunAgyCLICard(title string, args ...string) {
 	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := pathutil.BackgroundCommandContext(ctx, bin, args...)
 	cmd.Dir = cwd
 	out, err := cmd.CombinedOutput()
 	cleaned := strings.TrimSpace(stripANSICodes(string(out)))
 
+	subcmd := ""
+	if len(args) > 0 {
+		subcmd = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	if err == nil && cleaned != "" && (subcmd == "mcp" || subcmd == "plugin" || subcmd == "plugins" || subcmd == "agents") {
+		if tbl, rowCount, ok := buildCLITableElement(cleaned); ok {
+			meta := fmt.Sprintf("%d entries", rowCount)
+			if rowCount == 1 {
+				meta = "1 entry"
+			}
+			a.mu.Lock()
+			a.appendStructuredNoticeLocked(title, meta, ui.ToneInfo, tbl)
+			a.mu.Unlock()
+			a.requestRedraw()
+			return
+		}
+	}
+
 	var md string
 	switch {
 	case err != nil && cleaned != "":
-		md = fmt.Sprintf("```text\n%s\n```\n\n_Command exited with: `%v`_", limitLines(cleaned, 120), err)
+		md = fmt.Sprintf("```text\n%s\n```\n\n_Exited with `%v`_", limitLines(cleaned, 120), err)
 	case err != nil:
 		md = fmt.Sprintf("_Failed to run `agy %s`: `%v`_", strings.Join(args, " "), err)
 	case cleaned == "":
 		md = "_No entries configured._"
+	case !strings.Contains(cleaned, "\n") && len(cleaned) < 120:
+		md = "_" + cleaned + "_"
 	default:
 		md = fmt.Sprintf("```text\n%s\n```", limitLines(cleaned, 120))
 	}
@@ -152,7 +174,7 @@ func (a *App) ShowContextSummary() {
 	a.OpenContextModal()
 }
 
-// ShowWorkspaceDiff runs `git diff` in the active workspace and renders changes.
+// ShowWorkspaceDiff runs `git diff` in the active workspace and renders per-file `ui.Diff` cards.
 func (a *App) ShowWorkspaceDiff() {
 	a.mu.Lock()
 	cwd := a.cwd
@@ -161,35 +183,343 @@ func (a *App) ShowWorkspaceDiff() {
 	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 	defer cancel()
 
-	diffOut, err := exec.CommandContext(ctx, "git", "-C", cwd, "diff", "HEAD").Output()
+	diffOut, err := pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "diff", "HEAD").Output()
 	if err != nil {
-		diffOut, _ = exec.CommandContext(ctx, "git", "-C", cwd, "diff").Output()
+		diffOut, _ = pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "diff").Output()
 	}
-	statusOut, _ := exec.CommandContext(ctx, "git", "-C", cwd, "status", "--short").Output()
+	statusOut, _ := pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "status", "--short").Output()
 
 	patch := strings.TrimSpace(string(diffOut))
 	shortStat := strings.TrimSpace(string(statusOut))
 	if patch == "" && shortStat == "" {
-		a.pushToast("info", "Working tree is clean (no uncommitted git changes)")
+		a.pushToast("info", "Working tree is clean")
 		return
 	}
 
-	var b strings.Builder
-	if shortStat != "" {
-		b.WriteString("**Modified / Untracked Files**\n```text\n")
-		b.WriteString(limitLines(shortStat, 40))
-		b.WriteString("\n```\n\n")
+	fileDiffs := splitGitDiffByFile(patch)
+	untracked := extractUntrackedStatusPaths(shortStat)
+
+	var children []tern.Element
+	totalAdded, totalRemoved := 0, 0
+	for i, fd := range fileDiffs {
+		totalAdded += fd.Added
+		totalRemoved += fd.Removed
+		children = append(children, ui.Card{
+			Common:      ui.Common{Key: fmt.Sprintf("f%d", i)},
+			Inset:       true,
+			Collapsible: true,
+			Collapsed:   i >= 5,
+			Head:        ui.Spans(ui.Span{T: fd.Path, S: "path strong"}),
+			Meta: ui.Spans(
+				ui.Span{T: fmt.Sprintf("+%d", fd.Added), S: "ins mono"},
+				ui.Span{T: " "},
+				ui.Span{T: fmt.Sprintf("−%d", fd.Removed), S: "del mono"},
+			),
+			Children: ui.Nodes(
+				ui.Diff{
+					Common: ui.Common{Key: "diff"},
+					Path:   fd.Path,
+					Text:   fd.Patch,
+					Mode:   ui.DiffAuto,
+				},
+			),
+		})
 	}
-	if patch != "" {
-		b.WriteString("```diff\n")
-		b.WriteString(limitLines(patch, 160))
-		b.WriteString("\n```")
+
+	if len(untracked) > 0 {
+		var spans []ui.Span
+		spans = append(spans, ui.Span{T: "Untracked: ", S: "muted"})
+		for i, p := range untracked {
+			if i > 0 {
+				spans = append(spans, ui.Span{T: "  "})
+			}
+			spans = append(spans, ui.Span{T: p, S: "path"})
+		}
+		children = append(children, ui.Text{
+			Common: ui.Common{Key: "untracked"},
+			Spans:  spans,
+			Wrap:   ui.WrapWord,
+		})
+	}
+
+	if len(children) == 0 && shortStat != "" {
+		children = append(children, ui.Code{
+			Common: ui.Common{Key: "status"},
+			Lang:   "text",
+			Text:   limitLines(shortStat, 40),
+		})
+	}
+
+	var metaParts []string
+	if len(fileDiffs) > 0 {
+		noun := "files"
+		if len(fileDiffs) == 1 {
+			noun = "file"
+		}
+		metaParts = append(metaParts, fmt.Sprintf("%d %s", len(fileDiffs), noun))
+		metaParts = append(metaParts, fmt.Sprintf("+%d −%d", totalAdded, totalRemoved))
+	}
+	if len(untracked) > 0 {
+		metaParts = append(metaParts, fmt.Sprintf("%d untracked", len(untracked)))
 	}
 
 	a.mu.Lock()
-	a.appendLocalNoticeLocked("Workspace Git Diff", b.String())
+	a.appendStructuredNoticeLocked("Workspace Changes", strings.Join(metaParts, " · "), ui.ToneInfo, children...)
 	a.mu.Unlock()
 	a.requestRedraw()
+}
+
+type gitFileDiff struct {
+	Path    string
+	Patch   string
+	Added   int
+	Removed int
+}
+
+func splitGitDiffByFile(patch string) []gitFileDiff {
+	trimmed := strings.TrimSpace(patch)
+	if trimmed == "" {
+		return nil
+	}
+	var chunks []string
+	const marker = "\ndiff --git "
+	rest := trimmed
+	for {
+		idx := strings.Index(rest, marker)
+		if idx < 0 {
+			chunks = append(chunks, rest)
+			break
+		}
+		chunks = append(chunks, rest[:idx])
+		rest = rest[idx+1:]
+	}
+
+	out := make([]gitFileDiff, 0, len(chunks))
+	for _, ch := range chunks {
+		ch = strings.TrimSpace(ch)
+		if ch == "" {
+			continue
+		}
+		var filePath string
+		added, removed := 0, 0
+		for _, line := range strings.Split(ch, "\n") {
+			switch {
+			case strings.HasPrefix(line, "diff --git ") && filePath == "":
+				fields := strings.Fields(line)
+				if len(fields) >= 4 {
+					filePath = strings.TrimPrefix(fields[len(fields)-1], "b/")
+				}
+			case strings.HasPrefix(line, "+++ b/"):
+				filePath = strings.TrimPrefix(line, "+++ b/")
+			case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+				added++
+			case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
+				removed++
+			}
+		}
+		if filePath == "" {
+			filePath = "changes.diff"
+		}
+		out = append(out, gitFileDiff{
+			Path:    filePath,
+			Patch:   ch,
+			Added:   added,
+			Removed: removed,
+		})
+	}
+	return out
+}
+
+func extractUntrackedStatusPaths(shortStat string) []string {
+	var out []string
+	for _, line := range strings.Split(shortStat, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "?? ") {
+			p := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func buildCLITableElement(cleaned string) (tern.Element, int, bool) {
+	var rawRows [][]string
+	for _, rawLine := range strings.Split(cleaned, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || isTableDividerLine(line) {
+			continue
+		}
+		cols := splitCLIColumns(line)
+		if len(cols) < 2 {
+			continue
+		}
+		rawRows = append(rawRows, cols)
+	}
+	if len(rawRows) == 0 {
+		return nil, 0, false
+	}
+
+	headers := []string{"Name", "Status", "Details"}
+	dataRows := rawRows
+	if looksLikeCLIHeaderRow(rawRows[0]) {
+		if len(rawRows) < 2 {
+			return nil, 0, false
+		}
+		headers = rawRows[0]
+		dataRows = rawRows[1:]
+	} else {
+		maxCols := 0
+		for _, r := range dataRows {
+			maxCols = max(maxCols, len(r))
+		}
+		if maxCols == 2 {
+			headers = []string{"Name", "Details"}
+		}
+	}
+
+	numCols := min(4, len(headers))
+	cols := make([]ui.Column, numCols)
+	for i := range numCols {
+		cid := fmt.Sprintf("c%d", i)
+		head := headers[i]
+		cols[i] = ui.Column{
+			ID:   cid,
+			Head: ui.T(head),
+			Mono: i == 0,
+		}
+		if i == numCols-1 {
+			cols[i].Grow = 1
+		}
+	}
+
+	trows := make([]ui.TableRow, 0, len(dataRows))
+	for ri, r := range dataRows {
+		cells := make(map[string]ui.Cell, numCols)
+		for ci := range numCols {
+			cid := fmt.Sprintf("c%d", ci)
+			val := ""
+			if ci < len(r) {
+				if ci == numCols-1 && len(r) > numCols {
+					val = strings.Join(r[ci:], " · ")
+				} else {
+					val = r[ci]
+				}
+			}
+			if tone, isBadge := cliStatusBadgeTone(val); isBadge && ci > 0 {
+				cells[cid] = ui.BadgeCell{Text: val, Tone: tone}
+			} else {
+				cells[cid] = ui.T(val)
+			}
+		}
+		trows = append(trows, ui.TableRow{
+			ID:    fmt.Sprintf("r%d", ri),
+			Cells: cells,
+		})
+	}
+
+	return ui.Table{
+		Common: ui.Common{Key: "tbl"},
+		Cols:   cols,
+		Rows:   trows,
+	}, len(trows), true
+}
+
+func isTableDividerLine(line string) bool {
+	for _, r := range line {
+		switch r {
+		case '-', '─', '═', '=', '+', '┼', '┴', '┬', '|', '│', ' ':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func splitCLIColumns(line string) []string {
+	trimmed := strings.TrimLeft(line, "•-*› ")
+	if strings.Contains(trimmed, "│") {
+		parts := strings.Split(trimmed, "│")
+		var cols []string
+		for _, p := range parts {
+			if c := strings.TrimSpace(p); c != "" {
+				cols = append(cols, c)
+			}
+		}
+		if len(cols) >= 2 {
+			return cols
+		}
+	}
+	// Split on runs of >= 2 spaces or tabs.
+	var cols []string
+	var cur strings.Builder
+	spaces := 0
+	for _, r := range trimmed {
+		if r == '\t' {
+			if cur.Len() > 0 {
+				cols = append(cols, strings.TrimSpace(cur.String()))
+				cur.Reset()
+			}
+			spaces = 0
+			continue
+		}
+		if r == ' ' {
+			spaces++
+			if spaces >= 2 {
+				if cur.Len() > 0 {
+					cols = append(cols, strings.TrimSpace(cur.String()))
+					cur.Reset()
+				}
+				continue
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		spaces = 0
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		cols = append(cols, strings.TrimSpace(cur.String()))
+	}
+	if len(cols) >= 2 {
+		return cols
+	}
+	for _, sep := range []string{" — ", " - ", ": "} {
+		if left, right, ok := strings.Cut(trimmed, sep); ok {
+			l, r := strings.TrimSpace(left), strings.TrimSpace(right)
+			if l != "" && r != "" && !strings.Contains(l, " ") {
+				return []string{l, r}
+			}
+		}
+	}
+	return nil
+}
+
+func looksLikeCLIHeaderRow(cols []string) bool {
+	if len(cols) == 0 {
+		return false
+	}
+	switch strings.ToLower(cols[0]) {
+	case "name", "server", "plugin", "id", "agent", "skill", "package":
+		return true
+	}
+	return false
+}
+
+func cliStatusBadgeTone(val string) (ui.Tone, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "connected", "online", "ready", "enabled", "active", "installed", "running", "ok":
+		return ui.ToneSuccess, true
+	case "disabled", "inactive", "stopped", "paused":
+		return ui.ToneMuted, true
+	case "pending", "starting", "connecting":
+		return ui.ToneWarning, true
+	case "error", "failed", "disconnected", "offline":
+		return ui.ToneError, true
+	default:
+		return "", false
+	}
 }
 
 // CopyAssistantResponse copies the nth most recent assistant response (1-based, default 1) to the system clipboard.
@@ -329,14 +659,14 @@ func writeSystemClipboard(text string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("clip.exe")
+		cmd = pathutil.BackgroundCommand("clip.exe")
 	case "darwin":
-		cmd = exec.Command("pbcopy")
+		cmd = pathutil.BackgroundCommand("pbcopy")
 	default:
 		if _, err := exec.LookPath("wl-copy"); err == nil {
-			cmd = exec.Command("wl-copy")
+			cmd = pathutil.BackgroundCommand("wl-copy")
 		} else {
-			cmd = exec.Command("xclip", "-selection", "clipboard")
+			cmd = pathutil.BackgroundCommand("xclip", "-selection", "clipboard")
 		}
 	}
 	cmd.Stdin = strings.NewReader(text)

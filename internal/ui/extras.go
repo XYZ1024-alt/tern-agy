@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
@@ -662,5 +663,6 @@ func buildPlatformShellCommand(ctx context.Context, cwd, cmdLine string) *exec.C
 		cmd = exec.CommandContext(ctx, sh, "-c", cmdLine)
 	}
 	cmd.Dir = filepath.Clean(cwd)
+	pathutil.HideBackgroundWindow(cmd)
 	return cmd
 }
