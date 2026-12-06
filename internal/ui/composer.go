@@ -1,0 +1,338 @@
+package ui
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf16"
+)
+
+const (
+	composerUndoLimit    = 200
+	composerHistoryLimit = 100
+)
+
+// Composer manages the multi-line prompt buffer, UTF-16 caret synchronization
+// with Tern's native `ui.Editor`, undo/redo stack, and sent-message history.
+type Composer struct {
+	text       []rune
+	cursor     int
+	undo       []editorSnapshot
+	redo       []editorSnapshot
+	history    []string
+	histIdx    int
+	stash      string
+	dropTSPRem bool
+}
+
+type editorSnapshot struct {
+	text   string
+	cursor int
+}
+
+func (c *Composer) String() string {
+	return string(c.text)
+}
+
+func (c *Composer) Empty() bool {
+	return len(c.text) == 0
+}
+
+func (c *Composer) Set(s string) {
+	s = normalizeNewlines(s)
+	c.text = []rune(s)
+	c.cursor = len(c.text)
+}
+
+func (c *Composer) Reset() {
+	c.pushUndo()
+	c.text = nil
+	c.cursor = 0
+	c.histIdx = len(c.history)
+}
+
+func (c *Composer) Insert(s string) {
+	s = c.filterIncomingText(s)
+	if s == "" {
+		return
+	}
+	r := []rune(s)
+	c.pushUndo()
+	c.text = append(c.text[:c.cursor], append(r, c.text[c.cursor:]...)...)
+	c.cursor += len(r)
+	c.scrubLeakedTSPFrames()
+}
+
+func (c *Composer) DeleteRange(from, to int) {
+	from = max(0, min(from, len(c.text)))
+	to = max(0, min(to, len(c.text)))
+	if from >= to {
+		return
+	}
+	c.pushUndo()
+	c.text = append(c.text[:from], c.text[to:]...)
+	c.cursor = from
+}
+
+// UTF16Len returns the current buffer length in UTF-16 code units.
+func (c *Composer) UTF16Len() int {
+	return len(utf16.Encode(c.text))
+}
+
+// CursorUTF16 returns the caret position in UTF-16 code units as required by `ui.Editor`.
+func (c *Composer) CursorUTF16() int {
+	return len(utf16.Encode(c.text[:c.cursor]))
+}
+
+// ApplyNativeEdit applies a `tern.Edit` event whose offsets are in UTF-16 units.
+// Returns false if expectedLen does not match the current UTF-16 length (stale edit).
+func (c *Composer) ApplyNativeEdit(from16, to16 int, insertText string, cursor16 int, expectedLen int) bool {
+	if expectedLen != c.UTF16Len() {
+		return false
+	}
+	from := c.runeIndexFromUTF16(from16)
+	to := c.runeIndexFromUTF16(to16)
+	if to < from {
+		from, to = to, from
+	}
+	insertText = c.filterIncomingText(insertText)
+	if from != to || insertText != "" {
+		c.pushUndo()
+		ins := []rune(insertText)
+		c.text = append(c.text[:from], append(ins, c.text[to:]...)...)
+	}
+	c.cursor = min(len(c.text), c.runeIndexFromUTF16(cursor16))
+	c.scrubLeakedTSPFrames()
+	return true
+}
+
+func (c *Composer) Undo() bool {
+	if len(c.undo) == 0 {
+		return false
+	}
+	c.redo = append(c.redo, editorSnapshot{text: string(c.text), cursor: c.cursor})
+	last := c.undo[len(c.undo)-1]
+	c.undo = c.undo[:len(c.undo)-1]
+	c.text = []rune(last.text)
+	c.cursor = min(last.cursor, len(c.text))
+	return true
+}
+
+func (c *Composer) Redo() bool {
+	if len(c.redo) == 0 {
+		return false
+	}
+	c.undo = append(c.undo, editorSnapshot{text: string(c.text), cursor: c.cursor})
+	last := c.redo[len(c.redo)-1]
+	c.redo = c.redo[:len(c.redo)-1]
+	c.text = []rune(last.text)
+	c.cursor = min(last.cursor, len(c.text))
+	return true
+}
+
+func (c *Composer) PrevChar() int { return max(0, c.cursor-1) }
+func (c *Composer) NextChar() int { return min(len(c.text), c.cursor+1) }
+
+func (c *Composer) PrevWord() int {
+	i := c.cursor
+	for i > 0 && unicode.IsSpace(c.text[i-1]) {
+		i--
+	}
+	for i > 0 && !unicode.IsSpace(c.text[i-1]) {
+		i--
+	}
+	return i
+}
+
+func (c *Composer) NextWord() int {
+	i := c.cursor
+	for i < len(c.text) && unicode.IsSpace(c.text[i]) {
+		i++
+	}
+	for i < len(c.text) && !unicode.IsSpace(c.text[i]) {
+		i++
+	}
+	return i
+}
+
+func (c *Composer) LineStart() int {
+	i := c.cursor
+	for i > 0 && c.text[i-1] != '\n' {
+		i--
+	}
+	return i
+}
+
+func (c *Composer) LineEnd() int {
+	i := c.cursor
+	for i < len(c.text) && c.text[i] != '\n' {
+		i++
+	}
+	return i
+}
+
+// MoveLine moves the caret up (-1) or down (+1) one logical line. Returns false
+// when already at the top or bottom line so Up/Down can browse history instead.
+func (c *Composer) MoveLine(dir int) bool {
+	ls := c.LineStart()
+	col := c.cursor - ls
+	if dir < 0 {
+		if ls == 0 {
+			return false
+		}
+		prevEnd := ls - 1
+		ps := prevEnd
+		for ps > 0 && c.text[ps-1] != '\n' {
+			ps--
+		}
+		c.cursor = min(ps+col, prevEnd)
+		return true
+	}
+	le := c.LineEnd()
+	if le >= len(c.text) {
+		return false
+	}
+	ns := le + 1
+	ne := ns
+	for ne < len(c.text) && c.text[ne] != '\n' {
+		ne++
+	}
+	c.cursor = min(ns+col, ne)
+	return true
+}
+
+// Remember records a submitted prompt into history.
+func (c *Composer) Remember(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if n := len(c.history); n == 0 || c.history[n-1] != text {
+		c.history = append(c.history, text)
+		if len(c.history) > composerHistoryLimit {
+			c.history = c.history[len(c.history)-composerHistoryLimit:]
+		}
+	}
+	c.histIdx = len(c.history)
+}
+
+// BrowseHistory walks backward (-1) or forward (+1) through sent prompts.
+func (c *Composer) BrowseHistory(dir int) bool {
+	n := len(c.history)
+	if n == 0 {
+		return false
+	}
+	if c.histIdx >= n {
+		c.stash = string(c.text)
+	}
+	next := max(0, min(n, c.histIdx+dir))
+	if next == c.histIdx {
+		return false
+	}
+	c.histIdx = next
+	if next == n {
+		c.Set(c.stash)
+	} else {
+		c.Set(c.history[next])
+	}
+	return true
+}
+
+// ActiveToken returns the non-whitespace token preceding the caret and its
+// starting rune offset, used by `/` command and `@` file completions.
+func (c *Composer) ActiveToken() (token string, startRune int) {
+	start := c.cursor
+	for start > 0 && !unicode.IsSpace(c.text[start-1]) {
+		start--
+	}
+	return string(c.text[start:c.cursor]), start
+}
+
+// ReplaceActiveToken substitutes the token around the caret with replacement.
+func (c *Composer) ReplaceActiveToken(replacement string) {
+	_, start := c.ActiveToken()
+	end := c.cursor
+	for end < len(c.text) && !unicode.IsSpace(c.text[end]) {
+		end++
+	}
+	c.pushUndo()
+	rep := []rune(replacement)
+	c.text = append(c.text[:start], append(rep, c.text[end:]...)...)
+	c.cursor = start + len(rep)
+}
+
+func (c *Composer) pushUndo() {
+	c.undo = append(c.undo, editorSnapshot{text: string(c.text), cursor: c.cursor})
+	if len(c.undo) > composerUndoLimit {
+		c.undo = c.undo[len(c.undo)-composerUndoLimit:]
+	}
+	c.redo = nil
+}
+
+func (c *Composer) runeIndexFromUTF16(u int) int {
+	if u <= 0 {
+		return 0
+	}
+	units := 0
+	for i, r := range c.text {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		if units+w > u {
+			return i
+		}
+		units += w
+	}
+	return len(c.text)
+}
+
+func normalizeNewlines(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
+func (c *Composer) filterIncomingText(s string) string {
+	s = normalizeNewlines(s)
+	if s == "" {
+		return ""
+	}
+	var out strings.Builder
+	for _, r := range s {
+		if c.dropTSPRem {
+			if r == '\x07' || r == '}' || r == '\n' {
+				c.dropTSPRem = false
+			}
+			continue
+		}
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
+// scrubLeakedTSPFrames strips any headless TSP OSC/APC payload (`]877;tsp;...`
+// or `_tsp;...`) if a terminal frame's leading ESC was ever split before arrival.
+func (c *Composer) scrubLeakedTSPFrames() {
+	for _, marker := range []string{"]877;tsp;", "_tsp;"} {
+		s := string(c.text)
+		idx := strings.Index(s, marker)
+		if idx < 0 {
+			continue
+		}
+		runeStart := len([]rune(s[:idx]))
+		rest := s[idx:]
+		if endBrace := strings.IndexByte(rest, '}'); endBrace >= 0 {
+			runeEnd := runeStart + len([]rune(rest[:endBrace+1]))
+			c.text = append(c.text[:runeStart], c.text[runeEnd:]...)
+			if c.cursor > runeStart {
+				c.cursor = max(runeStart, c.cursor-(runeEnd-runeStart))
+			}
+			c.dropTSPRem = false
+		} else {
+			c.text = c.text[:runeStart]
+			c.cursor = min(c.cursor, runeStart)
+			c.dropTSPRem = true
+		}
+	}
+}

@@ -1,0 +1,464 @@
+package acp_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
+)
+
+func TestBuildACPArgsGuardrail1(t *testing.T) {
+	args := acp.BuildACPArgs(acp.Config{
+		Cwd:     "/workspace",
+		AddDirs: []string{"/extra1", " /extra2 "},
+		Sandbox: true,
+	})
+	want := []string{"acp", "--add-dir", "/extra1", "--add-dir", "/extra2", "--sandbox"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("BuildACPArgs = %v, want %v", args, want)
+	}
+	for _, a := range args {
+		if strings.Contains(a, "bridge") || strings.Contains(a, "--agent") || strings.Contains(a, "override_user_agent") {
+			t.Fatalf("Guardrail 1 violation: unexpected argument %q", a)
+		}
+	}
+}
+
+func TestUnifiedDiff(t *testing.T) {
+	oldText := "line 1\nold line 2\nline 3\n"
+	newText := "line 1\nnew line 2\nadded line\nline 3\n"
+	patch, add, del := acp.UnifiedDiff("/C:/repo/hello.go", oldText, newText)
+	if add != 2 || del != 1 {
+		t.Fatalf("got +%d -%d, want +2 -1", add, del)
+	}
+	if !strings.Contains(patch, "--- a/C:/repo/hello.go") || !strings.Contains(patch, "-old line 2") || !strings.Contains(patch, "+new line 2") {
+		t.Fatalf("unexpected unified diff:\n%s", patch)
+	}
+}
+
+func TestClientStreamingPermissionAndConfigRoundtrip(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	wsDir := t.TempDir()
+	clientInR, serverOutW := io.Pipe()
+	serverInR, clientOutW := io.Pipe()
+
+	var (
+		mu          sync.Mutex
+		updates     []acp.SessionUpdate
+		permReqs    []acp.PermissionRequest
+		elicReqs    []acp.ElicitationRequest
+		rawNewParam map[string]any
+	)
+
+	client := acp.NewClientOverIO(ctx, clientInR, clientOutW, acp.Config{
+		Cwd: wsDir,
+		Callbacks: acp.Callbacks{
+			OnUpdate: func(u acp.SessionUpdate) {
+				mu.Lock()
+				updates = append(updates, u)
+				mu.Unlock()
+			},
+			OnPermission: func(_ context.Context, req acp.PermissionRequest) (acp.PermissionOutcome, error) {
+				mu.Lock()
+				permReqs = append(permReqs, req)
+				mu.Unlock()
+				return acp.PermissionOutcome{
+					Outcome:  "selected",
+					OptionID: req.SelectOptionID(true, false),
+				}, nil
+			},
+			OnElicitation: func(_ context.Context, req acp.ElicitationRequest) (acp.ElicitationResponse, error) {
+				mu.Lock()
+				elicReqs = append(elicReqs, req)
+				mu.Unlock()
+				return acp.ElicitationResponse{
+					Action:  "accept",
+					Content: map[string]any{"answer": "42"},
+				}, nil
+			},
+		},
+	})
+	defer client.Close()
+
+	// Simulated `agy acp` stdio server goroutine.
+	serverErrCh := make(chan error, 1)
+	go func() {
+		defer close(serverErrCh)
+		defer serverOutW.Close()
+
+		var wMu sync.Mutex
+		send := func(v any) {
+			wMu.Lock()
+			defer wMu.Unlock()
+			b, _ := json.Marshal(v)
+			_, _ = serverOutW.Write(append(b, '\n'))
+		}
+
+		rd := bufio.NewReader(serverInR)
+		var serverReplyCh sync.Map // string id -> chan map[string]any
+
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if err := json.Unmarshal(line, &msg); err != nil {
+				serverErrCh <- err
+				return
+			}
+			method, _ := msg["method"].(string)
+			id := msg["id"]
+
+			if method == "" && id != nil {
+				// Client response to server's reverse request!
+				key := fmt.Sprint(id)
+				if v, ok := serverReplyCh.Load(key); ok {
+					v.(chan map[string]any) <- msg
+				}
+				continue
+			}
+
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.21"},
+						"agentCapabilities": map[string]any{
+							"loadSession":        true,
+							"promptCapabilities": map[string]any{"image": true, "embeddedContext": true},
+						},
+					},
+				})
+
+			case "session/new":
+				paramsMap, _ := msg["params"].(map[string]any)
+				mu.Lock()
+				rawNewParam = paramsMap
+				mu.Unlock()
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"sessionId": "sess-123",
+						"configOptions": []map[string]any{
+							{
+								"id":           "model",
+								"name":         "Model",
+								"category":     "model",
+								"type":         "select",
+								"currentValue": "gemini-4-neon",
+								"options": []map[string]any{
+									{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+									{"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+								},
+							},
+							{
+								"id":           "thought_level",
+								"name":         "Thinking Level",
+								"category":     "thought_level",
+								"type":         "select",
+								"currentValue": "high",
+								"options": []map[string]any{
+									{"value": "low", "name": "Low"},
+									{"value": "high", "name": "High"},
+								},
+							},
+							{
+								"id":           "mode",
+								"name":         "Mode",
+								"category":     "mode",
+								"type":         "select",
+								"currentValue": "default",
+								"options": []map[string]any{
+									{"value": "default", "name": "Default"},
+									{"value": "auto", "name": "Auto"},
+								},
+							},
+						},
+					},
+				})
+
+			case "session/set_config_option":
+				p, _ := msg["params"].(map[string]any)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"configOptions": []map[string]any{
+							{
+								"id":           p["configId"],
+								"name":         "Thinking Level",
+								"category":     p["configId"],
+								"type":         "select",
+								"currentValue": p["value"],
+								"options": []map[string]any{
+									{"value": "low", "name": "Low"},
+									{"value": "high", "name": "High"},
+								},
+							},
+						},
+					},
+				})
+
+			case "session/prompt":
+				// Handle prompt in a goroutine so rd can read reverse-request replies!
+				go func(reqID any) {
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "sess-123",
+							"update": map[string]any{
+								"sessionUpdate": "agent_thought_chunk",
+								"content":       map[string]any{"type": "text", "text": "Analyzing workspace..."},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "sess-123",
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "call_1",
+								"name":          "run_command",
+								"kind":          "execute",
+								"status":        "pending",
+								"title":         "go test ./...",
+							},
+						},
+					})
+
+					// Reverse request 1: string ID "perm-1" (matching agy acp's string IDs!)
+					permCh := make(chan map[string]any, 1)
+					serverReplyCh.Store("perm-1", permCh)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "perm-1",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "sess-123",
+							"toolCall": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "call_1",
+								"name":          "run_command",
+								"kind":          "execute",
+								"status":        "pending",
+								"title":         "go test ./...",
+							},
+							"options": []map[string]any{
+								{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+								{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+							},
+						},
+					})
+					permReply := <-permCh
+					resMap, _ := permReply["result"].(map[string]any)
+					outcome, _ := resMap["outcome"].(map[string]any)
+					if outcome["optionId"] != "allow" {
+						serverErrCh <- fmt.Errorf("unexpected permission optionId: %v", outcome)
+						return
+					}
+
+					// Reverse request 2: fs/write_text_file & fs/read_text_file inside workspace
+					targetFile := filepath.Join(wsDir, "note.txt")
+					writeCh := make(chan map[string]any, 1)
+					serverReplyCh.Store("fs-w", writeCh)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "fs-w",
+						"method":  "fs/write_text_file",
+						"params":  map[string]any{"path": targetFile, "content": "alpha\nbeta\ngamma"},
+					})
+					<-writeCh
+
+					readCh := make(chan map[string]any, 1)
+					serverReplyCh.Store("fs-r", readCh)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "fs-r",
+						"method":  "fs/read_text_file",
+						"params":  map[string]any{"path": targetFile, "line": 2, "limit": 1},
+					})
+					readReply := <-readCh
+					readRes, _ := readReply["result"].(map[string]any)
+					if readRes["content"] != "beta" {
+						serverErrCh <- fmt.Errorf("fs/read_text_file got %q, want beta", readRes["content"])
+						return
+					}
+
+					// Reverse request 3: elicitation/create
+					elicCh := make(chan map[string]any, 1)
+					serverReplyCh.Store("elic-1", elicCh)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "elic-1",
+						"method":  "elicitation/create",
+						"params":  map[string]any{"sessionId": "sess-123", "title": "Confirm port", "message": "Which port?"},
+					})
+					<-elicCh
+
+					// Stream answer chunks and finish turn
+					for _, tok := range []string{"All ", "tests ", "passed!"} {
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": "sess-123",
+								"update": map[string]any{
+									"sessionUpdate": "agent_message_chunk",
+									"content":       map[string]any{"type": "text", "text": tok},
+								},
+							},
+						})
+					}
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result": map[string]any{
+							"stopReason": "end_turn",
+							"usage":      map[string]any{"inputTokens": 120, "outputTokens": 30, "totalTokens": 150},
+						},
+					})
+				}(id)
+			}
+		}
+	}()
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if initRes.AgentInfo.Version != "1.5.21" {
+		t.Fatalf("unexpected agent version: %s", initRes.AgentInfo.Version)
+	}
+
+	sess, err := client.NewSession(ctx, wsDir)
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	mu.Lock()
+	if _, tampered := rawNewParam["_meta"]; tampered {
+		mu.Unlock()
+		t.Fatalf("Guardrail 1 violation: _meta injected in session/new: %v", rawNewParam)
+	}
+	mu.Unlock()
+
+	if opt, ok := acp.FindConfig(sess.ConfigOptions, "thought_level"); !ok || opt.CurrentValue != "high" {
+		t.Fatalf("expected thought_level=high, got %+v (ok=%v)", opt, ok)
+	}
+
+	updatedCfg, err := client.SetConfigOption(ctx, sess.SessionID, "thought_level", "low")
+	if err != nil {
+		t.Fatalf("SetConfigOption failed: %v", err)
+	}
+	if opt, ok := acp.FindConfig(updatedCfg, "thought_level"); !ok || opt.CurrentValue != "low" {
+		t.Fatalf("expected updated thought_level=low, got %+v", opt)
+	}
+
+	promptRes, err := client.Prompt(ctx, sess.SessionID, []acp.PromptBlock{acp.TextBlock("Run tests")})
+	if err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if promptRes.StopReason != "end_turn" || promptRes.Usage.TotalTokens != 150 {
+		t.Fatalf("unexpected PromptResult: %+v", promptRes)
+	}
+
+	// Verify file written inside workspace and path-traversal rejection outside workspace.
+	if data, err := os.ReadFile(filepath.Join(wsDir, "note.txt")); err != nil || string(data) != "alpha\nbeta\ngamma" {
+		t.Fatalf("unexpected workspace file content: %q, err=%v", string(data), err)
+	}
+
+	_ = client.Close()
+	select {
+	case srvErr := <-serverErrCh:
+		if srvErr != nil {
+			t.Fatalf("server reported error: %v", srvErr)
+		}
+	case <-time.After(2 * time.Second):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(permReqs) != 1 || permReqs[0].RequestID != "perm-1" {
+		t.Fatalf("expected 1 permission request with id perm-1, got %+v", permReqs)
+	}
+	if len(elicReqs) != 1 || elicReqs[0].Title != "Confirm port" {
+		t.Fatalf("expected 1 elicitation request, got %+v", elicReqs)
+	}
+	var assembled strings.Builder
+	var thought string
+	for _, u := range updates {
+		switch u.Kind {
+		case acp.UpdateAgentMessageChunk:
+			assembled.WriteString(u.Text)
+		case acp.UpdateAgentThoughtChunk:
+			thought += u.Text
+		}
+	}
+	if assembled.String() != "All tests passed!" {
+		t.Fatalf("assembled text = %q, want %q", assembled.String(), "All tests passed!")
+	}
+	if thought != "Analyzing workspace..." {
+		t.Fatalf("thought = %q, want Analyzing workspace...", thought)
+	}
+}
+
+func TestClientUnexpectedEOFUnblocksPendingCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clientInR, serverOutW := io.Pipe()
+	serverInR, clientOutW := io.Pipe()
+
+	exitedCh := make(chan error, 1)
+	client := acp.NewClientOverIO(ctx, clientInR, clientOutW, acp.Config{
+		Callbacks: acp.Callbacks{
+			OnExit: func(err error) {
+				exitedCh <- err
+			},
+		},
+	})
+
+	go func() {
+		buf := make([]byte, 512)
+		_, _ = serverInR.Read(buf)
+		// Simulate sudden `agy acp` process crash mid-call!
+		_ = serverOutW.CloseWithError(io.ErrUnexpectedEOF)
+	}()
+
+	_, err := client.Initialize(ctx)
+	if err == nil {
+		t.Fatal("expected error when server crashes mid-request, got nil")
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected wrapped ErrUnexpectedEOF, got %v", err)
+	}
+
+	select {
+	case exitErr := <-exitedCh:
+		if exitErr == nil {
+			t.Fatal("expected non-nil OnExit error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnExit callback")
+	}
+}

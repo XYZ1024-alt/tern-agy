@@ -1,0 +1,35 @@
+/* Scoped strictly to tagy surfaces (`data-surface='tagy.chat'`) so real `omp` sessions stay untouched. */
+.sf-region[data-surface='tagy.chat'] {
+	--rd-omp:
+		light-dark(#e07a1f, #f2922e), light-dark(#4ea854, #7cc251), light-dark(#0f9fb5, #5ad8e6),
+		#3d89fb;
+	--rd-aurora:
+		light-dark(#e07a1f, #f2922e), light-dark(#4ea854, #7cc251), light-dark(#0f9fb5, #5ad8e6),
+		#3d89fb, light-dark(#e07a1f, #f2922e);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-slot::after,
+.sf-region[data-surface='tagy.chat'] .sf-slot.open::after {
+	content: none !important;
+	display: none !important;
+	background: none !important;
+	background-image: none !important;
+	animation: none !important;
+	opacity: 0 !important;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-slot.open::before {
+	animation:
+		rd-fade-in 0.45s var(--out) 0s both,
+		rd-intro-clock 3600s steps(36000) infinite !important;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-deco.sf-brand {
+	display: none !important;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='omp.editor'] > [data-role='omp.composer.chips'] {
+	overflow: visible !important;
+	padding: 2px 4px 2px 0;
+	gap: 10px !important;
+}

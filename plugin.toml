@@ -1,0 +1,9 @@
+schema = 1
+id = "agy"
+name = "Antigravity"
+version = "0.1.0"
+description = "Native Google Antigravity (agy) chat in Tern via ACP and Tern Surface Protocol"
+icon = "sparkle"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles.css"]

@@ -1,0 +1,13 @@
+# Binaries & build/test artifacts
+/bin/
+/scratch/
+/tagy
+/tagy.exe
+*.exe
+*.old
+*.test
+*.out
+
+# Local Luau LSP declaration export (regenerated via `tern plugin types .`)
+/tern.d.luau
+/.luaurc

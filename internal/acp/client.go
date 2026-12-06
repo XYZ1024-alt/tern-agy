@@ -1,0 +1,544 @@
+package acp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
+)
+
+const (
+	defaultClientName    = "tagy"
+	defaultClientVersion = "0.1.0"
+	maxStderrBytes       = 16 * 1024
+)
+
+// Callbacks wires asynchronous server notifications and reverse requests to the UI layer.
+type Callbacks struct {
+	OnUpdate      func(SessionUpdate)
+	OnPermission  func(ctx context.Context, req PermissionRequest) (PermissionOutcome, error)
+	OnElicitation func(ctx context.Context, req ElicitationRequest) (ElicitationResponse, error)
+	OnExit        func(err error)
+}
+
+// Config configures how `agy acp` is spawned or driven over IO streams.
+// Guardrail 1: Never pass `--agent` overrides or custom system prompts.
+type Config struct {
+	// Binary overrides automatic lookup of `agy` when non-empty.
+	Binary string
+	// Cwd sets the working directory of the child process and bounds FS callbacks.
+	Cwd string
+	// AddDirs grants additional workspace directories via `--add-dir`.
+	AddDirs []string
+	// Sandbox passes `--sandbox` to `agy acp` when true.
+	Sandbox bool
+	// ClientName and ClientVersion identify this client in `initialize`.
+	ClientName    string
+	ClientVersion string
+	// Callbacks receives streaming updates and reverse requests.
+	Callbacks Callbacks
+}
+
+// Client manages one `agy acp` stdio session or pipe transport.
+type Client struct {
+	cfg     Config
+	conn    *Conn
+	cmd     *exec.Cmd
+	roots   []string
+	stderr  *ringBuffer
+	exitMu  sync.Mutex
+	exitErr error
+	exited  chan struct{}
+}
+
+// StartProcess spawns a native `agy acp` subprocess over stdio pipes.
+// It strictly preserves native `agy` identity, OAuth keychain credentials,
+// settings.json, MCP servers, and skills without any prompt/agent tampering.
+func StartProcess(ctx context.Context, cfg Config) (*Client, error) {
+	bin := strings.TrimSpace(cfg.Binary)
+	if bin == "" {
+		found, err := pathutil.FindAgy()
+		if err != nil {
+			return nil, fmt.Errorf("locate agy executable: %w", err)
+		}
+		bin = found
+	}
+
+	args := BuildACPArgs(cfg)
+	cmd := exec.Command(bin, args...)
+	if cfg.Cwd != "" {
+		cmd.Dir = cfg.Cwd
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("create agy stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("create agy stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("create agy stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start %s acp: %w", bin, err)
+	}
+
+	stderrBuf := &ringBuffer{limit: maxStderrBytes}
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		sc := bufio.NewScanner(stderr)
+		sc.Buffer(make([]byte, 4096), 256*1024)
+		for sc.Scan() {
+			stderrBuf.WriteLine(sc.Text())
+		}
+	}()
+
+	c := newClient(ctx, stdout, stdin, cfg, stderrBuf)
+	c.cmd = cmd
+
+	go func() {
+		<-stderrDone
+		waitErr := cmd.Wait()
+		if waitErr != nil {
+			tail := strings.TrimSpace(stderrBuf.String())
+			if tail != "" {
+				waitErr = fmt.Errorf("agy acp exited (%w): %s", waitErr, tail)
+			} else {
+				waitErr = fmt.Errorf("agy acp exited: %w", waitErr)
+			}
+		} else {
+			waitErr = ErrClosed
+		}
+		c.recordExit(waitErr)
+		c.conn.failWithError(waitErr)
+		_ = c.conn.Close()
+	}()
+
+	return c, nil
+}
+
+// NewClientOverIO attaches an ACP Client to arbitrary IO streams (used by unit tests).
+func NewClientOverIO(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config) *Client {
+	c := newClient(ctx, r, w, cfg, &ringBuffer{limit: maxStderrBytes})
+	go func() {
+		<-c.conn.Done()
+		c.recordExit(c.conn.Err())
+	}()
+	return c
+}
+
+// BuildACPArgs constructs the exact CLI arguments for `agy acp`, enforcing Guardrail 1.
+func BuildACPArgs(cfg Config) []string {
+	args := []string{"acp"}
+	for _, dir := range cfg.AddDirs {
+		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			args = append(args, "--add-dir", trimmed)
+		}
+	}
+	if cfg.Sandbox {
+		args = append(args, "--sandbox")
+	}
+	return args
+}
+
+func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, stderr *ringBuffer) *Client {
+	if cfg.ClientName == "" {
+		cfg.ClientName = defaultClientName
+	}
+	if cfg.ClientVersion == "" {
+		cfg.ClientVersion = defaultClientVersion
+	}
+	var roots []string
+	if cfg.Cwd != "" {
+		roots = append(roots, pathutil.NormalizeACPPath(cfg.Cwd))
+	}
+	for _, d := range cfg.AddDirs {
+		if norm := pathutil.NormalizeACPPath(d); norm != "" {
+			roots = append(roots, norm)
+		}
+	}
+	c := &Client{
+		cfg:    cfg,
+		roots:  roots,
+		stderr: stderr,
+		exited: make(chan struct{}),
+	}
+	c.conn = NewConn(ctx, r, w, c.handleServerRequest, c.handleNotification)
+	return c
+}
+
+func (c *Client) recordExit(err error) {
+	c.exitMu.Lock()
+	already := false
+	select {
+	case <-c.exited:
+		already = true
+	default:
+		c.exitErr = err
+		close(c.exited)
+	}
+	c.exitMu.Unlock()
+	if !already && c.cfg.Callbacks.OnExit != nil {
+		c.cfg.Callbacks.OnExit(err)
+	}
+}
+
+// Done closes when the underlying process or stream terminates.
+func (c *Client) Done() <-chan struct{} {
+	return c.exited
+}
+
+// Err returns the termination error after Done closes.
+func (c *Client) Err() error {
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	if c.exitErr != nil {
+		return c.exitErr
+	}
+	return c.conn.Err()
+}
+
+// Stderr returns captured diagnostic lines from the `agy acp` subprocess.
+func (c *Client) Stderr() string {
+	return c.stderr.String()
+}
+
+// Close shuts down the ACP connection and terminates any child process.
+func (c *Client) Close() error {
+	err := c.conn.Close()
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+	return err
+}
+
+// Initialize performs the ACP `initialize` handshake.
+func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
+	params := InitializeParams{
+		ProtocolVersion: ProtocolVersion,
+		ClientInfo: ClientInfo{
+			Name:    c.cfg.ClientName,
+			Version: c.cfg.ClientVersion,
+		},
+		ClientCapabilities: ClientCapabilities{
+			FS: FSCapabilities{
+				ReadTextFile:  true,
+				WriteTextFile: true,
+			},
+			Terminal: false,
+			Elicitation: &ElicitationCapabilities{
+				Form: map[string]any{},
+				URL:  map[string]any{},
+			},
+		},
+	}
+	var res InitializeResult
+	if err := c.conn.Call(ctx, "initialize", params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// NewSession creates a fresh conversation in cwd without altering native prompts.
+func (c *Client) NewSession(ctx context.Context, cwd string) (*SessionState, error) {
+	c.AllowRoot(cwd)
+	params := SessionNewParams{
+		Cwd:        cwd,
+		MCPServers: []any{},
+	}
+	var res SessionState
+	if err := c.conn.Call(ctx, "session/new", params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ListSessions lists saved conversations reported by `agy acp`.
+func (c *Client) ListSessions(ctx context.Context, cwd string) ([]SessionSummary, error) {
+	var res SessionListResult
+	if err := c.conn.Call(ctx, "session/list", SessionListParams{Cwd: cwd}, &res); err != nil {
+		return nil, err
+	}
+	return res.Sessions, nil
+}
+
+// ResumeSession attaches to an existing session without replaying historical chunks.
+func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*SessionState, error) {
+	c.AllowRoot(cwd)
+	params := SessionOpenParams{
+		SessionID:  sessionID,
+		Cwd:        cwd,
+		MCPServers: []any{},
+	}
+	var res SessionState
+	if err := c.conn.Call(ctx, "session/resume", params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// LoadSession attaches to an existing session and replays its history through
+// `session/update` notifications before returning SessionState.
+func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string) (*SessionState, error) {
+	c.AllowRoot(cwd)
+	params := SessionOpenParams{
+		SessionID:  sessionID,
+		Cwd:        cwd,
+		MCPServers: []any{},
+	}
+	var res SessionState
+	if err := c.conn.Call(ctx, "session/load", params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ForkSession clones an existing session into a parallel branch session via `session/fork`.
+func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string) (*SessionState, error) {
+	c.AllowRoot(cwd)
+	params := SessionOpenParams{
+		SessionID:  sessionID,
+		Cwd:        cwd,
+		MCPServers: []any{},
+	}
+	var res SessionState
+	if err := c.conn.Call(ctx, "session/fork", params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Prompt sends a user turn and blocks until the turn finishes or is cancelled.
+func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []PromptBlock) (*PromptResult, error) {
+	if len(blocks) == 0 {
+		return nil, errors.New("acp: prompt blocks cannot be empty")
+	}
+	var res PromptResult
+	if err := c.conn.Call(ctx, "session/prompt", PromptParams{
+		SessionID: sessionID,
+		Prompt:    blocks,
+	}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Cancel sends a `session/cancel` notification to interrupt an active turn.
+func (c *Client) Cancel(sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	return c.conn.Notify("session/cancel", CancelParams{SessionID: sessionID})
+}
+
+// SetConfigOption updates `model`, `thought_level`, or `mode` for sessionID.
+func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value string) ([]ConfigOption, error) {
+	var res SetConfigOptionResult
+	if err := c.conn.Call(ctx, "session/set_config_option", SetConfigOptionParams{
+		SessionID: sessionID,
+		ConfigID:  configID,
+		Value:     value,
+	}, &res); err != nil {
+		return nil, err
+	}
+	return res.ConfigOptions, nil
+}
+
+// AllowRoot grants workspace filesystem access for an additional directory root.
+func (c *Client) AllowRoot(cwd string) {
+	norm := pathutil.NormalizeACPPath(cwd)
+	if norm == "" {
+		return
+	}
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	for _, r := range c.roots {
+		if pathutil.SameDir(r, norm) {
+			return
+		}
+	}
+	c.roots = append(c.roots, norm)
+}
+
+func (c *Client) isAllowedPath(target string) (string, error) {
+	norm := pathutil.NormalizeACPPath(target)
+	if norm == "" || !filepath.IsAbs(norm) {
+		return "", fmt.Errorf("path must be absolute: %q", target)
+	}
+	c.exitMu.Lock()
+	roots := append([]string(nil), c.roots...)
+	c.exitMu.Unlock()
+	if len(roots) == 0 {
+		return "", errors.New("no workspace root registered")
+	}
+	for _, root := range roots {
+		if pathutil.SameDir(norm, root) {
+			return norm, nil
+		}
+		prefix := root + string(filepath.Separator)
+		if runtime.GOOS == "windows" {
+			if len(norm) > len(prefix) && strings.EqualFold(norm[:len(prefix)], prefix) {
+				return norm, nil
+			}
+		} else if strings.HasPrefix(norm, prefix) {
+			return norm, nil
+		}
+	}
+	return "", fmt.Errorf("path %q is outside workspace roots", target)
+}
+
+func (c *Client) handleNotification(method string, params json.RawMessage) {
+	if method != "session/update" || c.cfg.Callbacks.OnUpdate == nil {
+		return
+	}
+	upd, err := ParseSessionUpdate(params)
+	if err != nil {
+		return
+	}
+	c.cfg.Callbacks.OnUpdate(upd)
+}
+
+func (c *Client) handleServerRequest(ctx context.Context, reqID string, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "session/request_permission":
+		var req PermissionRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &RPCError{Code: -32602, Message: "invalid permission params: " + err.Error()}
+		}
+		req.RequestID = reqID
+		if c.cfg.Callbacks.OnPermission == nil {
+			return map[string]any{
+				"outcome": PermissionOutcome{Outcome: "cancelled"},
+			}, nil
+		}
+		outcome, err := c.cfg.Callbacks.OnPermission(ctx, req)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return map[string]any{
+					"outcome": PermissionOutcome{Outcome: "cancelled"},
+				}, nil
+			}
+			return nil, err
+		}
+		return map[string]any{"outcome": outcome}, nil
+
+	case "elicitation/create":
+		var req ElicitationRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &RPCError{Code: -32602, Message: "invalid elicitation params: " + err.Error()}
+		}
+		req.RequestID = reqID
+		if c.cfg.Callbacks.OnElicitation == nil {
+			return ElicitationResponse{Action: "decline"}, nil
+		}
+		return c.cfg.Callbacks.OnElicitation(ctx, req)
+
+	case "fs/read_text_file":
+		var req struct {
+			Path  string `json:"path"`
+			Line  int    `json:"line,omitempty"`
+			Limit int    `json:"limit,omitempty"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		safePath, err := c.isAllowedPath(req.Path)
+		if err != nil {
+			return nil, &RPCError{Code: -32001, Message: err.Error()}
+		}
+		data, err := os.ReadFile(safePath)
+		if err != nil {
+			return nil, &RPCError{Code: -32000, Message: err.Error()}
+		}
+		content := string(data)
+		if req.Line > 1 || req.Limit > 0 {
+			content = sliceLines(content, req.Line, req.Limit)
+		}
+		return map[string]any{"content": content}, nil
+
+	case "fs/write_text_file":
+		var req struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &RPCError{Code: -32602, Message: err.Error()}
+		}
+		safePath, err := c.isAllowedPath(req.Path)
+		if err != nil {
+			return nil, &RPCError{Code: -32001, Message: err.Error()}
+		}
+		if err := os.MkdirAll(filepath.Dir(safePath), 0o755); err != nil {
+			return nil, &RPCError{Code: -32000, Message: err.Error()}
+		}
+		if err := os.WriteFile(safePath, []byte(req.Content), 0o644); err != nil {
+			return nil, &RPCError{Code: -32000, Message: err.Error()}
+		}
+		return map[string]any{}, nil
+
+	default:
+		return nil, &RPCError{Code: -32601, Message: "unsupported client method: " + method}
+	}
+}
+
+func sliceLines(text string, startLine, limit int) string {
+	lines := strings.Split(text, "\n")
+	start := 0
+	if startLine > 1 {
+		start = min(startLine-1, len(lines))
+	}
+	end := len(lines)
+	if limit > 0 {
+		end = min(start+limit, len(lines))
+	}
+	return strings.Join(lines[start:end], "\n")
+}
+
+type ringBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (r *ringBuffer) WriteLine(line string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.buf.Len() > 0 {
+		r.buf.WriteByte('\n')
+	}
+	r.buf.WriteString(line)
+	if r.limit > 0 && r.buf.Len() > r.limit {
+		b := r.buf.Bytes()
+		cut := b[len(b)-r.limit:]
+		if idx := bytes.IndexByte(cut, '\n'); idx >= 0 && idx+1 < len(cut) {
+			cut = cut[idx+1:]
+		}
+		var next bytes.Buffer
+		next.Write(cut)
+		r.buf = next
+	}
+}
+
+func (r *ringBuffer) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.String()
+}
