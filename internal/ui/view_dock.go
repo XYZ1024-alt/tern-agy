@@ -1,0 +1,664 @@
+package ui
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/stencil-hq/tern-sdk/go/tern"
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
+)
+
+func (a *App) buildDockRegionLocked() tern.Nodes {
+	var dock tern.Nodes
+
+	planHUD, planFull := a.buildPlanNodesLocked()
+	if planFull != nil {
+		dock = append(dock, planFull)
+	}
+
+	if qNode := a.buildQueueNodeLocked(); qNode != nil {
+		dock = append(dock, qNode)
+	}
+
+	wNode := a.buildWorkingLineLocked()
+	switch {
+	case wNode != nil && planHUD != nil:
+		dock = append(dock, ui.Row{
+			Common:   ui.Common{Key: "activity", Role: "omp.hud.activity"},
+			Align:    ui.AlignCenter,
+			Children: ui.Nodes(wNode, planHUD),
+		})
+	case planHUD != nil:
+		dock = append(dock, ui.Row{
+			Common:   ui.Common{Key: "activity", Role: "omp.hud.activity"},
+			Align:    ui.AlignCenter,
+			Children: ui.Nodes(planHUD),
+		})
+	case wNode != nil:
+		dock = append(dock, ui.Row{
+			Common:   ui.Common{Key: "activity", Role: "omp.hud.activity"},
+			Align:    ui.AlignCenter,
+			Children: ui.Nodes(wNode),
+		})
+	}
+
+	if hintNode := a.buildShortcutsHintLocked(); hintNode != nil {
+		dock = append(dock, hintNode)
+	}
+
+	if len(a.elicQueue) > 0 {
+		dock = append(dock, a.buildElicitationDockNodeLocked(a.elicQueue[0]))
+	}
+
+	dock = append(dock, a.buildComposerNodeLocked())
+	return tern.Nodes{
+		ui.Col{
+			Common:   ui.Common{Key: "wrap"},
+			Gap:      ui.GapNone,
+			Children: dock,
+		},
+	}
+}
+
+func (a *App) buildPlanNodesLocked() (hud tern.Element, full tern.Element) {
+	if len(a.plan) == 0 {
+		return nil, nil
+	}
+	hasOpen := false
+	var todos []ui.Todo
+	for i, p := range a.plan {
+		st := ui.TodoPending
+		switch p.Status {
+		case "completed", "done":
+			st = ui.TodoDone
+		case "in_progress", "active":
+			st = ui.TodoActive
+			hasOpen = true
+		case "dropped", "skipped", "cancelled":
+			st = ui.TodoDropped
+		default:
+			hasOpen = true
+		}
+		todos = append(todos, ui.Todo{
+			ID:     strconv.Itoa(i),
+			Text:   ui.T(p.Content),
+			Status: st,
+		})
+	}
+	if !hasOpen && !a.showPlan && !a.expandAll {
+		return nil, nil
+	}
+	togglePlan := func(*tern.Activate) {
+		a.mu.Lock()
+		a.showPlan = !a.showPlan
+		a.mu.Unlock()
+		a.requestRedraw()
+	}
+	if a.showPlan || a.expandAll {
+		return nil, ui.Row{
+			Common: ui.Common{Key: "plan_row", Role: "tagy.dock.row"},
+			Align:  ui.AlignCenter,
+			Children: ui.Nodes(
+				ui.Checklist{
+					Common: ui.Common{
+						Key:        "plan",
+						Grow:       1,
+						OnActivate: togglePlan,
+					},
+					Mode:   ui.ChecklistFull,
+					Phases: []ui.Phase{{ID: "plan", Title: ui.T("Plan"), Items: todos}},
+				},
+			),
+		}
+	}
+	return ui.Checklist{
+		Common: ui.Common{
+			Key:        "todo",
+			Role:       "omp.hud.todo",
+			OnActivate: togglePlan,
+		},
+		Mode:   ui.ChecklistHUD,
+		Phases: []ui.Phase{{ID: "plan", Title: ui.T("Plan"), Items: todos}},
+	}, nil
+}
+
+func (a *App) buildShortcutsHintLocked() tern.Element {
+	if !a.showShortcuts || len(a.elicQueue) > 0 {
+		return nil
+	}
+	pair := func(k, v string) ui.Pair {
+		return ui.Pair{
+			K: ui.Spans(ui.Span{T: k, S: "code"}),
+			V: ui.Spans(ui.Span{T: v, S: "muted"}),
+		}
+	}
+	return ui.Card{
+		Common: ui.Common{Key: "shortcuts_hint", Role: "tagy.shortcuts.hint"},
+		Head:   ui.Spans(ui.Span{T: "Shortcuts & Local Commands", S: "strong"}),
+		End: ui.Button{
+			Common: ui.Common{
+				Key:   "close",
+				Title: "Dismiss shortcuts (? or Esc)",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.showShortcuts = false
+					a.forceFocus = true
+					a.mu.Unlock()
+					a.requestRedraw()
+					a.focusComposer()
+				},
+			},
+			Icon:    "x",
+			Variant: ui.ButtonQuiet,
+			Size:    ui.SizeSM,
+		},
+		Children: ui.Nodes(
+			ui.KV{
+				Common: ui.Common{Key: "kv"},
+				Layout: ui.KVInline,
+				Items: []ui.Pair{
+					pair("Enter / Shift+Enter", "send / newline"),
+					pair("Shift+Tab", "cycle mode"),
+					pair("Ctrl+V / Alt+V", "paste / image"),
+					pair("Ctrl+O", "expand traces & tools"),
+					pair("!<cmd>", "local shell"),
+					pair("@file", "attach file"),
+					pair("/model · /effort · /mode", "session config"),
+					pair("/usage · /context · /diff", "quota, context & git diff"),
+					pair("/skills · /mcp · /plugin · /agents", "skills & integrations"),
+					pair("/resume · /continue · /fork · /new · /exit", "session control"),
+				},
+			},
+		),
+	}
+}
+
+func (a *App) buildQueueNodeLocked() tern.Element {
+	if len(a.queue) == 0 {
+		return nil
+	}
+	var rows []tern.Element
+	for i, q := range a.queue {
+		qid := q.ID
+		qtext := q.Text
+		qimgs := slices.Clone(q.Images)
+		summary := qtext
+		if strings.TrimSpace(summary) == "" && len(qimgs) > 0 {
+			if len(qimgs) == 1 {
+				summary = "1 attached image"
+			} else {
+				summary = fmt.Sprintf("%d attached images", len(qimgs))
+			}
+		} else if len(qimgs) > 0 {
+			summary = fmt.Sprintf("[%d img] %s", len(qimgs), summary)
+		}
+		rowKids := []tern.Element{
+			ui.Icon{Common: ui.Common{Key: "icon"}, Name: ui.IconClock},
+			ui.Text{
+				Common:   ui.Common{Key: "text", Grow: 1},
+				Text:     truncateSingleLine(summary, 90),
+				Wrap:     ui.WrapNone,
+				Truncate: ui.TruncateEnd,
+			},
+		}
+		if i == 0 && len(a.queue) > 1 {
+			rowKids = append(rowKids, ui.Badge{
+				Common: ui.Common{
+					Key:   "count",
+					Role:  "omp.queue.count",
+					Title: fmt.Sprintf("%d messages queued", len(a.queue)),
+				},
+				Text: fmt.Sprintf("%d queued", len(a.queue)),
+			})
+		}
+		rowKids = append(rowKids,
+			ui.Row{
+				Common: ui.Common{
+					Key:   "edit",
+					Role:  "omp.queue.edit",
+					Title: "Edit queued prompt",
+					OnClick: func(*tern.Action) {
+						a.mu.Lock()
+						a.removeQueuedByIDLocked(qid)
+						if a.composer.Empty() && qtext != "" {
+							a.composer.Set(qtext)
+						}
+						if len(qimgs) > 0 {
+							a.pendingImages = append(a.pendingImages, qimgs...)
+						}
+						a.forceFocus = true
+						a.mu.Unlock()
+						a.requestRedraw()
+						a.focusComposer()
+					},
+				},
+				Gap:      ui.GapXS,
+				Align:    ui.AlignCenter,
+				Children: ui.Nodes(ui.Text{Common: ui.Common{Key: "lbl"}, Text: "Edit"}),
+			},
+			ui.Row{
+				Common: ui.Common{
+					Key:   "drop",
+					Role:  "omp.queue.edit",
+					Title: "Remove queued prompt",
+					OnClick: func(*tern.Action) {
+						a.mu.Lock()
+						a.removeQueuedByIDLocked(qid)
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+				Align:    ui.AlignCenter,
+				Children: ui.Nodes(ui.Text{Common: ui.Common{Key: "x"}, Text: "×"}),
+			},
+		)
+		rows = append(rows, ui.Row{
+			Common:   ui.Common{Key: qid, Role: "omp.queue.item", Title: "Queued follow-up"},
+			Align:    ui.AlignCenter,
+			Gap:      ui.GapSM,
+			Children: rowKids,
+		})
+	}
+	return ui.Col{
+		Common:   ui.Common{Key: "queue", Role: "omp.queue"},
+		Gap:      ui.GapXS,
+		Children: rows,
+	}
+}
+
+func (a *App) removeQueuedByIDLocked(id string) {
+	a.queue = slices.DeleteFunc(a.queue, func(item queuedPrompt) bool {
+		return item.ID == id
+	})
+}
+
+func (a *App) buildWorkingLineLocked() tern.Element {
+	if !a.running || len(a.permQueue) > 0 || len(a.elicQueue) > 0 {
+		return nil
+	}
+	turnKey := "cur"
+	if len(a.turns) > 0 {
+		last := a.turns[len(a.turns)-1]
+		turnKey = last.ID
+		if len(last.Items) > 0 {
+			return nil
+		}
+	}
+	var workingAge float64
+	if ptr := a.liveAgeMsLocked("working:"+turnKey, a.turnStart); ptr != nil {
+		workingAge = *ptr
+	}
+	return ui.Row{
+		Common: ui.Common{Key: "working", Role: "omp.working"},
+		Align:  ui.AlignCenter,
+		Gap:    ui.GapSM,
+		Children: ui.Nodes(
+			ui.Spinner{Common: ui.Common{Key: "spinner", Tone: ui.ToneAccent}, Style: ui.SpinnerStarburst},
+			ui.Elapsed{Common: ui.Common{Key: "elapsed"}, Age: workingAge, Format: ui.ElapsedShort},
+			ui.Text{Common: ui.Common{Key: "sep", Role: "omp.working.sep"}, Text: "·"},
+			ui.Shimmer{Common: ui.Common{Key: "label", Role: "omp.working.label"}, Text: "Thinking…"},
+			ui.Row{Common: ui.Common{Key: "fill", Grow: 1}},
+		),
+	}
+}
+
+// buildComposerNodeLocked builds the seated glass composer with top-edge context
+// meter, attached image chips, live UTF-16 token decoration, and control bar.
+func (a *App) buildComposerNodeLocked() tern.Element {
+	cursor16 := a.composer.CursorUTF16()
+	overlayBlocking := !a.isComposerActiveLocked()
+	ghost := ""
+	if !overlayBlocking && a.completion.Open() {
+		cand := a.completion.Items[a.completion.Sel].Replacement
+		if tok, _ := a.composer.ActiveToken(); strings.HasPrefix(cand, tok) && a.composer.cursor == len(a.composer.text) {
+			ghost = strings.TrimSuffix(cand[len(tok):], " ")
+		}
+	}
+
+	placeholder := "Ask Antigravity anything…"
+	if a.running {
+		placeholder = "Queue a follow-up…"
+	}
+
+	editor := ui.Editor{
+		Common: ui.Common{
+			Key:  "input",
+			Grow: 1,
+			OnEdit: func(ev *tern.Edit) {
+				a.mu.Lock()
+				if a.isComposerActiveLocked() && a.composer.ApplyNativeEdit(ev.From, ev.To, ev.Text, ev.Cursor, ev.Len) {
+					if ev.From != ev.To || ev.Text != "" {
+						a.lastNativeEdit = time.Now()
+						a.showShortcuts = false
+					}
+					a.refreshCompletionLocked(false)
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+			OnUndo: func(*tern.Undo) {
+				a.mu.Lock()
+				if a.isComposerActiveLocked() {
+					a.composer.Undo()
+					a.refreshCompletionLocked(false)
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+			OnSend: func(ev *tern.Send) {
+				a.mu.Lock()
+				allowed := a.isComposerActiveLocked()
+				var textToSend string
+				if allowed {
+					a.lastNativeSend = time.Now()
+					textToSend = firstNonEmptyStr(ev.Text, a.composer.String())
+					a.composer.Reset()
+					a.completion.Close()
+					a.showShortcuts = false
+				}
+				a.mu.Unlock()
+				if allowed {
+					a.requestRedraw()
+					go a.SubmitPrompt(textToSend)
+				}
+			},
+			OnFocus: func(ev *tern.Focus) {
+				a.mu.Lock()
+				allowed := a.isComposerActiveLocked()
+				sf := a.surface
+				a.mu.Unlock()
+				if allowed && sf != nil && !sf.Closed() {
+					_ = sf.Focus(ev.ID)
+				}
+			},
+		},
+		Field: ui.Field{
+			Text:        a.composer.String(),
+			Cursor:      &cursor16,
+			Decor:       a.composer.Decor(),
+			Ghost:       ghost,
+			Placeholder: ui.T(placeholder),
+			Readonly:    overlayBlocking,
+			Sendable:    !a.completion.Open() && !overlayBlocking,
+		},
+		MaxLines: 12,
+	}
+
+	var kids []tern.Element
+	if a.usedTokens > 0 && a.contextWindow > 0 && !a.completion.Open() {
+		frac := min(1.0, float64(a.usedTokens)/float64(a.contextWindow))
+		warn, bad := 0.75, 0.90
+		kids = append(kids, ui.Meter{
+			Common: ui.Common{
+				Key:   "context",
+				Role:  "omp.composer.context",
+				Title: fmt.Sprintf("%s / %s tokens (%.1f%%) · /compact to free context", formatWithCommas(a.usedTokens), formatWithCommas(a.contextWindow), frac*100),
+			},
+			Value:      &frac,
+			Thresholds: &ui.Thresholds{Warn: &warn, Bad: &bad},
+			Label:      ui.T(fmt.Sprintf("%.0f%%", frac*100)),
+			Total:      ui.T(compactContextLimit(a.contextWindow)),
+		})
+	}
+
+	if chipsRow := a.buildComposerImageChipsLocked(); chipsRow != nil {
+		kids = append(kids, chipsRow)
+	}
+
+	editorRow := ui.Row{
+		Common:   ui.Common{Key: "body", Role: "omp.composer.line"},
+		Gap:      ui.GapSM,
+		Align:    ui.AlignStart,
+		Children: ui.Nodes(editor),
+	}
+	kids = append(kids, editorRow, a.buildComposerBarLocked())
+
+	var composerTone ui.Tone
+	if a.running {
+		composerTone = ui.TonePending
+	}
+
+	return ui.Col{
+		Common: ui.Common{
+			Key:   "composer",
+			Role:  "omp.editor",
+			Tone:  composerTone,
+			Props: map[string]any{"composerPart": "composer"},
+		},
+		Gap:      ui.GapNone,
+		Children: kids,
+	}
+}
+
+func (a *App) buildComposerBarLocked() tern.Element {
+	modelChip := ui.Row{
+		Common: ui.Common{
+			Key:     "model",
+			Role:    "omp.composer.model",
+			Title:   firstNonEmptyStr(a.welcomeModel, a.modelLabel) + " · /model",
+			Props:   map[string]any{"composerPart": "model"},
+			OnClick: func(*tern.Action) { go a.OpenConfigPicker("model", "Select Model", ui.IconSparkle, "Search models…") },
+		},
+		Gap:   ui.GapXS,
+		Align: ui.AlignCenter,
+		Children: ui.Nodes(
+			ui.Icon{Common: ui.Common{Key: "icon"}, Name: "model"},
+			ui.Text{
+				Common: ui.Common{Key: "name"},
+				Wrap:   ui.WrapNone,
+				Text:   compactModelDisplayName(a.modelLabel),
+			},
+			ui.Icon{Common: ui.Common{Key: "chev"}, Name: "chev"},
+		),
+	}
+
+	bar := []tern.Element{modelChip}
+	if a.effortLabel != "" {
+		bar = append(bar, ui.Row{
+			Common: ui.Common{
+				Key:   "effort",
+				Role:  "omp.composer.effort",
+				Title: "Thinking effort · /effort",
+				OnClick: func(*tern.Action) {
+					go a.OpenConfigPicker("thought_level", "Thinking Level", ui.IconSparkle, "Search thinking levels…")
+				},
+			},
+			Gap:   ui.GapXS,
+			Align: ui.AlignCenter,
+			Children: ui.Nodes(
+				ui.Effort{Common: ui.Common{Key: "glyph"}, Level: mapEffortLevel(a.effortLabel)},
+				ui.Text{Common: ui.Common{Key: "level"}, Wrap: ui.WrapNone, Text: a.effortLabel},
+			),
+		})
+	}
+
+	bar = append(bar, a.buildComposerExtrasLocked())
+
+	if a.running {
+		bar = append(bar, ui.Text{
+			Common: ui.Common{
+				Key:     "stop",
+				Role:    "omp.composer.stop",
+				Title:   "Stop  esc",
+				Tone:    ui.ToneError,
+				OnClick: func(*tern.Action) { go a.Interrupt() },
+			},
+			Text: "Stop",
+		})
+	} else {
+		canSend := (strings.TrimSpace(a.composer.String()) != "" || len(a.pendingImages) > 0) && a.isComposerActiveLocked()
+		var sendTone ui.Tone
+		var onSendClick func(*tern.Action)
+		if canSend {
+			onSendClick = func(*tern.Action) {
+				a.mu.Lock()
+				txt := a.composer.String()
+				hasImgs := len(a.pendingImages) > 0
+				allowed := a.isComposerActiveLocked()
+				if allowed && (strings.TrimSpace(txt) != "" || hasImgs) {
+					a.composer.Reset()
+					a.completion.Close()
+					a.showShortcuts = false
+				}
+				a.mu.Unlock()
+				if allowed && (strings.TrimSpace(txt) != "" || hasImgs) {
+					a.requestRedraw()
+					go a.SubmitPrompt(txt)
+				}
+			}
+		} else {
+			sendTone = ui.ToneMuted
+		}
+		bar = append(bar, ui.Kbd{
+			Common: ui.Common{
+				Key:     "send",
+				Role:    "omp.composer.send",
+				Title:   "Send  ↵",
+				Tone:    sendTone,
+				OnClick: onSendClick,
+			},
+			Keys: []string{"enter"},
+		})
+	}
+
+	return ui.Row{
+		Common: ui.Common{
+			Key:   "bar",
+			Role:  "omp.composer.bar",
+			Props: map[string]any{"composerPart": "bar"},
+		},
+		Gap:      ui.GapSM,
+		Align:    ui.AlignCenter,
+		Children: bar,
+	}
+}
+
+func (a *App) buildComposerExtrasLocked() tern.Element {
+	var segs []tern.Element
+	switch a.connState {
+	case "starting":
+		segs = append(segs, ui.Seg{
+			Common:   ui.Common{Key: "state", Tone: ui.TonePending},
+			Text:     "starting",
+			Priority: 10,
+			Children: ui.Nodes(ui.Spinner{Style: ui.SpinnerDots}),
+		})
+	case "error":
+		if a.connErr != "" {
+			segs = append(segs, ui.Seg{
+				Common:   ui.Common{Key: "state", Tone: ui.ToneError, Title: a.connErr},
+				Icon:     "x-circle",
+				Text:     "disconnected",
+				Priority: 10,
+			})
+		}
+	}
+
+	activeMode := firstNonEmptyStr(a.modeValue, "auto")
+	modeTone := ui.ToneSuccess
+	modeIcon := ui.IconBolt
+	switch activeMode {
+	case "accept-edits":
+		modeTone = ui.ToneInfo
+		modeIcon = ui.IconPen
+	case "plan":
+		modeTone = ui.ToneAccent
+		modeIcon = ui.IconLayers
+	case "default":
+		modeTone = ui.ToneWarning
+		modeIcon = "shield"
+	}
+	segs = append(segs, ui.Seg{
+		Common: ui.Common{
+			Key:     "mode",
+			Tone:    modeTone,
+			Title:   modeConsequenceHint(activeMode) + " · Click or press Shift+Tab to cycle",
+			OnClick: func(*tern.Action) { go a.CycleMode() },
+		},
+		Icon:     modeIcon,
+		Text:     firstNonEmptyStr(a.modeLabel, prettyModeName(activeMode)),
+		Priority: 7,
+	})
+
+	if a.gitBranch != "" {
+		segs = append(segs, ui.Seg{
+			Common:   ui.Common{Key: "branch", Title: "Active Git branch: " + a.gitBranch},
+			Icon:     ui.IconBranch,
+			Text:     a.gitBranch,
+			Priority: 4,
+		})
+	}
+
+	if n := len(a.queue); n > 0 {
+		segs = append(segs, ui.Seg{
+			Common:   ui.Common{Key: "queued"},
+			Icon:     "inbox",
+			Text:     fmt.Sprintf("%d queued", n),
+			Priority: 6,
+		})
+	}
+
+	return ui.Status{
+		Common:      ui.Common{Key: "extras", Role: "omp.composer.extras", Grow: 1},
+		Transparent: true,
+		Children:    segs,
+	}
+}
+
+func (a *App) buildLayerRegionLocked() tern.Element {
+	var layer tern.Nodes
+
+	if a.completion.Open() && a.isComposerActiveLocked() {
+		layer = append(layer, a.buildCompletionOverlayLocked())
+	}
+
+	if a.picker != nil {
+		layer = append(layer, a.buildPickerNodeLocked(a.picker))
+	}
+
+	for _, t := range a.toasts {
+		layer = append(layer, ui.Toast{
+			Common: ui.Common{Key: fmt.Sprintf("toast%d", t.ID), Tone: t.Tone},
+			Text:   t.Message,
+		})
+	}
+
+	if len(layer) == 0 {
+		return nil
+	}
+	return layer
+}
+
+func compactModelDisplayName(label string) string {
+	s := strings.TrimSpace(label)
+	for _, pfx := range []string{"Claude ", "OpenAI "} {
+		if strings.HasPrefix(s, pfx) && len(s) > len(pfx) {
+			return strings.TrimSpace(s[len(pfx):])
+		}
+	}
+	return firstNonEmptyStr(s, "Auto")
+}
+
+func mapEffortLevel(level string) ui.EffortLevel {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "off", "none":
+		return ui.EffortOff
+	case "minimal":
+		return ui.EffortMinimal
+	case "low":
+		return ui.EffortLow
+	case "medium":
+		return ui.EffortMedium
+	case "high":
+		return ui.EffortHigh
+	case "xhigh", "extra":
+		return ui.EffortXHigh
+	case "max":
+		return ui.EffortMax
+	default:
+		return ui.EffortMedium
+	}
+}

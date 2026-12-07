@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/stencil-hq/tern-sdk/go/tern"
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 const (
@@ -74,78 +78,83 @@ type LocalSkillSpec struct {
 	Path        string
 }
 
-// BuiltinCommands lists native `agy` CLI slash commands (both local TUI panels
-// and built-in agent reasoning/workflow commands) so every `agy` command is
-// immediately available in 0ms before `agy acp` spawns.
-var BuiltinCommands = []BuiltinCommandSpec{
-	// Core Antigravity Agent reasoning, planning & orchestration workflows (forwarded to `session/prompt`)
-	{Name: "compact", Hint: "[message]", Description: "Summarize the conversation into a compaction checkpoint to free context", TakesArg: true},
-	{Name: "plan", Hint: "[task]", Description: "Explore the codebase and draft a reviewable Implementation Plan", TakesArg: true},
-	{Name: "goal", Hint: "<objective>", Description: "Run autonomously until the specified goal is completely finished", TakesArg: true},
-	{Name: "boost", Hint: "<task>", Description: "Invoke the Boost multi-agent orchestrator for complex tasks", TakesArg: true},
-	{Name: "swarm", Hint: "<task>", Description: "Run parallel agents collaborating through a shared message board", TakesArg: true},
-	{Name: "swarm board", Hint: "Alt+S", Description: "Open the live 3-pane Swarm Board (Roster, Posts, and Overview)"},
-	{Name: "grill-me", Hint: "[task]", Description: "Interview me one question at a time to align on a plan", TakesArg: true},
-	{Name: "teamwork", Hint: "<task>", Description: "Launch collaborative multi-agent teams for large projects", TakesArg: true},
-	{Name: "learn", Hint: "[instruction]", Description: "Reflect on recent corrections to capture reusable rules or skills", TakesArg: true},
-	{Name: "browser", Hint: "<task>", Description: "Delegate web browsing and UI tasks to the browser subagent", TakesArg: true},
-	{Name: "schedule", Hint: "<when> <task>", Description: "Set a one-shot timer or recurring cron schedule", TakesArg: true},
-	{Name: "btw", Hint: "<query>", Description: "Ask a side question without derailing the main task", TakesArg: true},
-
-	// Native `agy` configuration, conversation & inspection commands
-	{Name: "config", Description: "Configure Agent Mode, Model, or Thinking Level"},
-	{Name: "model", Hint: "[model]", Description: "Choose reasoning model for this session"},
-	{Name: "effort", Hint: "[level]", Description: "Set reasoning effort level for the active model"},
+// LocalUICommands lists the native client-side `agy` TUI slash commands handled
+// locally by `tagy` (via root `ui.Picker`, `acp.Client` session controls, or
+// lightweight inline transcript cards). Every other slash command and skill
+// passes straight through to `agy acp` `session/prompt`.
+var LocalUICommands = []BuiltinCommandSpec{
+	{Name: "model", Hint: "[name]", Description: "Switch reasoning model for this session"},
+	{Name: "effort", Hint: "[level]", Description: "Switch thinking effort level for the active model"},
 	{Name: "mode", Hint: "[mode]", Description: "Switch execution mode (auto, accept-edits, plan, default)"},
-	{Name: "permissions", Description: "Open Agent Mode and tool permission controls"},
-	{Name: "artifact", Hint: "Ctrl+R", Description: "Open the Artifact Review panel (plans & teamwork drafts)"},
-	{Name: "resume", Description: "Open the conversation picker to load previous threads"},
-	{Name: "continue", Description: "Continue the most recent conversation in this directory"},
-	{Name: "fork", Description: "Clone the current conversation thread into a parallel session"},
-	{Name: "rename", Hint: "<name>", Description: "Rename the current conversation thread", TakesArg: true},
-	{Name: "usage", Description: "Display account model quota usage"},
-	{Name: "skills", Hint: "[reload]", Description: "Browse loaded local, global, plugin, and built-in Agent Skills"},
-	{Name: "mcp", Hint: "[subcommand]", Description: "Inspect or manage configured MCP servers"},
-	{Name: "plugin", Hint: "[command]", Description: "Browse or manage installed Antigravity plugins"},
-	{Name: "agents", Description: "List available custom agents and active subagents"},
-	{Name: "context", Description: "Show token context window usage for this conversation"},
-	{Name: "diff", Description: "View uncommitted git diff in the current workspace"},
+	{Name: "usage", Description: "Show account quota usage and reset timers across model groups"},
+	{Name: "context", Description: "Show inline session context window, model, and workspace card"},
+	{Name: "resume", Hint: "[id]", Description: "Open the saved conversation picker"},
+	{Name: "continue", Description: "Resume the most recent conversation in this workspace"},
+	{Name: "fork", Description: "Branch the current conversation into a new session"},
+	{Name: "rename", Hint: "<title>", Description: "Rename the current conversation title", TakesArg: true},
+	{Name: "add-dir", Hint: "<path>", Description: "Allow the active session to access an additional directory", TakesArg: true},
+	{Name: "diff", Description: "Show uncommitted workspace Git changes inline"},
+	{Name: "skills", Hint: "[reload]", Description: "Browse available SKILL.md skills or reload from disk"},
+	{Name: "mcp", Hint: "[subcmd]", Description: "List or manage configured MCP servers via agy mcp"},
+	{Name: "plugin", Hint: "[subcmd]", Description: "List or manage installed plugins via agy plugin"},
+	{Name: "agents", Description: "List configured custom agents via agy agents"},
+	{Name: "new", Description: "Start a fresh conversation keeping your active model and mode"},
+	{Name: "clear", Description: "Clear transcript and start a fresh conversation"},
 	{Name: "copy", Hint: "[n]", Description: "Copy the latest assistant response to the clipboard"},
-	{Name: "paste", Hint: "Ctrl+V", Description: "Attach screenshot or image from the system clipboard"},
-	{Name: "add-dir", Hint: "<path>", Description: "Add a directory path to the active workspace", TakesArg: true},
-	{Name: "changelog", Description: "View recent Antigravity CLI release notes"},
-	{Name: "new", Description: "Start a fresh conversation while keeping your active model"},
-	{Name: "clear", Description: "Clear transcript and start a new conversation"},
-	{Name: "help", Description: "Open the help panel showing shortcuts and slash commands"},
-	{Name: "exit", Description: "Close the session and return to shell"},
+	{Name: "paste", Description: "Paste clipboard image, workspace file, or text into composer"},
+	{Name: "exit", Description: "Close the chat session and return to the shell"},
 }
 
-// MatchCommandCompletions filters built-in `agy` commands, locally discovered
-// `SKILL.md` skills, and dynamic ACP slash commands without truncating the list.
+// fallbackACPCommands provides baseline `agy` agent workflow completions during the
+// brief window before `agy acp` delivers its live `available_commands_update`.
+var fallbackACPCommands = []BuiltinCommandSpec{
+	{Name: "plan", Hint: "[task]", Description: "Explore the codebase and draft an implementation plan", TakesArg: true},
+	{Name: "compact", Hint: "[note]", Description: "Summarize conversation history to free context window space", TakesArg: true},
+	{Name: "goal", Hint: "<objective>", Description: "Run autonomously until the specified goal is verified complete", TakesArg: true},
+	{Name: "boost", Hint: "<task>", Description: "Invoke the Boost multi-agent orchestrator for complex tasks", TakesArg: true},
+	{Name: "swarm", Hint: "<task>", Description: "Run parallel agents collaborating on a shared message board", TakesArg: true},
+	{Name: "teamwork", Hint: "<task>", Description: "Coordinate multi-milestone autonomous agent teams", TakesArg: true},
+	{Name: "grill-me", Hint: "[task]", Description: "Interactive design interview to align on a plan", TakesArg: true},
+	{Name: "learn", Hint: "[instruction]", Description: "Capture reusable lessons from recent corrections", TakesArg: true},
+	{Name: "browser", Hint: "<task>", Description: "Delegate web browsing tasks to the browser subagent", TakesArg: true},
+	{Name: "schedule", Hint: "<when> <task>", Description: "Schedule a timer or recurring cron prompt", TakesArg: true},
+}
+
+// MatchCommandCompletions filters the 8 local UI commands alongside live ACP
+// commands (`available_commands_update`) and discovered skills without truncation.
 func MatchCommandCompletions(prefix string, dynamic []BuiltinCommandSpec) []CompletionItem {
 	q := strings.ToLower(strings.TrimPrefix(prefix, "/"))
-	byName := make(map[string]int, len(BuiltinCommands)+len(dynamic))
+	byName := make(map[string]int, len(LocalUICommands)+len(fallbackACPCommands)+len(dynamic))
 	var all []BuiltinCommandSpec
 
-	for _, cmd := range BuiltinCommands {
-		key := strings.ToLower(cmd.Name)
+	addSpec := func(cmd BuiltinCommandSpec) {
+		name := strings.TrimPrefix(strings.TrimSpace(cmd.Name), "/")
+		if name == "" {
+			return
+		}
+		cmd.Name = name
+		key := strings.ToLower(name)
+		if idx, exists := byName[key]; exists {
+			if cmd.Description != "" && all[idx].Description == "" {
+				all[idx].Description = cmd.Description
+			}
+			if cmd.Hint != "" && all[idx].Hint == "" {
+				all[idx].Hint = cmd.Hint
+			}
+			return
+		}
 		byName[key] = len(all)
 		all = append(all, cmd)
 	}
+
+	for _, cmd := range LocalUICommands {
+		addSpec(cmd)
+	}
 	for _, cmd := range dynamic {
-		if strings.TrimSpace(cmd.Name) == "" {
-			continue
-		}
-		key := strings.ToLower(cmd.Name)
-		if idx, exists := byName[key]; exists {
-			// Enrich description from live ACP if ours was empty, while preserving Hint/TakesArg.
-			if all[idx].Description == "" && cmd.Description != "" {
-				all[idx].Description = cmd.Description
-			}
-			continue
-		}
-		byName[key] = len(all)
-		all = append(all, cmd)
+		addSpec(cmd)
+	}
+	for _, cmd := range fallbackACPCommands {
+		addSpec(cmd)
 	}
 
 	var exactPrefix, substring, descMatch []CompletionItem
@@ -181,10 +190,196 @@ func MatchCommandCompletions(prefix string, dynamic []BuiltinCommandSpec) []Comp
 	return out
 }
 
-// DiscoverLocalSkills scans Antigravity's standard customization hierarchy
+func (a *App) refreshCompletionLocked(force bool) {
+	tok, start := a.composer.ActiveToken()
+	fullBuf := a.composer.String()
+	switch {
+	case start == 0 && strings.HasPrefix(tok, "/") && !strings.ContainsAny(fullBuf, " \t\n"):
+		dyn := make([]BuiltinCommandSpec, 0, len(a.commands)+len(a.localSkills))
+		for _, c := range a.commands {
+			hint := ""
+			if c.Input != nil && c.Input.Hint != "" {
+				hint = c.Input.Hint
+			}
+			dyn = append(dyn, BuiltinCommandSpec{
+				Name:        c.Name,
+				Description: c.Description,
+				Hint:        hint,
+				TakesArg:    true,
+			})
+		}
+		for _, sk := range a.localSkills {
+			dyn = append(dyn, BuiltinCommandSpec{
+				Name:        sk.Name,
+				Description: sk.Description,
+				Hint:        sk.Source,
+				TakesArg:    true,
+			})
+		}
+		items := MatchCommandCompletions(tok, dyn)
+		if len(items) == 0 {
+			a.completion.Close()
+			return
+		}
+		if a.completion.Query != tok {
+			a.completion.Sel = 0
+		} else {
+			a.completion.Sel = min(a.completion.Sel, len(items)-1)
+		}
+		a.completion.Kind = "command"
+		a.completion.Query = tok
+		a.completion.Items = items
+
+	case strings.HasPrefix(tok, "@") && (len(tok) >= 1 || force):
+		items := a.files.Match(a.cwd, tok, func() {
+			a.mu.Lock()
+			a.refreshCompletionLocked(false)
+			a.mu.Unlock()
+			a.requestRedraw()
+		})
+		if len(items) == 0 {
+			a.completion.Close()
+			return
+		}
+		if a.completion.Query != tok {
+			a.completion.Sel = 0
+		} else {
+			a.completion.Sel = min(a.completion.Sel, len(items)-1)
+		}
+		a.completion.Kind = "file"
+		a.completion.Query = tok
+		a.completion.Items = items
+
+	default:
+		a.completion.Close()
+	}
+}
+
+func (a *App) acceptCompletionLocked() {
+	if !a.completion.Open() {
+		return
+	}
+	chosen := a.completion.Items[a.completion.Sel]
+	a.composer.ReplaceActiveToken(chosen.Replacement)
+	a.completion.Close()
+}
+
+func (a *App) buildCompletionOverlayLocked() tern.Element {
+	queryPrefix := a.completion.Query
+	if a.completion.Kind == "file" {
+		queryPrefix = strings.TrimPrefix(queryPrefix, "@")
+	}
+	lowerPrefix := strings.ToLower(queryPrefix)
+
+	var rows []tern.Element
+	for i, c := range a.completion.Items {
+		icon := ui.IconSparkle
+		if a.completion.Kind == "file" {
+			icon = ui.IconFileCode
+		} else if strings.HasPrefix(c.Label, "/") {
+			icon = ui.IconTerminal
+		}
+		var labelSpans []ui.Span
+		if lowerPrefix != "" && strings.HasPrefix(strings.ToLower(c.Label), lowerPrefix) && len(queryPrefix) <= len(c.Label) {
+			labelSpans = append(labelSpans, ui.Span{T: c.Label[:len(queryPrefix)], S: "mark"})
+			if len(queryPrefix) < len(c.Label) {
+				labelSpans = append(labelSpans, ui.Span{T: c.Label[len(queryPrefix):]})
+			}
+		} else {
+			labelSpans = []ui.Span{{T: c.Label}}
+		}
+		var detRich, valRich ui.Rich
+		if c.Detail != "" {
+			detRich = ui.Spans(ui.Span{T: c.Detail})
+		}
+		if c.Hint != "" {
+			valRich = ui.Spans(ui.Span{T: c.Hint})
+		}
+		rows = append(rows, ui.Item{
+			Common: ui.Common{Key: fmt.Sprintf("c%d", i)},
+			Icon:   icon,
+			Label:  ui.Spans(labelSpans...),
+			Detail: detRich,
+			Value:  valRich,
+		})
+	}
+
+	parseCompIdx := func(itemID string) (int, bool) {
+		if dot := strings.LastIndexByte(itemID, '.'); dot >= 0 {
+			itemID = itemID[dot+1:]
+		}
+		var idx int
+		if _, err := fmt.Sscanf(itemID, "c%d", &idx); err != nil {
+			return 0, false
+		}
+		return idx, true
+	}
+
+	activateIdx := func(itemID string) {
+		idx, ok := parseCompIdx(itemID)
+		if !ok {
+			return
+		}
+		a.mu.Lock()
+		var submitTxt string
+		if idx >= 0 && idx < len(a.completion.Items) {
+			a.completion.Sel = idx
+			chosen := a.completion.Items[idx]
+			kind := a.completion.Kind
+			a.acceptCompletionLocked()
+			a.forceFocus = true
+			if kind == "command" && !strings.HasSuffix(chosen.Replacement, " ") {
+				submitTxt = a.composer.String()
+				a.composer.Reset()
+			}
+		}
+		a.mu.Unlock()
+		a.requestRedraw()
+		if submitTxt != "" {
+			go a.SubmitPrompt(submitTxt)
+		}
+	}
+
+	return ui.Overlay{
+		Common: ui.Common{Key: "complete", Role: "omp.autocomplete"},
+		Anchor: ui.AtNode(composerNodeID, "above"),
+		Children: ui.Nodes(
+			ui.Col{
+				Common: ui.Common{Key: "select", Role: "omp.select"},
+				Children: ui.Nodes(
+					ui.List{
+						CommonWithoutMax: ui.CommonWithoutMax{
+							Key: "list",
+							OnSelect: func(ev *tern.Select) {
+								idx, ok := parseCompIdx(ev.Item)
+								if !ok {
+									return
+								}
+								a.mu.Lock()
+								if idx >= 0 && idx < len(a.completion.Items) {
+									a.completion.Sel = idx
+								}
+								a.mu.Unlock()
+								a.requestRedraw()
+							},
+							OnActivate: func(ev *tern.Activate) { activateIdx(ev.Item) },
+						},
+						Empty:    ui.T("No items"),
+						Max:      ui.MaxLines(8),
+						Selected: fmt.Sprintf("layer.complete.select.list.c%d", a.completion.Sel),
+						Virtual:  len(rows) > 30,
+						Children: rows,
+					},
+				),
+			},
+		),
+	}
+}
+
+// DiscoverLocalSkills scans Antigravity's standard skill directories
 // (workspace `.agents/skills`, global `~/.agents/skills` & `~/.gemini/config/skills`,
 // enabled plugins `~/.gemini/config/plugins/*/skills`, and user-facing built-in skills)
-// so all custom `/skill` commands appear in `/` autocomplete in 0ms.
+// so `/skill` commands appear in `/` typeahead even before `agy acp` finishes warming up.
 func DiscoverLocalSkills(cwd, homeDir string) []LocalSkillSpec {
 	if strings.TrimSpace(homeDir) == "" {
 		if h, err := os.UserHomeDir(); err == nil {
@@ -208,7 +403,6 @@ func DiscoverLocalSkills(cwd, homeDir string) []LocalSkillSpec {
 			if !ok || name == "" {
 				continue
 			}
-			// Skip internal worker-only skills (e.g. swarm_monitor, swarm_pane) just like `agy acp`.
 			if filterInternal && strings.HasPrefix(strings.TrimSpace(desc), "ONLY for ") {
 				continue
 			}
@@ -226,7 +420,6 @@ func DiscoverLocalSkills(cwd, homeDir string) []LocalSkillSpec {
 		}
 	}
 
-	// 1. Workspace hierarchy (walking from cwd up to repo/filesystem root).
 	for _, dir := range ancestorDirsUpToRepoRoot(cwd) {
 		for _, folder := range []string{".agents", ".agent", "_agents", "_agent"} {
 			addDirSkills(filepath.Join(dir, folder, "skills"), "workspace", false)
@@ -234,11 +427,9 @@ func DiscoverLocalSkills(cwd, homeDir string) []LocalSkillSpec {
 	}
 
 	if homeDir != "" {
-		// 2. Global user skills (`~/.agents/skills` and `~/.gemini/config/skills`).
 		addDirSkills(filepath.Join(homeDir, ".agents", "skills"), "global", false)
 		addDirSkills(filepath.Join(homeDir, ".gemini", "config", "skills"), "global", false)
 
-		// 3. Installed & enabled Antigravity plugins (`~/.gemini/config/plugins/*/skills`).
 		pluginsDir := filepath.Join(homeDir, ".gemini", "config", "plugins")
 		if pEntries, err := os.ReadDir(pluginsDir); err == nil {
 			for _, pe := range pEntries {
@@ -253,7 +444,6 @@ func DiscoverLocalSkills(cwd, homeDir string) []LocalSkillSpec {
 			}
 		}
 
-		// 4. User-invocable built-in Antigravity skills (`~/.gemini/antigravity/builtin/skills`).
 		addDirSkills(filepath.Join(homeDir, ".gemini", "antigravity", "builtin", "skills"), "built-in", true)
 	}
 
@@ -496,7 +686,7 @@ func (wf *WorkspaceFiles) scan(cwd string, onReady func()) {
 
 // ResolveAtMentions inspects prompt text for `@relative/path` tokens that exist
 // inside cwd and returns their absolute paths so small text files or images can
-// be attached cleanly if needed.
+// be attached cleanly.
 func ResolveAtMentions(cwd, text string) []string {
 	var out []string
 	seen := make(map[string]bool)

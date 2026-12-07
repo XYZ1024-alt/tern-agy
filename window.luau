@@ -19,6 +19,14 @@ type BuildState = {
 local cachedState: BuildState? = nil
 local cachedAtMs = -10000
 
+local function fileExistsSafe(p: string): boolean
+	if IS_IOS or p == "" then
+		return false
+	end
+	local ok, exists = pcall(tern.fs.exists, p)
+	return ok and exists == true
+end
+
 local function readBuildState(force: boolean): BuildState?
 	local now = tern.now()
 	if not force and cachedState ~= nil and (now - cachedAtMs) < 800 then
@@ -91,16 +99,17 @@ local function focusedWorkingDir(cx: WindowCx): string
 	return tern.getenv("HOME") or tern.getenv("USERPROFILE") or "."
 end
 
--- Guardrail 2: Always open `tagy` inside an explicit Agent Block via `cx.agents:start`.
+-- Guardrail 2: Always open `tagy --agent-block` so `tagy` opens its TSP chat
+-- surface with `Chat: true` inside a native Tern Agent Block.
 local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split" | "replace_if_alone", extraFlags: string)
 	local st = readBuildState(true)
 	local override = tern.getenv("TAGY_BIN")
 	local binPath = ""
-	if override ~= nil and override ~= "" and tern.fs.exists(override) then
+	if override ~= nil and override ~= "" and fileExistsSafe(override) then
 		binPath = override
-	elseif st ~= nil and st.bin ~= "" and tern.fs.exists(st.bin) then
+	elseif st ~= nil and st.bin ~= "" and fileExistsSafe(st.bin) then
 		binPath = st.bin
-	elseif tern.fs.exists(DEFAULT_TAGY_EXE) then
+	elseif fileExistsSafe(DEFAULT_TAGY_EXE) then
 		binPath = DEFAULT_TAGY_EXE
 	end
 
@@ -109,34 +118,34 @@ local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split" | "replace_
 			cx:toast("error", "Antigravity (tagy) build failed", st.detail)
 			return
 		end
-		cx:toast("info", "Building Antigravity (tagy)…", "First-time Go compilation is running in the background; opening automatically once ready.")
+		cx:toast("info", "Building Antigravity (tagy)…", "Go compilation is running in the background; opening automatically once ready.")
 		local attempts = 0
 		local function waitAndOpen()
 			attempts += 1
 			local latest = readBuildState(true)
-			if latest ~= nil and latest.state == "ready" and latest.bin ~= "" then
+			if latest ~= nil and latest.state == "ready" and (fileExistsSafe(latest.bin) or fileExistsSafe(DEFAULT_TAGY_EXE)) then
 				tern.timer(10, function(freshCx: WindowCx?)
-					if freshCx ~= nil then
-						launchInAgentBlock(freshCx, how, extraFlags)
-					end
+					local targetCx = freshCx or cx
+					pcall(launchInAgentBlock, targetCx, how, extraFlags)
 				end)
 				return
 			end
 			if latest ~= nil and latest.state == "error" then
 				tern.timer(10, function(freshCx: WindowCx?)
-					if freshCx ~= nil then
-						freshCx:toast("error", "Antigravity (tagy) build failed", latest.detail)
-					end
+					local targetCx = freshCx or cx
+					pcall(function()
+						targetCx:toast("error", "Antigravity (tagy) build failed", latest.detail)
+					end)
 				end)
 				return
 			end
-			if attempts < 120 then
-				tern.timer(1000, function()
+			if attempts < 300 then
+				tern.timer(400, function()
 					waitAndOpen()
 				end)
 			end
 		end
-		tern.timer(1000, function()
+		tern.timer(400, function()
 			waitAndOpen()
 		end)
 		return
@@ -145,8 +154,6 @@ local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split" | "replace_
 	local cwd = focusedWorkingDir(cx)
 	local cmd = formatLaunchCommand(cx, binPath, extraFlags)
 
-	-- Open a pane running `tagy --agent-block`. `tagy` opens its TSP surface with
-	-- `Chat: true`, which immediately upgrades the pane to a native Tern Agent Block.
 	local focused = cx.session:focused()
 	if how == "split" and focused ~= nil then
 		cx.layout:split(focused, "right", { cwd = cwd, command = cmd })
@@ -214,8 +221,9 @@ local COMMANDS: { { id: string, title: string, run: (cx: WindowCx) -> () } } = {
 		id = "rebuild",
 		title = "Antigravity: Rebuild Binary",
 		run = function(cx: WindowCx)
+			cachedState = nil
 			pcall(tern.kv.set, "rebuild_request", math.floor(tern.now()))
-			cx:toast("info", "Rebuilding tagy binary…", "Background `go build` started in plugin data directory.")
+			cx:toast("info", "Rebuilding tagy binary…", "Background `go build` queued; existing panes keep running uninterrupted.")
 		end,
 	},
 }

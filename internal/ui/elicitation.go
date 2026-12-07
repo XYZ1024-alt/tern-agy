@@ -1,9 +1,9 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"runtime"
 	"slices"
 	"sort"
@@ -51,7 +51,6 @@ type elicitationSession struct {
 
 func newElicitationSession(req acp.ElicitationRequest) *elicitationSession {
 	qs, textKeys := parseElicitationSchema(req.RequestedSchema)
-	// Pre-select the first `(Recommended)` choice on single-select questions so Enter confirms swiftly.
 	for i := range qs {
 		if !qs[i].Multi && len(qs[i].Options) > 0 {
 			for idx, opt := range qs[i].Options {
@@ -75,35 +74,40 @@ func (es *elicitationSession) HasQuestions() bool {
 	return len(es.Questions) > 0
 }
 
-// ActiveFocusTarget returns the exact Dock input node ID that should hold
-// native text editing focus while this elicitation is active, or "" when
-// keyboard navigation is on the choice cards.
+// ActiveFocusTarget returns the exact Dock input node ID that holds native text
+// editing focus while this elicitation is active, or "" when keyboard navigation
+// drives the choice cards directly.
 func (es *elicitationSession) ActiveFocusTarget() string {
 	if !es.HasQuestions() {
 		if es.Req.Mode != "url" {
-			return "dock.wrap.elic.body.ans"
+			return elicPromptInputID
 		}
 		return ""
 	}
 	idx := max(0, min(es.Step, len(es.Questions)-1))
 	q := &es.Questions[idx]
 	if q.AllowOther && q.EditingOther {
-		return "dock.wrap.elic.body.questions." + q.Key + ".other"
+		return questionsNodePrefix + q.Key + ".other"
 	}
 	return ""
 }
 
-// SummaryPairs formats answered questions as concise prompt -> answer pairs
-// so the transcript `ask_question` card reflects the user's choices clearly.
-func (es *elicitationSession) SummaryPairs() []ui.Pair {
-	var pairs []ui.Pair
+// SummaryAnswers formats answered questions into structured prompt/answer items
+// for full-width vertical rendering in the transcript `ask_question` summary.
+func (es *elicitationSession) SummaryAnswers() []QuestionAnswer {
+	var out []QuestionAnswer
 	for i := range es.Questions {
 		q := &es.Questions[i]
 		otherText := strings.TrimSpace(q.OtherBuf.String())
 		var ans string
 		switch {
 		case q.Skipped:
-			ans = "Skipped"
+			out = append(out, QuestionAnswer{
+				Prompt:  q.Prompt,
+				Answer:  "Skipped",
+				Skipped: true,
+			})
+			continue
 		case otherText != "" && len(q.Selected) == 0:
 			ans = otherText
 		case len(q.Selected) > 0:
@@ -125,12 +129,88 @@ func (es *elicitationSession) SummaryPairs() []ui.Pair {
 		default:
 			continue
 		}
-		pairs = append(pairs, ui.Pair{
-			K: ui.Spans(ui.Span{T: q.Prompt, S: "muted"}),
-			V: ui.Spans(ui.Span{T: ans, S: "strong"}),
+		out = append(out, QuestionAnswer{
+			Prompt: q.Prompt,
+			Answer: ans,
 		})
 	}
-	return pairs
+	return out
+}
+
+func (a *App) onElicitationRequest(ctx context.Context, req acp.ElicitationRequest) (acp.ElicitationResponse, error) {
+	el := newElicitationSession(req)
+	a.mu.Lock()
+	a.elicQueue = append(a.elicQueue, el)
+	a.forceFocus = true
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	select {
+	case resp := <-el.ReplyCh:
+		return resp, nil
+	case <-ctx.Done():
+		a.mu.Lock()
+		wasActive := len(a.elicQueue) > 0
+		if idx := slices.Index(a.elicQueue, el); idx >= 0 {
+			a.elicQueue = slices.Delete(a.elicQueue, idx, idx+1)
+		}
+		nowDone := wasActive && len(a.elicQueue) == 0
+		if nowDone {
+			a.forceFocus = true
+		}
+		a.mu.Unlock()
+		if nowDone {
+			a.requestRedraw()
+			a.focusComposer()
+		}
+		return acp.ElicitationResponse{Action: "cancel"}, ctx.Err()
+	}
+}
+
+func (a *App) resolveElicitationLocked(accept bool) {
+	if len(a.elicQueue) == 0 {
+		return
+	}
+	front := a.elicQueue[0]
+	a.elicQueue = a.elicQueue[1:]
+	resp := acp.ElicitationResponse{Action: "decline"}
+	if accept {
+		resp = acp.ElicitationResponse{
+			Action:  "accept",
+			Content: front.BuildAcceptContent(),
+		}
+		a.attachElicitationSummaryLocked(front)
+	}
+	select {
+	case front.ReplyCh <- resp:
+	default:
+	}
+	a.forceFocus = true
+	a.bumpViewCacheLocked()
+}
+
+func (a *App) attachElicitationSummaryLocked(es *elicitationSession) {
+	items := es.SummaryAnswers()
+	if len(items) == 0 {
+		return
+	}
+	if tcID := es.Req.ToolCallID; tcID != "" {
+		if it, ok := a.toolIndex[tcID]; ok && it.Tool != nil {
+			it.Tool.QuestionSummary = items
+			return
+		}
+	}
+	if len(a.turns) == 0 {
+		return
+	}
+	last := a.turns[len(a.turns)-1]
+	for i := len(last.Items) - 1; i >= 0; i-- {
+		it := last.Items[i]
+		if it.Tool != nil && it.Tool.IsQuestion {
+			it.Tool.QuestionSummary = items
+			return
+		}
+	}
 }
 
 type rawJSONSchema struct {
@@ -266,7 +346,6 @@ func buildChoicesFromLists(oneOf, anyOf []rawEnumChoice, enums, enumNames []stri
 				continue
 			}
 			if item.Const == "" {
-				// A plain `{"type": "string"}` branch inside `anyOf`/`oneOf` signifies an open "Other" input.
 				if item.Type == "string" {
 					hasFreeform = true
 					continue
@@ -322,9 +401,6 @@ func formatChoiceLabelAndDetail(rawTitle, schemaDesc string) (label string, deta
 	return clean, detail, rec
 }
 
-// splitLongChoiceHeadline splits lengthy option copy containing an top-level
-// colon or em-dash separator (outside parentheses) into a concise primary
-// headline and a full-width wrapping detail line.
 func splitLongChoiceHeadline(text string) (headline, detail string) {
 	runes := []rune(strings.TrimSpace(text))
 	if len(runes) <= 22 {
@@ -501,7 +577,7 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 			return true, true
 		case k.Is("escape"):
 			return true, false
-		case k.Is("o") && k.Ctrl && es.Req.URL != "":
+		case k.Is("ctrl+o") && es.Req.URL != "":
 			openExternalBrowserURL(es.Req.URL)
 			return false, false
 		default:
@@ -679,44 +755,90 @@ func (es *elicitationSession) toggleChoice(q *parsedQuestion, val string) {
 	}
 }
 
-// buildElicitationDockPanelLocked renders an inline interactive prompt card directly
-// inside the bottom Dock slot (replacing the composer while active so typing never
-// leaks into the underlying prompt buffer and the conversation remains unobstructed).
-func (a *App) buildElicitationDockPanelLocked(es *elicitationSession) tern.Element {
+// buildElicitationDockNodeLocked mounts native `ui.Questions` directly in the Dock
+// above the seated composer WITHOUT wrapping it in extra `ui.Card` chrome, or a
+// clean minimal prompt row for non-choice text/URL elicitations.
+func (a *App) buildElicitationDockNodeLocked(es *elicitationSession) tern.Element {
 	if es.HasQuestions() {
-		return a.buildQuestionsDockPanelLocked(es)
+		return a.buildNativeQuestionsLocked(es)
 	}
 
-	title := firstNonEmptyStr(es.Req.Title, "Input Requested")
-	msg := firstNonEmptyStr(es.Req.Message, es.Req.URL)
+	label := strings.TrimSpace(firstNonEmptyStr(es.Req.Message, es.Req.Title, es.Req.URL, "Input requested"))
 	cur := es.DraftBuf.CursorUTF16()
 	draftText := es.DraftBuf.String()
 
-	var body []tern.Element
-	if msg != "" {
-		body = append(body, ui.Md{Common: ui.Common{Key: "msg"}, Text: msg})
+	finish := func(accept bool) {
+		var focusBack bool
+		a.mu.Lock()
+		if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+			a.resolveElicitationLocked(accept)
+			focusBack = len(a.elicQueue) == 0
+		}
+		a.mu.Unlock()
+		a.requestRedraw()
+		if focusBack {
+			a.focusComposer()
+		}
+	}
+
+	var rows []tern.Element
+	headKids := []tern.Element{
+		ui.Icon{Common: ui.Common{Key: "ic", Tone: ui.ToneAccent}, Name: ui.IconHelp},
+		ui.Text{
+			Common: ui.Common{Key: "lbl", Grow: 1},
+			Spans:  []ui.Span{{T: label, S: "strong"}},
+			Wrap:   ui.WrapWord,
+		},
 	}
 	if es.Req.URL != "" {
 		urlStr := es.Req.URL
-		body = append(body, ui.Button{
+		headKids = append(headKids, ui.Button{
 			Common: ui.Common{
-				Key:     "open-url",
+				Key:     "open_url",
 				OnClick: func(*tern.Action) { openExternalBrowserURL(urlStr) },
 			},
-			Text:    "Open Authorization Link",
+			Text:    "Open Link",
 			Icon:    ui.IconOpen,
 			Keys:    []string{"ctrl", "o"},
 			Variant: ui.ButtonDefault,
 			Size:    ui.SizeSM,
 		})
 	}
+	if es.Req.Mode == "url" {
+		headKids = append(headKids,
+			ui.Button{
+				Common:  ui.Common{Key: "decline", OnClick: func(*tern.Action) { finish(false) }},
+				Text:    "Cancel",
+				Keys:    []string{"esc"},
+				Variant: ui.ButtonQuiet,
+				Size:    ui.SizeSM,
+			},
+			ui.Button{
+				Common:  ui.Common{Key: "ok", OnClick: func(*tern.Action) { finish(true) }},
+				Text:    "Continue",
+				Keys:    []string{"enter"},
+				Variant: ui.ButtonPrimary,
+				Size:    ui.SizeSM,
+			},
+		)
+	}
+	rows = append(rows, ui.Row{
+		Common:   ui.Common{Key: "head"},
+		Align:    ui.AlignCenter,
+		Gap:      ui.GapSM,
+		Children: headKids,
+	})
+
 	if es.Req.Mode != "url" {
-		body = append(body, ui.Input{
+		rows = append(rows, ui.Input{
 			Common: ui.Common{
 				Key: "ans",
 				OnFocus: func(ev *tern.Focus) {
-					if a.surface != nil {
-						_ = a.surface.Focus(ev.ID)
+					a.mu.Lock()
+					sf := a.surface
+					a.mu.Unlock()
+					if sf != nil && !sf.Closed() {
+						_ = sf.Focus(ev.ID)
 					}
 				},
 				OnEdit: func(ev *tern.Edit) {
@@ -739,6 +861,16 @@ func (a *App) buildElicitationDockPanelLocked(es *elicitationSession) tern.Eleme
 					a.mu.Unlock()
 					a.requestRedraw()
 				},
+				OnSend: func(ev *tern.Send) {
+					a.mu.Lock()
+					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+						if strings.TrimSpace(ev.Text) != "" {
+							es.DraftBuf.Set(ev.Text)
+						}
+					}
+					a.mu.Unlock()
+					finish(true)
+				},
 				OnAction: map[string]func(*tern.Action){
 					"clear": func(*tern.Action) {
 						a.mu.Lock()
@@ -748,92 +880,34 @@ func (a *App) buildElicitationDockPanelLocked(es *elicitationSession) tern.Eleme
 						a.mu.Unlock()
 						a.requestRedraw()
 					},
+					"submit": func(*tern.Action) { finish(true) },
+					"cancel": func(*tern.Action) { finish(false) },
 				},
 			},
 			Field: ui.Field{
 				Text:        draftText,
 				Cursor:      &cur,
 				Placeholder: ui.T("Type response…"),
+				Sendable:    true,
 				Variant:     ui.InputField,
+				Buttons: []ui.FieldButton{
+					{Act: "cancel", Text: "Cancel", Variant: ui.ButtonQuiet, Keys: []string{"esc"}},
+					{Act: "submit", Text: "Submit", Variant: ui.ButtonPrimary, Keys: []string{"enter"}},
+				},
 			},
 			Clear: draftText != "",
 		})
 	}
 
-	cancelBtn := ui.Button{
-		Common: ui.Common{
-			Key: "decline",
-			OnClick: func(*tern.Action) {
-				a.mu.Lock()
-				if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-					a.resolveElicitationLocked(false)
-				}
-				a.mu.Unlock()
-				a.requestRedraw()
-			},
-		},
-		Text:    "Decline",
-		Keys:    []string{"esc"},
-		Variant: ui.ButtonQuiet,
-		Size:    ui.SizeSM,
+	return ui.Col{
+		Common:   ui.Common{Key: "elic_prompt", Role: "tagy.elic.prompt"},
+		Gap:      ui.GapXS,
+		Children: rows,
 	}
-
-	foot := ui.Row{
-		Common: ui.Common{Key: "foot", Role: "omp.actions"},
-		Align:  ui.AlignCenter,
-		Gap:    ui.GapSM,
-		Children: ui.Nodes(
-			ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
-			cancelBtn,
-			ui.Button{
-				Common: ui.Common{
-					Key: "ok",
-					OnClick: func(*tern.Action) {
-						a.mu.Lock()
-						if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-							a.resolveElicitationLocked(true)
-						}
-						a.mu.Unlock()
-						a.requestRedraw()
-					},
-				},
-				Text:    "Submit",
-				Keys:    []string{"enter"},
-				Variant: ui.ButtonPrimary,
-				Size:    ui.SizeSM,
-			},
-		),
-	}
-
-	return buildDockPanelCard("elic", ui.ToneInfo, ui.IconHelp, ui.Spans(ui.Span{T: title, S: "strong"}), ui.Rich{}, nil, foot, body...)
 }
 
-func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element {
-	title := firstNonEmptyStr(es.Req.Title, "Clarifying Question")
-	if len(es.Questions) > 1 && es.Req.Title == "" {
-		title = "Clarifying Questions"
-	}
-
+func (a *App) buildNativeQuestionsLocked(es *elicitationSession) tern.Element {
 	stepIdx := max(0, min(es.Step, len(es.Questions)-1))
-
-	var metaRich ui.Rich
-	if len(es.Questions) > 1 {
-		metaRich = ui.Spans(ui.Span{
-			T: fmt.Sprintf("%d / %d", stepIdx+1, len(es.Questions)),
-			S: "dim mono",
-		})
-	} else if len(es.Questions) == 1 && es.Questions[0].Multi {
-		metaRich = ui.Spans(ui.Span{T: "multi-select", S: "dim mono"})
-	}
-
-	var body []tern.Element
-	if intro := strings.TrimSpace(es.Req.Message); intro != "" && stepIdx == 0 {
-		body = append(body, ui.Text{
-			Common: ui.Common{Key: "intro"},
-			Spans:  []ui.Span{{T: intro, S: "muted"}},
-			Wrap:   ui.WrapWord,
-		})
-	}
 
 	qItems := make([]ui.Question, 0, len(es.Questions))
 	answers := make(map[string]any, len(es.Questions))
@@ -877,9 +951,10 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 								break
 							}
 						}
+						sf := a.surface
 						a.mu.Unlock()
-						if a.surface != nil {
-							_ = a.surface.Focus(ev.ID)
+						if sf != nil && !sf.Closed() {
+							_ = sf.Focus(ev.ID)
 						}
 						a.requestRedraw()
 					},
@@ -964,15 +1039,22 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 				answers[pq.Key] = pq.Selected[0]
 			} else if otherTrimmed != "" {
 				answers[pq.Key] = otherTrimmed
-			} else if !pq.EditingOther && pq.CursorIdx >= 0 && pq.CursorIdx < len(pq.Options) {
+			} else if qi == stepIdx && !pq.EditingOther && pq.CursorIdx >= 0 && pq.CursorIdx < len(pq.Options) {
 				answers[pq.Key] = pq.Options[pq.CursorIdx].Value
+			}
+		}
+
+		desc := pq.Description
+		if qi == 0 && desc == "" {
+			if intro := strings.TrimSpace(es.Req.Message); intro != "" && intro != pq.Prompt {
+				desc = intro
 			}
 		}
 
 		qItems = append(qItems, ui.Question{
 			ID:          pq.Key,
 			Prompt:      pq.Prompt,
-			Description: pq.Description,
+			Description: desc,
 			Choices:     choices,
 			Multi:       pq.Multi,
 			Other:       otherSpec,
@@ -1023,7 +1105,7 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 		}
 	}
 
-	questionsNode := ui.Questions{
+	return ui.Questions{
 		Common: ui.Common{
 			Key:  "questions",
 			Role: "tagy.questions",
@@ -1054,15 +1136,20 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 				a.requestRedraw()
 			},
 			OnAction: map[string]func(*tern.Action){
-				"next": func(ev *tern.Action) {
+				"next": func(*tern.Action) {
+					var focusBack bool
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && es.Step < len(es.Questions) {
 						if done, accept := es.confirmCurrentStep(&es.Questions[es.Step]); done {
 							a.resolveElicitationLocked(accept)
+							focusBack = len(a.elicQueue) == 0
 						}
 					}
 					a.mu.Unlock()
 					a.requestRedraw()
+					if focusBack {
+						a.focusComposer()
+					}
 				},
 				"back": func(*tern.Action) {
 					a.mu.Lock()
@@ -1074,16 +1161,22 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 					a.requestRedraw()
 				},
 				"skip": func(*tern.Action) {
+					var focusBack bool
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && es.Step < len(es.Questions) {
 						if done, accept := es.skipCurrentStep(&es.Questions[es.Step]); done {
 							a.resolveElicitationLocked(accept)
+							focusBack = len(a.elicQueue) == 0
 						}
 					}
 					a.mu.Unlock()
 					a.requestRedraw()
+					if focusBack {
+						a.focusComposer()
+					}
 				},
 				"submit": func(ev *tern.Action) {
+					var focusBack bool
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
 						if m, ok := ev.Value.(map[string]any); ok {
@@ -1092,9 +1185,13 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 							}
 						}
 						a.resolveElicitationLocked(true)
+						focusBack = len(a.elicQueue) == 0
 					}
 					a.mu.Unlock()
 					a.requestRedraw()
+					if focusBack {
+						a.focusComposer()
+					}
 				},
 			},
 		},
@@ -1105,27 +1202,6 @@ func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element
 		Submit:   "Submit",
 		Children: otherChildren,
 	}
-	body = append(body, questionsNode)
-
-	cancelBtn := ui.Button{
-		Common: ui.Common{
-			Key: "cancel",
-			OnClick: func(*tern.Action) {
-				a.mu.Lock()
-				if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-					a.resolveElicitationLocked(false)
-				}
-				a.mu.Unlock()
-				a.requestRedraw()
-			},
-		},
-		Text:    "Cancel",
-		Keys:    []string{"esc"},
-		Variant: ui.ButtonQuiet,
-		Size:    ui.SizeSM,
-	}
-
-	return buildDockPanelCard("elic", ui.ToneAccent, "sparkle", ui.Spans(ui.Span{T: title, S: "strong"}), metaRich, cancelBtn, nil, body...)
 }
 
 func openExternalBrowserURL(rawURL string) {
@@ -1133,15 +1209,18 @@ func openExternalBrowserURL(rawURL string) {
 	if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
 		return
 	}
-	var cmd *exec.Cmd
+	var name string
+	var args []string
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", u}
 	case "darwin":
-		cmd = exec.Command("open", u)
+		name, args = "open", []string{u}
 	default:
-		cmd = exec.Command("xdg-open", u)
+		name, args = "xdg-open", []string{u}
 	}
-	pathutil.HideBackgroundWindow(cmd)
-	_ = cmd.Start()
+	cmd := pathutil.BackgroundCommand(name, args...)
+	if cmd.Start() == nil {
+		_ = pathutil.BindKillOnClose(cmd.Process)
+	}
 }

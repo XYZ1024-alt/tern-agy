@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -543,4 +546,501 @@ func TestComputeDiffAndSnippetBaseLineRebasing(t *testing.T) {
 	if res.Hunks[0].OldStart != 146 || res.Hunks[0].NewStart != 146 {
 		t.Fatalf("expected hunk rebased onto line 146, got old=%d new=%d", res.Hunks[0].OldStart, res.Hunks[0].NewStart)
 	}
+}
+
+func buildFakeAgyBinary(t *testing.T) string {
+	t.Helper()
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "main.go")
+	exeName := "fake-agy"
+	if runtime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	exePath := filepath.Join(srcDir, exeName)
+
+	const prog = `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"time"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "grandchild-sleep" {
+		time.Sleep(15 * time.Second)
+		return
+	}
+	modeFile := os.Getenv("FAKE_AGY_MODE_FILE")
+	modeBytes, _ := os.ReadFile(modeFile)
+	mode := string(modeBytes)
+
+	switch mode {
+	case "crash-stderr":
+		fmt.Fprintln(os.Stderr, "fatal: expired oauth refresh token")
+		os.Exit(2)
+
+	case "grandchild-hold-pipes":
+		exe, _ := os.Executable()
+		grand := exec.Command(exe, "grandchild-sleep")
+		grand.Stdout = os.Stdout
+		grand.Stderr = os.Stderr
+		if err := grand.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "grandchild start failed:", err)
+			os.Exit(1)
+		}
+		if pidPath := os.Getenv("FAKE_AGY_GRANDCHILD_PID"); pidPath != "" {
+			_ = os.WriteFile(pidPath, []byte(strconv.Itoa(grand.Process.Pid)), 0o600)
+		}
+		sc := bufio.NewScanner(os.Stdin)
+		if sc.Scan() {
+			var req map[string]any
+			if json.Unmarshal(sc.Bytes(), &req) == nil {
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req["id"],
+					"result": map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "fake-agy", "version": "1.5.25"},
+					},
+				})
+				_, _ = os.Stdout.Write(append(resp, '\n'))
+			}
+		}
+		time.Sleep(15 * time.Second)
+	}
+}
+`
+	if err := os.WriteFile(srcFile, []byte(prog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", exePath, srcFile)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build fake-agy failed: %v\n%s", err, string(out))
+	}
+	return exePath
+}
+
+func TestStartProcessCloseNeverDeadlocksOnGrandchildInheritedPipes(t *testing.T) {
+	fakeExe := buildFakeAgyBinary(t)
+	tmp := t.TempDir()
+	modeFile := filepath.Join(tmp, "mode.txt")
+	pidFile := filepath.Join(tmp, "grandchild.pid")
+	if err := os.WriteFile(modeFile, []byte("grandchild-hold-pipes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_AGY_MODE_FILE", modeFile)
+	t.Setenv("FAKE_AGY_GRANDCHILD_PID", pidFile)
+
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 {
+				if p, findErr := os.FindProcess(pid); findErr == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	exitCh := make(chan error, 1)
+	client, err := acp.StartProcess(ctx, acp.Config{
+		Binary: fakeExe,
+		Cwd:    tmp,
+		Callbacks: acp.Callbacks{
+			OnExit: func(err error) {
+				exitCh <- err
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess failed: %v", err)
+	}
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
+		_ = client.Close()
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if initRes.AgentInfo.Version != "1.5.25" {
+		t.Fatalf("unexpected version: %s", initRes.AgentInfo.Version)
+	}
+
+	// Close() must complete promptly even though grandchild-sleep still holds stdout/stderr open for 15s.
+	closeDone := make(chan error, 1)
+	startClose := time.Now()
+	go func() {
+		closeDone <- client.Close()
+	}()
+
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("Close returned error: %v", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Client.Close() deadlocked after %v waiting on inherited grandchild stdio handles", time.Since(startClose))
+	}
+
+	select {
+	case <-client.Done():
+	case <-time.After(1 * time.Second):
+		t.Fatal("client.Done() did not close after Client.Close()")
+	}
+
+	select {
+	case exitErr := <-exitCh:
+		if !errors.Is(exitErr, acp.ErrClosed) {
+			t.Fatalf("expected clean ErrClosed on explicit Close(), got %v", exitErr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("OnExit callback was not invoked")
+	}
+}
+
+func TestStartProcessCrashSurfacesStderrWithoutEOFRace(t *testing.T) {
+	fakeExe := buildFakeAgyBinary(t)
+	tmp := t.TempDir()
+	modeFile := filepath.Join(tmp, "mode.txt")
+	if err := os.WriteFile(modeFile, []byte("crash-stderr"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_AGY_MODE_FILE", modeFile)
+
+	for attempt := range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, err := acp.StartProcess(ctx, acp.Config{
+			Binary: fakeExe,
+			Cwd:    tmp,
+		})
+		if err != nil {
+			cancel()
+			t.Fatalf("attempt %d: StartProcess failed: %v", attempt, err)
+		}
+		_, initErr := client.Initialize(ctx)
+		_ = client.Close()
+		cancel()
+
+		if initErr == nil {
+			t.Fatalf("attempt %d: expected error from crashing subprocess, got nil", attempt)
+		}
+		if !strings.Contains(initErr.Error(), "expired oauth refresh token") {
+			t.Fatalf("attempt %d: expected stderr diagnostic in error, got: %v", attempt, initErr)
+		}
+	}
+}
+
+func TestCausalNotificationFlushAndPayloadNormalization(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clientInR, serverOutW := io.Pipe()
+	serverInR, clientOutW := io.Pipe()
+
+	const replayCount = 300 // intentionally > notifCh buffer size (256)
+	var (
+		mu       sync.Mutex
+		received []string
+		gotPerm  acp.PermissionRequest
+		gotElic  acp.ElicitationRequest
+	)
+
+	elicCancelCtx, cancelElic := context.WithCancel(ctx)
+	defer cancelElic()
+
+	client := acp.NewClientOverIO(ctx, clientInR, clientOutW, acp.Config{
+		Cwd: t.TempDir(),
+		Callbacks: acp.Callbacks{
+			OnUpdate: func(u acp.SessionUpdate) {
+				if u.Kind == acp.UpdateAgentMessageChunk {
+					mu.Lock()
+					received = append(received, u.Text)
+					mu.Unlock()
+				}
+			},
+			OnPermission: func(_ context.Context, req acp.PermissionRequest) (acp.PermissionOutcome, error) {
+				mu.Lock()
+				gotPerm = req
+				mu.Unlock()
+				return acp.PermissionOutcome{
+					Outcome:  "selected",
+					OptionID: req.SelectOptionID(false, true),
+				}, nil
+			},
+			OnElicitation: func(_ context.Context, req acp.ElicitationRequest) (acp.ElicitationResponse, error) {
+				mu.Lock()
+				gotElic = req
+				mu.Unlock()
+				return acp.ElicitationResponse{}, context.Canceled
+			},
+		},
+	})
+	defer client.Close()
+
+	var elicWireReply map[string]any
+	serverDone := make(chan error, 1)
+	go func() {
+		defer close(serverDone)
+		defer serverOutW.Close()
+
+		var wMu sync.Mutex
+		send := func(v any) {
+			wMu.Lock()
+			defer wMu.Unlock()
+			b, _ := json.Marshal(v)
+			_, _ = serverOutW.Write(append(b, '\n'))
+		}
+
+		rd := bufio.NewReader(serverInR)
+		replies := make(map[string]chan map[string]any)
+		var repMu sync.Mutex
+
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if err := json.Unmarshal(line, &msg); err != nil {
+				serverDone <- err
+				return
+			}
+			method, _ := msg["method"].(string)
+			id := msg["id"]
+			if method == "" && id != nil {
+				repMu.Lock()
+				ch := replies[fmt.Sprint(id)]
+				repMu.Unlock()
+				if ch != nil {
+					ch <- msg
+				}
+				continue
+			}
+
+			switch method {
+			case "session/load":
+				go func(reqID any) {
+					for i := range replayCount {
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": "sess-replay",
+								"update": map[string]any{
+									"sessionUpdate": "agent_message_chunk",
+									// Exercise array content blocks on replay!
+									"content": []map[string]any{
+										{"type": "text", "text": fmt.Sprintf("chunk-%d", i)},
+									},
+								},
+							},
+						})
+					}
+
+					// Exercise reverse permission request with standard ACP `rawInput` + `_meta.toolName`
+					permCh := make(chan map[string]any, 1)
+					repMu.Lock()
+					replies["p-raw"] = permCh
+					repMu.Unlock()
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "p-raw",
+						"method":  "session/request_permission",
+						"params": map[string]any{
+							"sessionId": "sess-replay",
+							"toolCall": map[string]any{
+								"toolCallId": "tc-99",
+								"title":      "Run deploy script",
+								"kind":       "execute",
+								"rawInput":   map[string]any{"CommandLine": "./deploy.sh"},
+								"_meta":      map[string]any{"toolName": "run_command"},
+								"content":    "preparing execution",
+							},
+							"options": []map[string]any{
+								{"optionId": "allow_1", "name": "Allow", "kind": "allow_once"},
+								{"optionId": "deny_once", "name": "Deny", "kind": "reject_once"},
+								{"optionId": "deny_always", "name": "Always Deny", "kind": "reject_always"},
+							},
+						},
+					})
+					<-permCh
+
+					// Exercise elicitation with `schema` alias + `_meta.toolCallId` + context.Canceled fallback
+					elicCh := make(chan map[string]any, 1)
+					repMu.Lock()
+					replies["e-raw"] = elicCh
+					repMu.Unlock()
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "e-raw",
+						"method":  "elicitation/create",
+						"params": map[string]any{
+							"sessionId": "sess-replay",
+							"title":     "Interview",
+							"schema":    map[string]any{"type": "object"},
+							"_meta":     map[string]any{"toolCallId": "tc-ask-1"},
+						},
+					})
+					elicReply := <-elicCh
+					mu.Lock()
+					elicWireReply = elicReply
+					mu.Unlock()
+
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"sessionId": "sess-replay"},
+					})
+				}(id)
+			}
+		}
+	}()
+
+	_ = elicCancelCtx
+	st, err := client.LoadSession(ctx, "sess-replay", t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadSession failed: %v", err)
+	}
+	if st.SessionID != "sess-replay" {
+		t.Fatalf("unexpected sessionId: %s", st.SessionID)
+	}
+
+	// Crucial assertion: at the exact instant LoadSession returns (before Close()),
+	// all 300 replayed notifications MUST already be delivered in strict order.
+	mu.Lock()
+	gotCount := len(received)
+	firstAndLast := ""
+	if gotCount > 0 {
+		firstAndLast = received[0] + ".." + received[gotCount-1]
+	}
+	permSnap := gotPerm
+	elicSnap := gotElic
+	elicReplySnap := elicWireReply
+	mu.Unlock()
+
+	if gotCount != replayCount {
+		t.Fatalf("LoadSession returned before draining notifications: got %d/%d", gotCount, replayCount)
+	}
+	if firstAndLast != "chunk-0..chunk-299" {
+		t.Fatalf("unexpected notification ordering: %s", firstAndLast)
+	}
+	if permSnap.ToolCall.Name != "run_command" || permSnap.ToolCall.Args["CommandLine"] != "./deploy.sh" {
+		t.Fatalf("expected rawInput & _meta.toolName normalized on PermissionRequest, got %+v", permSnap.ToolCall)
+	}
+	if permSnap.SelectOptionID(false, true) != "deny_always" {
+		t.Fatalf("expected reject_always selected, got %q", permSnap.SelectOptionID(false, true))
+	}
+	if elicSnap.ToolCallID != "tc-ask-1" || len(elicSnap.RequestedSchema) == 0 {
+		t.Fatalf("expected _meta.toolCallId and schema normalized on ElicitationRequest, got %+v", elicSnap)
+	}
+	elicRes, _ := elicReplySnap["result"].(map[string]any)
+	if elicRes["action"] != "cancel" {
+		t.Fatalf("expected graceful cancel action on context.Canceled elicitation, got %+v", elicReplySnap)
+	}
+
+	// Verify camelCase exitCode + stdout/stderr fallback on ToolCallPayload.
+	upd, err := acp.ParseSessionUpdate(json.RawMessage(`{
+		"sessionId": "sess-1",
+		"update": {
+			"sessionUpdate": "tool_call_update",
+			"toolCallId": "tc-1",
+			"status": "completed",
+			"rawInput": {"Path": "README.md"},
+			"_meta": {"antigravity": {"toolName": "read_file"}},
+			"content": {"type": "text", "text": "inline block"},
+			"rawOutput": {"exitCode": 7, "stdout": "out", "stderr": "err"}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("ParseSessionUpdate failed: %v", err)
+	}
+	if upd.ToolCall.Name != "read_file" || upd.ToolCall.Args["Path"] != "README.md" {
+		t.Fatalf("expected tool_call_update normalization, got %+v", upd.ToolCall)
+	}
+	if code, ok := upd.ToolCall.ExtractExitCode(); !ok || code != 7 {
+		t.Fatalf("ExtractExitCode = (%d, %v), want (7, true)", code, ok)
+	}
+	if txt := upd.ToolCall.ExtractOutputText(); txt != "inline block" {
+		t.Fatalf("ExtractOutputText = %q, want inline block", txt)
+	}
+	upd.ToolCall.Content = nil
+	if txt := upd.ToolCall.ExtractOutputText(); txt != "out\nerr" {
+		t.Fatalf("ExtractOutputText stdout+stderr fallback = %q, want out\\nerr", txt)
+	}
+}
+
+func TestLiveAgyACPNonBillingHandshake(t *testing.T) {
+	if os.Getenv("TAGY_LIVE_ACP_PROBE") != "1" {
+		t.Skip("set TAGY_LIVE_ACP_PROBE=1 to run non-billing live agy acp handshake")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		updates []acp.SessionUpdate
+	)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := acp.StartProcess(ctx, acp.Config{
+		Cwd: cwd,
+		Callbacks: acp.Callbacks{
+			OnUpdate: func(u acp.SessionUpdate) {
+				mu.Lock()
+				updates = append(updates, u)
+				mu.Unlock()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(live agy) failed: %v", err)
+	}
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
+		_ = client.Close()
+		t.Fatalf("Initialize(live agy) failed: %v", err)
+	}
+	if initRes.AgentInfo.Name == "" || initRes.AgentInfo.Version == "" {
+		_ = client.Close()
+		t.Fatalf("unexpected AgentInfo: %+v", initRes.AgentInfo)
+	}
+
+	st, err := client.NewSession(ctx, cwd)
+	if err != nil {
+		_ = client.Close()
+		t.Fatalf("NewSession(live agy) failed: %v", err)
+	}
+	if st.SessionID == "" || len(st.Models.AvailableModels) == 0 || len(st.ConfigOptions) == 0 {
+		_ = client.Close()
+		t.Fatalf("incomplete SessionState from live agy: %+v", st)
+	}
+
+	if _, err := client.ListSessions(ctx, cwd); err != nil {
+		_ = client.Close()
+		t.Fatalf("ListSessions(live agy) failed: %v", err)
+	}
+
+	closeStart := time.Now()
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close(live agy) failed: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+		t.Fatalf("Close(live agy) took too long: %v", elapsed)
+	}
+
+	if _, err := acp.LoadUserPreferences(""); err != nil {
+		t.Fatalf("LoadUserPreferences(real home) failed: %v", err)
+	}
+	_ = updates
 }

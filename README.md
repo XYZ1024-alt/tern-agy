@@ -2,16 +2,14 @@
 
 Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and Tern Surface Protocol (TSP) frontend for [Stencil Tern](https://stencil.so).
 
-`tern-agy` brings Tern's native `omp` chat experience to your installed `agy` CLI — seated glass composer, pixel-art rainbow `A` welcome lockup, top-edge context window meter, inline image thumbnails with zoom & annotation, live `/swarm` board, structured interview modals, streaming Markdown, folding reasoning traces, and unified file diffs — while keeping 100% of your native `agy` OAuth credentials, `~/.gemini/antigravity-cli/settings.json` defaults, MCP servers, plugins, and custom `SKILL.md` skills untouched.
+`tern-agy` brings Tern's native `omp` chat experience to your installed `agy` CLI — seated glass composer, pixel-art rainbow `A` welcome lockup, top-edge context window meter, inline image thumbnails with zoom & annotation, native `ui.Questions` design interviews, streaming Markdown, folding reasoning traces, in-place tool approvals, subagent cards, and unified file diffs — while keeping 100% of your native `agy` OAuth credentials, `~/.gemini/antigravity-cli/settings.json` defaults, MCP servers, plugins, and custom `SKILL.md` skills untouched.
 
 ![tern-agy native chat surface with inline diff and command cards in Tern](docs/preview.png)
 
 <details>
-<summary>More screenshots (Welcome Screen &amp; /swarm board)</summary>
+<summary>Welcome Screen</summary>
 
 ![Antigravity welcome view with floating glass composer](docs/welcome.png)
-
-![Live 3-pane /swarm board inside Tern](docs/swarm-board.png)
 
 </details>
 
@@ -19,16 +17,18 @@ Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and 
 
 ## Highlights
 
-- **1:1 `omp` Look & Feel in Tern**: Centered floating glass composer (`omp.editor`), rainbow pixel-art `A` welcome card, top-edge context meter (`omp.composer.context`) with clickable `/context` token breakdown, collapsible tool cards with `Copy` actions and unified diffs, and native `OSC 7501` tab status / attention badges.
-- **Native `Ctrl+V` Image & Clipboard Workflow**:
-  - Paste screenshots (`Win+Shift+S`, Snipaste, browser *Copy image*), copied image files from Explorer/Finder/chat apps, workspace files (`@path`), or plain text directly with `Ctrl+V`.
-  - Renders 68×68 rounded thumbnails inside the composer (`omp.composer.chips`) with full-screen Tern `zoom` on click, right-click `Annotate` canvas support (draw, highlight, crop, redact in place), hover `×` or `Backspace` removal, and `omp.user.images` previews in sent and resumed turns.
-- **Multi-Agent Orchestration (`/swarm`, `/teamwork`, `/boost`, `/grill-me`)**:
-  - Compact collapsible Swarm dock bar (`Alt+X` hides/restores) plus a full-height 3-pane `/swarm board` (`Alt+S`) featuring live Roster, Board Feed, and `Overview` thread plan views.
-  - `@worker` autocomplete, subagent transcript jumping via `/agents` (`Alt+B` returns to parent), `/artifact` (`Ctrl+R`) Markdown plan reviewer, and native `ui.Questions` forms for ACP `elicitation` interviews.
+- **1:1 Native `omp` Surface in Tern**:
+  - Single scoped `styles.css` (`data-surface='tagy.chat'`) with zero runtime CSS injection or `!important` layout overrides.
+  - Seated glass composer (`omp.editor`), rainbow pixel-art `A` welcome lockup, top-edge context meter (`omp.composer.context`), native `ui.Trace` reasoning & exploration folds, `ui.Tool` cards with unified `ui.Diff` hunks and in-place `ToolAsk` approvals, `ui.Agent` subagent cards, `ui.Checklist` live plan HUD, unwrapped Dock `ui.Questions` interviews, and `OSC 7501` tab status / attention badges.
+- **Immediate Async Warmup & `agy acp` as Single Source of Truth**:
+  - Connects and warms up `agy acp` (`initialize` + `session/new`, `session/load`, or `session/resume`) asynchronously on startup while keeping the composer immediately focused and editable.
+  - Derives available models, per-model `thought_level` options, execution modes (`Shift+Tab`), and slash command completions directly from live ACP `SessionState` and losslessly syncs user preferences with `~/.gemini/antigravity-cli/settings.json`.
+- **Native `Ctrl+V` Image, File & `!shell` Productivity**:
+  - Paste screenshots (`Win+Shift+S`, Snipaste, browser *Copy image*), copied image files from Explorer/Finder/chat apps, workspace files (`@path`), or plain text directly with `Ctrl+V` (`Alt+V` forces image paste).
+  - Renders 68×68 rounded thumbnails inside the composer (`omp.composer.chips`) with full-screen Tern `zoom` on click, right-click `Annotate` canvas support, hover `×` or `Backspace` removal, and `omp.user.images` previews in sent and resumed turns.
+  - Anchored `/` command & `@file` autocomplete overlay above the composer plus `!<command>` local workspace shell execution (with Windows Job Object process-tree cleanup and `Esc` / `Ctrl+C` cancellation).
 - **Zero-Interference Native `agy` Fidelity**:
-  - Talks to `agy acp` over stdio without injecting custom system prompts or altering built-in tools and permissions.
-  - Bi-directionally syncs your chosen default model, thinking level (`low` / `medium` / `high` / `xhigh`), and agent mode (`auto` / `accept-edits` / `plan` / `default`) with `~/.gemini/antigravity-cli/settings.json`.
+  - Handles native `agy` client-side commands (`/usage`, `/context`, `/diff`, `/skills`, `/mcp`, `/plugin`, `/agents`, `/model`, `/effort`, `/mode`, `/resume`, `/continue`, `/fork`, `/rename`, `/add-dir`, `/new`, `/clear`, `/copy`, `/paste`, `/exit`) using lightweight inline transcript cards and root `ui.Picker` menus (zero modal bloat, zero hidden console window flashes on Windows), while passing every agent workflow (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, `/teamwork`, `/grill-me`, `/learn`, etc.) and `SKILL.md` skill 100% unmodified to `agy acp`.
   - Non-chat subcommands (`agy --version`, `agy usage`, `agy mcp`, `agy plugin`, `agy update`, `agy -p "..."`) and external terminals pass straight through to the real `agy` binary.
 
 ---
@@ -79,7 +79,7 @@ agy
 
 - Running `agy` (or `agy -c`, `agy --resume <id>`, `agy --model <name>`) inside Tern launches the native TSP chat surface in place.
 - Pass `agy --plain` inside Tern (or run `agy` in any external terminal) to use the standard `agy` TUI.
-- Command Palette actions are also registered under **Antigravity**:
+- Command Palette actions are registered under **Antigravity**:
   - `Antigravity: New Chat`
   - `Antigravity: Split Chat`
   - `Antigravity: Resume Last Chat`
@@ -91,44 +91,44 @@ agy
 | --- | --- |
 | `Enter` | Send message (queues while a turn is running) |
 | `Shift+Enter` / `Alt+Enter` | Insert newline |
-| `Ctrl+V` | Paste text, workspace `@file` paths, copied image files, or clipboard screenshots |
+| `Ctrl+V` / `Alt+V` | Paste text, workspace `@file` paths, copied image files, or clipboard screenshots |
 | `Backspace` (when empty) | Remove the last attached image in composer |
-| `Shift+Tab` | Cycle Agent Mode (`Auto` → `Accept edits` → `Plan` → `Default`) |
-| `Alt+S` | Toggle the live 3-pane `/swarm board` |
-| `Alt+X` | Hide or restore the Swarm status bar above the composer |
-| `Alt+B` | Return to parent session when inspecting a subagent transcript |
-| `Ctrl+R` | Open the `/artifact` plan & draft reviewer |
-| `Ctrl+O` | Expand or collapse all reasoning traces & tool outputs |
+| `Shift+Tab` | Cycle live ACP Agent Modes (`Auto` → `Accept edits` → `Plan` → `Default`) |
+| `Tab` / `Up` / `Down` | Navigate and accept `/` command or `@file` autocomplete candidates |
+| `Ctrl+O` | Expand or collapse all reasoning traces, plans, and tool outputs |
 | `!<command>` | Run a local shell command in the active workspace without an LLM turn |
-| `?` (when empty) | Open shortcuts & slash commands reference |
-| `Esc` / `Ctrl+C` | Interrupt active turn/command, dismiss modal, or `Ctrl+C` twice to exit |
+| `?` (when empty) | Toggle concise non-modal shortcuts & local commands hint |
+| `y` / `a` / `n` | Allow once, Always allow, or Deny an active in-place `ToolAsk` approval |
+| `Esc` / `Ctrl+C` | Interrupt active turn/command, dismiss picker/elicitation, or `Ctrl+C` twice to exit |
 
 ### Slash Commands
 
+#### Client Slash Commands (handled natively by `tagy`)
+
 | Command | Description |
 | --- | --- |
-| `/model [name]` | Switch reasoning model (persisted across restarts) |
-| `/effort [level]` | Switch thinking effort (`low`, `medium`, `high`, `xhigh`) |
-| `/mode [mode]` | Switch execution mode (`auto`, `accept-edits`, `plan`, `default`) |
-| `/config` | Open unified configuration menu |
-| `/context` | Inspect live Context Window token usage and trigger `/compact` |
-| `/usage` | View account model quota buckets |
-| `/compact [note]` | Compact conversation history to free context window space |
-| `/plan [task]` | Explore codebase and draft a reviewable implementation plan |
-| `/goal <objective>` | Run autonomously until the objective is verified complete |
-| `/boost <task>` | Launch the Boost deep-reasoning orchestrator |
-| `/swarm <task>` | Run parallel agents collaborating on a shared message board |
-| `/swarm board` | Open the live 3-pane Swarm Board (`Board` & `Overview` tabs) |
-| `/teamwork <task>` | Coordinate multi-milestone autonomous agent teams |
-| `/grill-me [task]` | Interactive scoping interview via native question cards |
-| `/artifact` | Review session implementation plans and Teamwork drafts |
-| `/agents` | List custom agents and jump into active subagent transcripts |
-| `/skills [reload]` | Browse or reload local, global, plugin, and built-in `SKILL.md` skills |
-| `/mcp` · `/plugin` | Inspect configured MCP servers and Antigravity plugins |
-| `/resume` · `/continue` · `/fork` | Load a saved session, continue the latest session, or fork the current thread |
-| `/rename <title>` | Rename the active conversation |
-| `/diff` · `/copy` · `/paste` | View git diff, copy the last assistant reply, or force-paste clipboard image |
-| `/new` · `/clear` · `/exit` | Start a fresh session (preserving active model) or close chat |
+| `/model [name]` | Open the root `ui.Picker` (or switch directly) to select a live ACP model |
+| `/effort [level]` | Open the root `ui.Picker` (or switch directly) for the active model's thinking level |
+| `/mode [mode]` | Open the root `ui.Picker` (or switch directly) for the active session's execution mode |
+| `/usage` (`/quota`) | Fetch real-time account quota buckets (`agy usage --json`) as an inline `ui.Meter` card |
+| `/context` | Render an inline session context window, model, mode, and workspace summary card |
+| `/resume [id]` | Browse and load saved `agy` conversations via root `ui.Picker` |
+| `/continue` | Load the most recently updated conversation for the active workspace |
+| `/fork` | Branch the active conversation into a new session ID |
+| `/rename <title>` | Rename the active conversation and terminal tab title |
+| `/add-dir <path>` | Grant the active session access to an additional workspace root directory |
+| `/diff` | Render uncommitted workspace `git diff` hunks inline via `ui.Diff` |
+| `/skills [reload]` | Browse loaded `SKILL.md` & session skills in root `ui.Picker` (or rescan disk on `reload`) |
+| `/mcp [subcmd]` | List or manage configured MCP servers (`agy mcp`) inline |
+| `/plugin [subcmd]` | List or manage installed plugins (`agy plugin`) as an inline `ui.Table` card |
+| `/agents` | List configured custom agents (`agy agents`) inline |
+| `/new` · `/clear` | Start a fresh session while preserving active model, effort, and mode preferences |
+| `/copy [n]` · `/paste` | Copy the latest (or *n*-th) assistant reply, or paste clipboard media/files/text |
+| `/exit` (`/quit`) | Close the chat surface and return to the shell |
+
+#### Native `agy acp` Commands & Skills (100% passthrough)
+
+Every other `/...` command passes unmodified to `agy acp`, including `/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, `/teamwork`, `/grill-me`, `/learn`, `/browser`, `/schedule`, and all workspace, global, plugin, and built-in `SKILL.md` skills.
 
 ---
 
@@ -142,9 +142,25 @@ tern-agy/
 ├── styles.css               # Scoped surface styles (`data-surface='tagy.chat'`)
 ├── cmd/tagy/                # CLI entrypoint, TSP detection, and transparent `agy` passthrough
 └── internal/
-    ├── acp/                 # Concurrent JSON-RPC 2.0 stdio client for `agy acp` & unified diff engine
-    ├── pathutil/            # Cross-platform binary discovery & workspace path normalization
-    └── ui/                  # TSP state machine, `omp`-styled view renderer, Win32 clipboard, Swarm & modals
+    ├── acp/                 # Concurrent JSON-RPC 2.0 stdio client, lossless settings.json sync & diff engine
+    ├── pathutil/            # Cross-platform binary discovery, path normalization & Win32 Job Object binding
+    └── ui/                  # Modular native TSP frontend:
+        ├── app.go           #   App lifecycle, RunTSP loop, immediate async warmup & focus restoration
+        ├── session_sync.go  #   Live ACP SessionState catalog, dynamic thought_level sync & settings persistence
+        ├── turn.go          #   Prompt execution, queue, ACP stream updates & in-place ToolAsk permissions
+        ├── input_router.go  #   Keyboard routing across ToolAsk, Questions, Picker, autocomplete & Composer
+        ├── commands.go      #   Client slash command router, /fork, /continue, /rename, /add-dir & /copy
+        ├── commands_agy.go  #   Inline transcript cards (/usage quota meters, /context, /diff, /mcp, /plugin, /skills)
+        ├── shell_bang.go    #   Local `!<cmd>` workspace shell runner with process-tree cleanup
+        ├── attachments.go   #   Clipboard paste, Session.Blob thumbnails, zoom/annotate & multimodal blocks
+        ├── view_transcript.go # Main region renderer (ui.Trace, ui.Tool, ui.Diff, ui.Agent, welcome lockup)
+        ├── view_dock.go     #   Dock & Layer renderer (ui.Checklist, queue, working strip, omp.editor)
+        ├── picker.go        #   Root Layer ui.Picker for /model, /effort, /mode & /resume
+        ├── elicitation.go   #   Unwrapped Dock ui.Questions & prompt row for ACP elicitations
+        ├── completion.go    #   Anchored `/` command, SKILL.md & `@file` autocomplete
+        ├── composer.go      #   UTF-16 multi-line buffer, undo/redo, history & token decorations
+        ├── activity.go      #   OSC 7501 tab activity & attention reporting
+        └── logo.go          #   Crisp vector rainbow pixel-art `A` SVG
 ```
 
 ### Verification

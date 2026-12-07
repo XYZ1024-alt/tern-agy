@@ -2,24 +2,429 @@ package ui_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/XYZ1024-alt/tern-agy/internal/ui"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 )
 
-func TestComposerUTF16AndHistory(t *testing.T) {
+// samplePNGBytes encodes a valid WxH solid PNG image in memory.
+func samplePNGBytes(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// wireSnapshot marshals a tern.View's regions into WireNode trees so tests can
+// inspect exact TSP node IDs, kinds, props, and hierarchy without guessing.
+type wireView struct {
+	Main  []tern.WireNode
+	Dock  []tern.WireNode
+	Layer []tern.WireNode
+}
+
+func inspectView(t *testing.T, v tern.View) wireView {
+	t.Helper()
+	return wireView{
+		Main:  elementToWireChildren(t, "main", v.Main),
+		Dock:  elementToWireChildren(t, "dock", v.Dock),
+		Layer: elementToWireChildren(t, "layer", v.Layer),
+	}
+}
+
+func elementToWireChildren(t *testing.T, region string, el tern.Element) []tern.WireNode {
+	t.Helper()
+	if el == nil {
+		return nil
+	}
+	var rec tern.Reconciler
+	var view tern.View
+	switch region {
+	case "main":
+		view.Main = el
+	case "dock":
+		view.Dock = el
+	case "layer":
+		view.Layer = el
+	}
+	ops, err := rec.Diff(view)
+	if err != nil {
+		t.Fatalf("Reconciler.Diff(%s): %v", region, err)
+	}
+	var roots []tern.WireNode
+	for _, op := range ops {
+		if len(op) >= 5 && op[0] == "add" && op[1] == region {
+			raw, err := json.Marshal(op[4])
+			if err != nil {
+				t.Fatalf("marshal WireNode: %v", err)
+			}
+			var wn tern.WireNode
+			if err := json.Unmarshal(raw, &wn); err != nil {
+				t.Fatalf("unmarshal WireNode: %v", err)
+			}
+			roots = append(roots, wn.C...)
+		}
+	}
+	return roots
+}
+
+func findWireNodeByID(nodes []tern.WireNode, id string) *tern.WireNode {
+	for i := range nodes {
+		if nodes[i].ID == id {
+			return &nodes[i]
+		}
+		if hit := findWireNodeByID(nodes[i].C, id); hit != nil {
+			return hit
+		}
+	}
+	return nil
+}
+
+func findWireNodesByKind(nodes []tern.WireNode, kind string) []tern.WireNode {
+	var out []tern.WireNode
+	for _, n := range nodes {
+		if n.K == kind {
+			out = append(out, n)
+		}
+		out = append(out, findWireNodesByKind(n.C, kind)...)
+	}
+	return out
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+}
+
+// tspHarness drives a real `tern.Session` over in-memory pipes, answering TSP
+// `hello`, `blobs`, and frame `ack` messages while recording every SheetMsg,
+// Blob upload, and FrameMsg (including `focus` ops) and allowing tests to inject
+// native TSP events (`edit`, `send`, `action`, `change`, `activate`) or keys.
+type tspHarness struct {
+	session *tern.Session
+
+	hostInW  *io.PipeWriter
+	appOutR  *io.PipeReader
+	done     chan struct{}
+	closeErr error
+
+	mu        sync.Mutex
+	sfID      string
+	openMsgs  []tern.OpenMsg
+	sheets    []tern.SheetMsg
+	blobs     []string
+	frames    []tern.FrameMsg
+	focusOps  []string
+	liveNodes map[string]bool
+}
+
+func newTSPHarness(t *testing.T, ctx context.Context, extraFeatures ...string) *tspHarness {
+	t.Helper()
+	appInR, hostInW := io.Pipe()
+	hostOutR, appOutW := io.Pipe()
+
+	features := []string{
+		tern.TermFeatureBlobs,
+		tern.TermFeatureDock,
+		tern.TermFeatureStyles,
+		tern.TermFeatureFont,
+		tern.TermFeatureScroll,
+	}
+	for _, f := range extraFeatures {
+		if !slices.Contains(features, f) {
+			features = append(features, f)
+		}
+	}
+
+	h := &tspHarness{
+		hostInW:   hostInW,
+		appOutR:   hostOutR,
+		done:      make(chan struct{}),
+		liveNodes: make(map[string]bool),
+	}
+
+	go h.readLoop(features)
+
+	t.Setenv("TERN_TSP", "1")
+	t.Setenv("TMUX", "")
+	t.Setenv("STY", "")
+	t.Setenv("ZELLIJ", "")
+
+	sess, err := tern.Connect(ctx, tern.Options{
+		App:      "tagy-test",
+		Version:  "0.1.0",
+		Features: []string{tern.FeatureEdit, tern.FeatureUndo, tern.FeatureSend},
+		In:       appInR,
+		Out:      appOutW,
+		NoPaste:  true,
+		NoKitty:  true,
+		MakeRaw: func() (func() error, error) {
+			return func() error { return nil }, nil
+		},
+		CancelRead: func() error {
+			_ = hostInW.Close()
+			return appInR.Close()
+		},
+	})
+	if err != nil {
+		_ = hostInW.Close()
+		_ = appOutW.Close()
+		t.Fatalf("tern.Connect loopback failed: %v", err)
+	}
+	h.session = sess
+
+	t.Cleanup(func() {
+		_ = sess.Close()
+		_ = hostInW.Close()
+		_ = appOutW.Close()
+		<-h.done
+	})
+	return h
+}
+
+func (h *tspHarness) readLoop(features []string) {
+	defer close(h.done)
+	var buf bytes.Buffer
+	tmp := make([]byte, 8192)
+	const apcPrefix = "\x1b_tsp;"
+	const apcSuffix = "\x1b\\"
+
+	for {
+		n, err := h.appOutR.Read(tmp)
+		if n > 0 {
+			buf.Write(tmp[:n])
+			for {
+				data := buf.Bytes()
+				start := bytes.Index(data, []byte(apcPrefix))
+				if start < 0 {
+					if len(data) > 16 {
+						buf.Next(len(data) - 16)
+					}
+					break
+				}
+				if start > 0 {
+					buf.Next(start)
+					data = buf.Bytes()
+				}
+				end := bytes.Index(data[len(apcPrefix):], []byte(apcSuffix))
+				if end < 0 {
+					break
+				}
+				inner := bytes.Clone(data[len(apcPrefix) : len(apcPrefix)+end])
+				buf.Next(len(apcPrefix) + end + len(apcSuffix))
+				h.handleTSPMessage(inner, features)
+			}
+		}
+		if err != nil {
+			h.closeErr = err
+			return
+		}
+	}
+}
+
+func (h *tspHarness) handleTSPMessage(inner []byte, features []string) {
+	msg, ok := tern.SplitMessage(inner)
+	if !ok {
+		return
+	}
+	switch msg.Verb {
+	case tern.VerbQuery:
+		var q struct {
+			Q   string   `json:"q"`
+			IDs []string `json:"ids"`
+		}
+		if json.Unmarshal(msg.Body, &q) != nil {
+			return
+		}
+		switch q.Q {
+		case "hello":
+			replyBody, _ := tern.Marshal(map[string]any{
+				"r":        "hello",
+				"v":        tern.ProtocolVersion,
+				"term":     "tern-test",
+				"ver":      "0.9.40",
+				"kinds":    tern.Kinds,
+				"features": features,
+				"apc":      tern.DefaultAPC,
+				"credits":  8,
+				"cols":     120,
+				"cell":     tern.Cell{W: 9, H: 18},
+				"dark":     true,
+			})
+			_, _ = h.hostInW.Write(tern.Encode(tern.VerbReply, nil, replyBody, tern.DefaultAPC, "0"))
+		case "blobs":
+			replyBody, _ := tern.Marshal(map[string]any{
+				"r":    "blobs",
+				"have": []string{},
+			})
+			_, _ = h.hostInW.Write(tern.Encode(tern.VerbReply, nil, replyBody, tern.DefaultAPC, "0"))
+		}
+
+	case tern.VerbOpen:
+		var o tern.OpenMsg
+		if json.Unmarshal(msg.Body, &o) == nil {
+			h.mu.Lock()
+			h.sfID = o.ID
+			h.openMsgs = append(h.openMsgs, o)
+			h.mu.Unlock()
+		}
+
+	case tern.VerbSheet:
+		var sm tern.SheetMsg
+		if json.Unmarshal(msg.Body, &sm) == nil {
+			h.mu.Lock()
+			h.sheets = append(h.sheets, sm)
+			h.mu.Unlock()
+		}
+
+	case tern.VerbBlob:
+		raw, err := base64.StdEncoding.DecodeString(string(msg.Body))
+		if err == nil {
+			h.mu.Lock()
+			h.blobs = append(h.blobs, tern.BlobID(raw))
+			h.mu.Unlock()
+		}
+
+	case tern.VerbFrame:
+		var fm tern.FrameMsg
+		if json.Unmarshal(msg.Body, &fm) == nil {
+			h.mu.Lock()
+			h.frames = append(h.frames, fm)
+			for _, op := range fm.Ops {
+				if len(op) >= 2 && op[0] == "focus" {
+					if target, _ := op[1].(string); target != "" {
+						h.focusOps = append(h.focusOps, target)
+					} else {
+						h.focusOps = append(h.focusOps, "")
+					}
+				}
+				if len(op) >= 5 && op[0] == "add" {
+					h.indexWireOpLocked(op[4])
+				}
+				if len(op) >= 2 && op[0] == "del" {
+					if delID, _ := op[1].(string); delID != "" {
+						delete(h.liveNodes, delID)
+					}
+				}
+			}
+			h.mu.Unlock()
+			ackBody, _ := tern.Marshal(map[string]any{
+				"ev": "ack",
+				"sf": fm.SF,
+				"s":  fm.S,
+			})
+			_, _ = h.hostInW.Write(tern.Encode(tern.VerbEvent, nil, ackBody, tern.DefaultAPC, "0"))
+		}
+	}
+}
+
+func (h *tspHarness) sendEvent(payload map[string]any) {
+	h.mu.Lock()
+	sfID := h.sfID
+	h.mu.Unlock()
+	if _, hasSF := payload["sf"]; !hasSF && sfID != "" {
+		payload["sf"] = sfID
+	}
+	raw, _ := tern.Marshal(payload)
+	_, _ = h.hostInW.Write(tern.Encode(tern.VerbEvent, nil, raw, tern.DefaultAPC, "0"))
+}
+
+func (h *tspHarness) sheetCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.sheets)
+}
+
+func (h *tspHarness) blobIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.blobs)
+}
+
+func (h *tspHarness) focusHistory() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.focusOps)
+}
+
+func (h *tspHarness) focusCountSince(offset int, target string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cnt := 0
+	for i := offset; i < len(h.focusOps); i++ {
+		if h.focusOps[i] == target {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (h *tspHarness) indexWireOpLocked(rawNode any) {
+	b, err := json.Marshal(rawNode)
+	if err != nil {
+		return
+	}
+	var wn tern.WireNode
+	if json.Unmarshal(b, &wn) != nil {
+		return
+	}
+	var walk func(n tern.WireNode)
+	walk = func(n tern.WireNode) {
+		if n.ID != "" {
+			h.liveNodes[n.ID] = true
+		}
+		for _, c := range n.C {
+			walk(c)
+		}
+	}
+	walk(wn)
+}
+
+func (h *tspHarness) hasRenderedNode(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.liveNodes[id]
+}
+
+// TestComposerUTF16DecorUndoAndHistory verifies UTF-16 surrogate pair indexing,
+// native `tern.Edit` synchronization, semantic token decoration (`/cmd`, `!shell`,
+// `@file`, `@mention`), multiline caret motion, undo/redo, and prompt history.
+func TestComposerUTF16DecorUndoAndHistory(t *testing.T) {
 	var c ui.Composer
-	// Emoji 🚀 takes 2 UTF-16 code units (surrogate pair) + "hi" (2 units) = 4 units.
+	// 🚀 occupies 2 UTF-16 units (surrogate pair) + "hi" (2 units) = 4 units.
 	c.Insert("🚀hi")
 	if got := c.UTF16Len(); got != 4 {
 		t.Fatalf("UTF16Len = %d, want 4", got)
@@ -28,14 +433,14 @@ func TestComposerUTF16AndHistory(t *testing.T) {
 		t.Fatalf("CursorUTF16 = %d, want 4", got)
 	}
 
-	// Replace "hi" (UTF-16 range 2..4) with "go"
+	// Replace "hi" (UTF-16 range [2, 4)) with "go".
 	if !c.ApplyNativeEdit(2, 4, "go", 4, 4) {
 		t.Fatal("expected ApplyNativeEdit to succeed")
 	}
 	if c.String() != "🚀go" {
 		t.Fatalf("buffer = %q, want 🚀go", c.String())
 	}
-	// Stale edit length must be rejected safely.
+	// Stale expectedLen must be rejected cleanly without corrupting buffer.
 	if c.ApplyNativeEdit(0, 1, "x", 1, 99) {
 		t.Fatal("expected stale ApplyNativeEdit to return false")
 	}
@@ -46,27 +451,130 @@ func TestComposerUTF16AndHistory(t *testing.T) {
 		t.Fatalf("after Redo got %q, want 🚀go", c.String())
 	}
 
+	// Verify UTF-16 semantic decorations for /cmd + @file + @mention with surrogate pairs.
+	c.Set("/plan 🚀 @internal/ui/app.go @verifier")
+	decors := c.Decor()
+	if len(decors) != 3 {
+		t.Fatalf("expected 3 decor spans (/plan, @file, @mention), got %+v", decors)
+	}
+	if decors[0].From != 0 || decors[0].To != 5 || decors[0].S != "accent strong" {
+		t.Fatalf("slash decor = %+v, want [0,5) accent strong", decors[0])
+	}
+	// "/plan " = 6 units, "🚀" = 2 units, " " = 1 unit -> "@internal/ui/app.go" starts at UTF-16 unit 9, length 19 -> [9, 28).
+	if decors[1].From != 9 || decors[1].To != 28 || decors[1].S != "path accent" {
+		t.Fatalf("file decor = %+v, want [9,28) path accent", decors[1])
+	}
+	if decors[2].From != 29 || decors[2].To != 38 || decors[2].S != "info strong" {
+		t.Fatalf("mention decor = %+v, want [29,38) info strong", decors[2])
+	}
+
+	// Verify !shell decoration.
+	c.Set("!git status -sb")
+	bangDecors := c.Decor()
+	if len(bangDecors) != 2 || bangDecors[0].S != "warning strong" || bangDecors[1].S != "code" {
+		t.Fatalf("unexpected !shell decors: %+v", bangDecors)
+	}
+
+	// Multiline MoveLine & sent prompt history.
+	c.Set("line one\nline two")
+	if !c.MoveLine(-1) {
+		t.Fatal("expected MoveLine(-1) from line 2 to move to line 1")
+	}
+	if c.MoveLine(-1) {
+		t.Fatal("expected MoveLine(-1) at top line to return false for history fallback")
+	}
+
 	c.Remember("first prompt")
 	c.Remember("second prompt")
 	c.Reset()
 	if !c.BrowseHistory(-1) || c.String() != "second prompt" {
-		t.Fatalf("BrowseHistory(-1) = %q", c.String())
+		t.Fatalf("BrowseHistory(-1) = %q, want second prompt", c.String())
 	}
 	if !c.BrowseHistory(-1) || c.String() != "first prompt" {
-		t.Fatalf("BrowseHistory(-1) #2 = %q", c.String())
+		t.Fatalf("BrowseHistory(-1) #2 = %q, want first prompt", c.String())
+	}
+	if !c.BrowseHistory(1) || c.String() != "second prompt" {
+		t.Fatalf("BrowseHistory(1) = %q, want second prompt", c.String())
 	}
 }
 
-func TestCompletionMatching(t *testing.T) {
-	ws := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(ws, "internal", "acp"), 0o755)
-	_ = os.WriteFile(filepath.Join(ws, "internal", "acp", "client.go"), []byte("package acp\n"), 0o644)
+// TestCompletionLocalCommandsLiveACPAndSkills verifies the native client-side slash
+// commands (including `/usage`, `/context`, `/diff`, `/skills`, `/mcp`, `/plugin`,
+// `/fork`, `/continue`, `/rename`, `/add-dir`), live ACP command merging, SKILL.md
+// YAML frontmatter discovery, and the anchored autocomplete overlay.
+func TestCompletionLocalCommandsLiveACPAndSkills(t *testing.T) {
+	wantLocal := []string{
+		"model", "effort", "mode", "usage", "context",
+		"resume", "continue", "fork", "rename", "add-dir",
+		"diff", "skills", "mcp", "plugin", "agents",
+		"new", "clear", "copy", "paste", "exit",
+	}
+	if len(ui.LocalUICommands) != len(wantLocal) {
+		t.Fatalf("LocalUICommands count = %d, want %d", len(ui.LocalUICommands), len(wantLocal))
+	}
+	for i, name := range wantLocal {
+		if ui.LocalUICommands[i].Name != name {
+			t.Fatalf("LocalUICommands[%d] = %q, want %q", i, ui.LocalUICommands[i].Name, name)
+		}
+	}
 
-	cmds := ui.MatchCommandCompletions("/sw", []ui.BuiltinCommandSpec{
-		{Name: "swarm", Description: "Run parallel swarm", TakesArg: true},
-	})
-	if len(cmds) < 2 || cmds[0].Label != "/swarm" || cmds[1].Label != "/swarm board" {
-		t.Fatalf("unexpected command completions: %+v", cmds)
+	usageMatches := ui.MatchCommandCompletions("/us", nil)
+	if len(usageMatches) == 0 || usageMatches[0].Label != "/usage" || usageMatches[0].Replacement != "/usage" {
+		t.Fatalf("expected /us to match /usage (immediate execute replacement), got %+v", usageMatches)
+	}
+	renameMatches := ui.MatchCommandCompletions("/ren", nil)
+	if len(renameMatches) == 0 || renameMatches[0].Label != "/rename" || renameMatches[0].Replacement != "/rename " {
+		t.Fatalf("expected /ren to match /rename with trailing space, got %+v", renameMatches)
+	}
+
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	// Create workspace file, workspace skill, disabled plugin skill, and internal built-in skill.
+	if err := os.MkdirAll(filepath.Join(ws, "internal", "acp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "internal", "acp", "client.go"), []byte("package acp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsSkillDir := filepath.Join(ws, ".agents", "skills", "ship-it")
+	if err := os.MkdirAll(wsSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsSkillDir, "SKILL.md"), []byte("---\nname: ship-it\ndescription: >\n  Automated release verification\n  and deployment checklist.\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	disabledPluginDir := filepath.Join(home, ".gemini", "config", "plugins", "off-plug", "skills", "hidden-skill")
+	if err := os.MkdirAll(disabledPluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".gemini", "config", "plugins", "off-plug", "plugin.json"), []byte(`{"enabled":false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disabledPluginDir, "SKILL.md"), []byte("---\nname: hidden-skill\ndescription: Should not load\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	internalBuiltinDir := filepath.Join(home, ".gemini", "antigravity", "builtin", "skills", "swarm_monitor")
+	if err := os.MkdirAll(internalBuiltinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(internalBuiltinDir, "SKILL.md"), []byte("---\nname: swarm_monitor\ndescription: ONLY for the native-swarm monitor worker.\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	skills := ui.DiscoverLocalSkills(ws, home)
+	var skillNames []string
+	for _, sk := range skills {
+		skillNames = append(skillNames, sk.Name)
+	}
+	if !slices.Contains(skillNames, "ship-it") {
+		t.Fatalf("expected workspace skill ship-it in %v", skillNames)
+	}
+	if slices.Contains(skillNames, "hidden-skill") || slices.Contains(skillNames, "swarm_monitor") {
+		t.Fatalf("disabled/internal skills must be excluded, got %v", skillNames)
 	}
 
 	var wf ui.WorkspaceFiles
@@ -81,18 +589,177 @@ func TestCompletionMatching(t *testing.T) {
 	if len(files) != 1 || files[0].Label != "internal/acp/client.go" {
 		t.Fatalf("unexpected file completions: %+v", files)
 	}
+
+	// Verify anchored autocomplete overlay in App without stealing composer focus.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	for _, ch := range "/sh" {
+		if err := app.HandleKey(tern.Key{Name: string(ch), Text: string(ch)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gotFocus := app.FocusSyncForTest(); gotFocus != "dock.wrap.composer.body.input" {
+		t.Fatalf("autocomplete popup must not steal editor focus, got %q", gotFocus)
+	}
+	wv := inspectView(t, app.SnapshotView())
+	ov := findWireNodeByID(wv.Layer, "layer.complete")
+	if ov == nil || ov.K != tern.KindOverlay {
+		t.Fatalf("expected layer.complete overlay in Layer, got %+v", wv.Layer)
+	}
+	anchor, _ := ov.P["anchor"].(map[string]any)
+	if anchor["node"] != "dock.wrap.composer" || anchor["side"] != "above" {
+		t.Fatalf("expected overlay anchored above dock.wrap.composer, got %+v", anchor)
+	}
+
+	// Tab accepts `/ship-it ` into composer and closes overlay without submitting.
+	if err := app.HandleKey(tern.Key{Name: "tab"}); err != nil {
+		t.Fatal(err)
+	}
+	wvAfter := inspectView(t, app.SnapshotView())
+	if findWireNodeByID(wvAfter.Layer, "layer.complete") != nil {
+		t.Fatal("expected completion overlay to close after Tab")
+	}
+	ed := findWireNodeByID(wvAfter.Dock, "dock.wrap.composer.body.input")
+	if ed == nil || ed.P["text"] != "/ship-it " {
+		t.Fatalf("expected composer text '/ship-it ', got %+v", ed)
+	}
 }
 
-func TestAppQueuePermissionAndViewBuild(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+// TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync verifies:
+//  1. RunTSP emits ZERO `sf.Stylesheet` (`VerbSheet`) messages (CSS lives purely in `styles.css`).
+//  2. `agy acp` warms up immediately on startup (`Initialize` + `NewSession`) asynchronously
+//     while the main composer editor is already focused and editable.
+//  3. Live `SessionState` (`Models.AvailableModels`, `Modes.AvailableModes`, `ConfigOptions`)
+//     drives dynamic per-model `thought_level` derivation and clamping (`xhigh` -> `high` on
+//     3-tier models, hidden on non-thinking models) with lossless `settings.json` persistence
+//     and zero `catalog.json` disk bloat.
+func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	ws := t.TempDir()
-	promptCount := make(chan string, 4)
-	releaseFirstTurn := make(chan struct{})
+	home := t.TempDir()
+	settingsFile, err := acp.SettingsPath(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(settingsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialSettings := `{
+  "model": "Claude Opus 4.6 (Thinking)",
+  "agentMode": "plan",
+  "customTheme": "nebula",
+  "mcpServers": {
+    "local": {"command": "node"}
+  }
+}`
+	if err := os.WriteFile(settingsFile, []byte(initialSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	initCalled := make(chan struct{}, 1)
+	newSessionEntered := make(chan struct{}, 1)
+	releaseNewSession := make(chan struct{})
+
+	var rpcMu sync.Mutex
+	var setCalls []string
+	curModel := "gemini-3.1-pro"
+	curThought := "xhigh"
+	curMode := "auto"
+
+	availableModels := []map[string]any{
+		{"modelId": "gemini-3.1-pro-low", "name": "Gemini 3.1 Pro (Low)"},
+		{"modelId": "gemini-3.1-pro-medium", "name": "Gemini 3.1 Pro (Medium)"},
+		{"modelId": "gemini-3.1-pro-high", "name": "Gemini 3.1 Pro (High)"},
+		{"modelId": "gemini-3.1-pro-xhigh", "name": "Gemini 3.1 Pro (Extra)"},
+		{"modelId": "claude-opus-4-6-low", "name": "Claude Opus 4.6 (Low)"},
+		{"modelId": "claude-opus-4-6-medium", "name": "Claude Opus 4.6 (Medium)"},
+		{"modelId": "claude-opus-4-6-high", "name": "Claude Opus 4.6 (High)"},
+		{"modelId": "agy-orchestrator", "name": "Orchestrator"},
+	}
+	availableModes := []map[string]any{
+		{"id": "auto", "name": "Auto"},
+		{"id": "accept-edits", "name": "Accept edits"},
+		{"id": "plan", "name": "Plan"},
+		{"id": "default", "name": "Default"},
+	}
+
+	buildConfigOptions := func(modelID, thought, modeID string) []map[string]any {
+		opts := []map[string]any{
+			{
+				"id":           "model",
+				"name":         "Model",
+				"category":     "model",
+				"type":         "select",
+				"currentValue": modelID,
+				"options": []map[string]any{
+					{"value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro"},
+					{"value": "claude-opus-4-6", "name": "Claude Opus 4.6"},
+					{"value": "agy-orchestrator", "name": "Orchestrator"},
+				},
+			},
+		}
+		switch modelID {
+		case "gemini-3.1-pro":
+			opts = append(opts, map[string]any{
+				"id":           "thought_level",
+				"name":         "Thinking Level",
+				"category":     "thought_level",
+				"type":         "select",
+				"currentValue": thought,
+				"options": []map[string]any{
+					{"value": "low", "name": "Low"},
+					{"value": "medium", "name": "Medium"},
+					{"value": "high", "name": "High"},
+					{"value": "xhigh", "name": "Extra"},
+				},
+			})
+		case "claude-opus-4-6":
+			if thought == "xhigh" || thought == "" {
+				thought = "high"
+			}
+			opts = append(opts, map[string]any{
+				"id":           "thought_level",
+				"name":         "Thinking Level",
+				"category":     "thought_level",
+				"type":         "select",
+				"currentValue": thought,
+				"options": []map[string]any{
+					{"value": "low", "name": "Low"},
+					{"value": "medium", "name": "Medium"},
+					{"value": "high", "name": "High"},
+				},
+			})
+		}
+		opts = append(opts, map[string]any{
+			"id":           "mode",
+			"name":         "Mode",
+			"category":     "mode",
+			"type":         "select",
+			"currentValue": modeID,
+			"options": []map[string]any{
+				{"value": "auto", "name": "Auto"},
+				{"value": "accept-edits", "name": "Accept edits"},
+				{"value": "plan", "name": "Plan"},
+				{"value": "default", "name": "Default"},
+			},
+		})
+		return opts
+	}
 
 	app := ui.NewApp(ctx, ui.Options{
-		Cwd: ws,
+		Cwd:     ws,
+		HomeDir: home,
 		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
 			clientInR, serverOutW := io.Pipe()
 			serverInR, clientOutW := io.Pipe()
@@ -104,8 +771,6 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 					b, _ := json.Marshal(v)
 					_, _ = serverOutW.Write(append(b, '\n'))
 				}
-				turnNum := 0
-				permReply := make(chan map[string]any, 1)
 				for {
 					line, err := rd.ReadBytes('\n')
 					if err != nil {
@@ -117,34 +782,421 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 					}
 					method, _ := msg["method"].(string)
 					id := msg["id"]
-					if method == "" && id != nil {
-						permReply <- msg
+					params, _ := msg["params"].(map[string]any)
+
+					switch method {
+					case "initialize":
+						select {
+						case initCalled <- struct{}{}:
+						default:
+						}
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"protocolVersion":   1,
+								"agentInfo":         map[string]any{"name": "Antigravity", "version": "2.1.0"},
+								"agentCapabilities": map[string]any{"loadSession": true},
+							},
+						})
+
+					case "session/new":
+						select {
+						case newSessionEntered <- struct{}{}:
+						default:
+						}
+						<-releaseNewSession
+						rpcMu.Lock()
+						opts := buildConfigOptions(curModel, curThought, curMode)
+						rpcMu.Unlock()
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"sessionId":     "warm-sess-1",
+								"models":        map[string]any{"currentModelId": curModel, "availableModels": availableModels},
+								"modes":         map[string]any{"currentModeId": curMode, "availableModes": availableModes},
+								"configOptions": opts,
+							},
+						})
+
+					case "session/set_config_option":
+						cid, _ := params["configId"].(string)
+						val, _ := params["value"].(string)
+						rpcMu.Lock()
+						setCalls = append(setCalls, cid+"="+val)
+						switch cid {
+						case "model":
+							curModel = val
+							if curModel == "claude-opus-4-6" && curThought == "xhigh" {
+								curThought = "high"
+							}
+						case "thought_level":
+							curThought = val
+						case "mode":
+							curMode = val
+						}
+						opts := buildConfigOptions(curModel, curThought, curMode)
+						rpcMu.Unlock()
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"configOptions": opts},
+						})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+
+	// 1. Background warmup starts immediately without waiting for user input!
+	select {
+	case <-initCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected RunTSP to call Initialize immediately on startup")
+	}
+	select {
+	case <-newSessionEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected RunTSP to call NewSession immediately on startup")
+	}
+
+	// 2. While `session/new` is still warming up in the background, the initial
+	// frame is already rendered, composer editor has focus, and native typing works!
+	waitUntil(t, 2*time.Second, "initial composer focus during warmup", func() bool {
+		return harness.focusCountSince(0, "dock.wrap.composer.body.input") > 0
+	})
+	harness.sendEvent(map[string]any{
+		"ev":     "edit",
+		"id":     "dock.wrap.composer.body.input",
+		"from":   0,
+		"to":     0,
+		"text":   "draft while warming",
+		"cursor": 19,
+		"len":    0,
+	})
+	waitUntil(t, 2*time.Second, "composer text update while session warms up", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		ed := findWireNodeByID(wv.Dock, "dock.wrap.composer.body.input")
+		return ed != nil && ed.P["text"] == "draft while warming"
+	})
+
+	// Verify 1:1 omp ground-truth node kinds:
+	// - `omp.composer.send` MUST be `kbd` (never `button`, which caused overlapping circle + keycap pill!)
+	// - `omp.welcome` MUST include `omp.welcome.mark` and never use transient 9s fade-out `omp.welcome.tip`!
+	wvInitial := inspectView(t, app.SnapshotView())
+	sendNode := findWireNodeByID(wvInitial.Dock, "dock.wrap.composer.bar.send")
+	if sendNode == nil || sendNode.K != tern.KindKbd || sendNode.P["role"] != "omp.composer.send" {
+		t.Fatalf("omp.composer.send must be KindKbd (matching real omp), got %+v", sendNode)
+	}
+	if markNode := findWireNodeByID(wvInitial.Main, "main.welcome.lockup.mark"); markNode == nil || markNode.P["role"] != "omp.welcome.mark" {
+		t.Fatalf("expected main.welcome.lockup.mark with role omp.welcome.mark, got %+v", markNode)
+	}
+	if findWireNodeByID(wvInitial.Main, "main.welcome.tip") != nil {
+		t.Fatal("welcome card must not use omp.welcome.tip (fades to opacity:0 after 9s)")
+	}
+
+	// Release `session/new` and verify preferences from `settings.json` synced to ACP.
+	close(releaseNewSession)
+	waitUntil(t, 2*time.Second, "warm-sess-1 ready", func() bool {
+		return app.SessionID() == "warm-sess-1"
+	})
+
+	// Zero embedded stylesheets may ever be sent over TSP!
+	if gotSheets := harness.sheetCount(); gotSheets != 0 {
+		t.Fatalf("expected 0 sf.Stylesheet messages, got %d", gotSheets)
+	}
+
+	rpcMu.Lock()
+	gotInitialSets := slices.Clone(setCalls)
+	rpcMu.Unlock()
+	if !slices.Contains(gotInitialSets, "model=claude-opus-4-6") || !slices.Contains(gotInitialSets, "mode=plan") {
+		t.Fatalf("expected startup warmup to sync model & mode from settings.json, got %v", gotInitialSets)
+	}
+
+	// 3. Switch to Gemini 3.1 Pro with Extra (`xhigh`), then back to Claude Opus 4.6
+	// (3-tier) and verify automatic clamping to `high`, then to `Orchestrator` (no effort).
+	app.SetOptionByUser("model", "gemini-3.1-pro")
+	app.SetOptionByUser("thought_level", "xhigh")
+	waitUntil(t, 2*time.Second, "xhigh effort applied", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.effort") != nil &&
+			strings.Contains(tern.Plain(app.SnapshotView(), 120), "xhigh")
+	})
+
+	app.SetOptionByUser("model", "claude-opus-4-6")
+	waitUntil(t, 2*time.Second, "clamped high effort on 3-tier model", func() bool {
+		plain := tern.Plain(app.SnapshotView(), 120)
+		return strings.Contains(plain, "Opus 4.6") && strings.Contains(plain, "high") && !strings.Contains(plain, "xhigh")
+	})
+
+	app.SetOptionByUser("model", "Orchestrator")
+	waitUntil(t, 2*time.Second, "effort chip hidden on non-thinking Orchestrator model", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.effort") == nil
+	})
+
+	// Shift+Tab cycles real available modes ("plan" -> "default") and losslessly updates settings.json.
+	app.CycleMode()
+	waitUntil(t, 2*time.Second, "mode cycled to Default and persisted", func() bool {
+		prefs, err := acp.LoadUserPreferences(home)
+		return err == nil && prefs.Mode == "default" && prefs.BaseModel == "Orchestrator" && prefs.Effort == ""
+	})
+
+	// Verify unknown fields in settings.json were preserved untouched and no catalog.json exists.
+	rawSaved, err := os.ReadFile(settingsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var savedMap map[string]any
+	if err := json.Unmarshal(rawSaved, &savedMap); err != nil {
+		t.Fatal(err)
+	}
+	if savedMap["customTheme"] != "nebula" || savedMap["mcpServers"] == nil {
+		t.Fatalf("expected lossless settings.json write preserving customTheme & mcpServers, got %s", string(rawSaved))
+	}
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "antigravity-cli", "catalog.json")); !os.IsNotExist(err) {
+		t.Fatal("private catalog.json must never be written")
+	}
+
+	app.SubmitPrompt("/exit")
+	select {
+	case runErr := <-runDone:
+		if runErr != nil {
+			t.Fatalf("RunTSP returned unexpected error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunTSP to exit on /exit")
+	}
+}
+
+// TestStrictEightLocalCommandsAndFullACPPassthrough ensures non-local slash
+// commands (`/plan`, `/compact`, `/swarm`, `/teamwork`, `/grill-me`, `/boost`,
+// `/goal`, `/usage`, `/context`, `/config`, `/skills`, `/agents`, `/artifact`, etc.)
+// pass 100% straight through to `agy acp` as prompts, while `?` toggles a concise
+// non-modal hint card without stealing composer focus.
+func TestStrictEightLocalCommandsAndFullACPPassthrough(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	var mu sync.Mutex
+	var receivedPrompts []string
+	var newSessionCount int
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
 						continue
 					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "2.1.0"}},
+						})
+					case "session/new":
+						mu.Lock()
+						newSessionCount++
+						sid := "sess-" + string(rune('0'+newSessionCount))
+						mu.Unlock()
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": sid},
+						})
+					case "session/prompt":
+						blocks, _ := params["prompt"].([]any)
+						last, _ := blocks[len(blocks)-1].(map[string]any)
+						txt, _ := last["text"].(string)
+						mu.Lock()
+						receivedPrompts = append(receivedPrompts, txt)
+						mu.Unlock()
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": params["sessionId"],
+								"update": map[string]any{
+									"sessionUpdate": "agent_message_chunk",
+									"content":       map[string]any{"type": "text", "text": "ack:" + txt},
+								},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"stopReason": "end_turn"},
+						})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	passthroughCommands := []string{
+		"/plan refactor ui",
+		"/compact",
+		"/swarm fix tests",
+		"/swarm board",
+		"/teamwork build v2",
+		"/grill-me api design",
+		"/boost optimize",
+		"/goal zero warnings",
+		"/learn keep styles clean",
+		"/browser check release notes",
+		"/schedule 10m check build",
+		"/config",
+		"/artifact",
+	}
+
+	for i, cmd := range passthroughCommands {
+		app.SubmitPrompt(cmd)
+		wantLen := i + 1
+		waitUntil(t, 2*time.Second, "passthrough of "+cmd, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(receivedPrompts) == wantLen && receivedPrompts[wantLen-1] == cmd
+		})
+	}
+
+	// Verify `?` when composer is empty shows non-modal shortcuts hint in Dock without stealing focus.
+	if err := app.HandleKey(tern.Key{Name: "?", Text: "?"}); err != nil {
+		t.Fatal(err)
+	}
+	if app.FocusSyncForTest() != "dock.wrap.composer.body.input" {
+		t.Fatalf("`?` shortcuts hint must not steal composer focus, got %q", app.FocusSyncForTest())
+	}
+	wv := inspectView(t, app.SnapshotView())
+	if findWireNodeByID(wv.Dock, "dock.wrap.shortcuts_hint") == nil {
+		t.Fatal("expected dock.wrap.shortcuts_hint card when `?` pressed on empty composer")
+	}
+	// Typing dismisses shortcuts hint and inserts directly into composer.
+	if err := app.HandleKey(tern.Key{Name: "h", Text: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	wvTyped := inspectView(t, app.SnapshotView())
+	if findWireNodeByID(wvTyped.Dock, "dock.wrap.shortcuts_hint") != nil {
+		t.Fatal("expected shortcuts hint to auto-dismiss when user starts typing")
+	}
+
+	// `/clear` is intercepted locally (never sent as a prompt) and resets transcript cleanly.
+	app.SubmitPrompt("/clear")
+	waitUntil(t, 2*time.Second, "transcript cleared on /clear", func() bool {
+		wvClear := inspectView(t, app.SnapshotView())
+		return findWireNodeByID(wvClear.Main, "main.welcome") != nil
+	})
+	mu.Lock()
+	if slices.Contains(receivedPrompts, "/clear") {
+		t.Fatal("/clear must be handled locally, not sent to session/prompt")
+	}
+	mu.Unlock()
+}
+
+// TestLayerRootPickerAndStrictFocusReturn verifies that `/model`, `/effort`,
+// `/mode`, and `/resume` mount native `ui.Picker` directly at the `Layer` root
+// (never wrapped in `ui.Overlay`), filter items cleanly, and immediately emit
+// `sf.Focus("dock.wrap.composer.body.input")` when closed or confirmed.
+func TestLayerRootPickerAndStrictFocusReturn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+	loadedSessionCh := make(chan string, 2)
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
 					switch method {
 					case "initialize":
 						send(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      id,
 							"result": map[string]any{
-								"protocolVersion": 1,
-								"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.21"},
+								"protocolVersion":   1,
+								"agentInfo":         map[string]any{"name": "Antigravity", "version": "2.1.0"},
+								"agentCapabilities": map[string]any{"loadSession": true},
 							},
 						})
-					case "session/new":
+					case "session/new", "session/load":
+						sid := "sess-init"
+						if method == "session/load" {
+							sid, _ = params["sessionId"].(string)
+							loadedSessionCh <- sid
+						}
 						send(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      id,
 							"result": map[string]any{
-								"sessionId": "ui-sess-1",
+								"sessionId": sid,
 								"configOptions": []map[string]any{
 									{
 										"id":           "model",
 										"name":         "Model",
 										"category":     "model",
 										"type":         "select",
-										"currentValue": "gemini-4-neon",
-										"options":      []map[string]any{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}},
+										"currentValue": "gemini-3.1-pro",
+										"options": []map[string]any{
+											{"value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro"},
+											{"value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
+										},
 									},
 									{
 										"id":           "thought_level",
@@ -152,3166 +1204,56 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 										"category":     "thought_level",
 										"type":         "select",
 										"currentValue": "high",
-										"options":      []map[string]any{{"value": "high", "name": "High"}},
-									},
-								},
-							},
-						})
-					case "session/prompt":
-						turnNum++
-						n := turnNum
-						p, _ := msg["params"].(map[string]any)
-						blocks, _ := p["prompt"].([]any)
-						lastBlock, _ := blocks[len(blocks)-1].(map[string]any)
-						txt, _ := lastBlock["text"].(string)
-						promptCount <- txt
-
-						go func(reqID any, currentTurn int) {
-							if currentTurn == 1 {
-								send(map[string]any{
-									"jsonrpc": "2.0",
-									"id":      "p-1",
-									"method":  "session/request_permission",
-									"params": map[string]any{
-										"sessionId": "ui-sess-1",
-										"toolCall": map[string]any{
-											"sessionUpdate": "tool_call",
-											"toolCallId":    "tc-1",
-											"name":          "run_command",
-											"kind":          "execute",
-											"status":        "pending",
-											"title":         "echo hi",
-										},
 										"options": []map[string]any{
-											{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-											{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+											{"value": "low", "name": "Low"},
+											{"value": "high", "name": "High"},
 										},
 									},
-								})
-								<-permReply
-								<-releaseFirstTurn
-							}
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "ui-sess-1",
-									"update": map[string]any{
-										"sessionUpdate": "agent_message_chunk",
-										"content":       map[string]any{"type": "text", "text": "Reply " + txt},
-									},
-								},
-							})
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      reqID,
-								"result":  map[string]any{"stopReason": "end_turn"},
-							})
-						}(id, n)
-					}
-				}
-			}()
-
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	// Submit first prompt, then immediately submit a second prompt so it queues!
-	app.SubmitPrompt("first task")
-	select {
-	case got := <-promptCount:
-		if got != "first task" {
-			t.Fatalf("first prompt = %q", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first prompt")
-	}
-
-	// Queue second prompt while first is still running and waiting for permission.
-	app.SubmitPrompt("queued follow-up")
-
-	// Wait for in-place tool approval (`[ask]`) and Dock hint strip while composer stays seated, then press 'y'!
-	deadline := time.Now().Add(2 * time.Second)
-	sawPermAsk := false
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		rendered := tern.Plain(v, 100)
-		if strings.Contains(rendered, "[ask]") && strings.Contains(rendered, "Approval needed") {
-			if v.Layer != nil {
-				t.Fatalf("expected in-place tool approval without blocking Layer modal, got Layer: %v", v.Layer)
-			}
-			sawPermAsk = true
-			if err := app.HandleKey(tern.Key{Name: "y", Text: "y"}); err != nil {
-				t.Fatalf("HandleKey('y') failed: %v", err)
-			}
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sawPermAsk {
-		t.Fatal("expected in-place tool approval card before approving")
-	}
-	close(releaseFirstTurn)
-
-	// Second queued prompt should automatically dequeue and execute!
-	select {
-	case got := <-promptCount:
-		if got != "queued follow-up" {
-			t.Fatalf("second dequeued prompt = %q, want queued follow-up", got)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for queued prompt to auto-run")
-	}
-}
-
-func TestAgyRainbowLogoAndLocalDefaults(t *testing.T) {
-	svg := string(ui.AgyRainbowLogoSVG())
-	if !strings.HasPrefix(svg, "<svg ") || !strings.Contains(svg, `viewBox="0 0 60 50"`) || !strings.Contains(svg, "#f2922e") {
-		t.Fatalf("unexpected rainbow logo SVG: %s", svg)
-	}
-
-	fakeHome := t.TempDir()
-	cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"model":"Gemini 4 Hydrogen (Medium)"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	defs := ui.ReadLocalAgyDefaults(fakeHome)
-	if defs.FullModel != "Gemini 4 Hydrogen (Medium)" {
-		t.Fatalf("FullModel = %q", defs.FullModel)
-	}
-	if defs.ShortModel != "Gemini 4 Hydrogen" {
-		t.Fatalf("ShortModel = %q, want Gemini 4 Hydrogen", defs.ShortModel)
-	}
-	if defs.Effort != "medium" {
-		t.Fatalf("Effort = %q, want medium", defs.Effort)
-	}
-	if defs.Mode != "auto" {
-		t.Fatalf("Mode = %q, want auto (native agy default)", defs.Mode)
-	}
-
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd:     fakeHome,
-		HomeDir: fakeHome,
-		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			return nil, os.ErrInvalid
-		},
-	})
-	defer app.Shutdown()
-	v := app.SnapshotView()
-	mainKids := v.Main.Node().Children
-	if len(mainKids) != 1 || mainKids[0].Node().Props["role"] != "omp.welcome" {
-		t.Fatalf("expected omp.welcome card, got %+v", mainKids)
-	}
-	dockKids := v.Dock.Node().Children
-	if len(dockKids) != 1 {
-		t.Fatalf("expected outer dock wrap col, got %+v", dockKids)
-	}
-	wrapKids := dockKids[0].Node().Children
-	if len(wrapKids) != 1 || wrapKids[0].Node().Props["role"] != "omp.editor" {
-		t.Fatalf("expected omp.editor composer inside dock wrap, got %+v", wrapKids)
-	}
-}
-
-func TestZeroLatencyModelPickerWithoutBackendSpawn(t *testing.T) {
-	backendCalls := 0
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			backendCalls++
-			return nil, os.ErrInvalid
-		},
-	})
-	defer app.Shutdown()
-
-	start := time.Now()
-	app.OpenConfigPicker("model", "Select Model", "model", "Search models…")
-	v := app.SnapshotView()
-	if v.Layer == nil {
-		t.Fatal("expected model picker to open in centered Layer overlay")
-	}
-	if !strings.Contains(tern.Plain(tern.View{Layer: v.Layer}, 120), "Select Model") {
-		t.Fatal("expected native ui.Picker in Layer overlay")
-	}
-	if !strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Ask Antigravity anything…") {
-		t.Fatal("expected bottom Dock composer to stay anchored without layout shift while picker overlay is open")
-	}
-	if backendCalls != 0 {
-		t.Fatalf("expected 0 backend spawns when opening model picker, got %d", backendCalls)
-	}
-
-	app.SetOptionByUser("model", "claude-sonnet-5-5")
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-	if backendCalls != 0 {
-		t.Fatalf("expected 0 backend spawns when switching model before first prompt, got %d", backendCalls)
-	}
-	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-		t.Fatalf("picker open + switch took %v, expected instant (<100ms)", elapsed)
-	}
-	plain := tern.Plain(app.SnapshotView(), 120)
-	if !strings.Contains(plain, "Sonnet 5.5") {
-		t.Fatalf("expected composer bar to immediately show Sonnet 5.5, got:\n%s", plain)
-	}
-}
-
-func TestPerModelThinkingLevelsCarbonClampingAndOrchestrator(t *testing.T) {
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd:           t.TempDir(),
-		InitialModel:  "gemini-4-neon",
-		InitialEffort: "xhigh",
-		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			return nil, os.ErrInvalid
-		},
-	})
-	defer app.Shutdown()
-
-	// 1. Neon supports xhigh ("Extra") inside the centered Layer `ui.Picker`.
-	app.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-	neonLayer := app.SnapshotView().Layer
-	neonPicker := tern.Plain(tern.View{Layer: neonLayer}, 120)
-	if !strings.Contains(neonPicker, "Extra") {
-		t.Fatalf("expected Neon thinking level picker to include Extra, got:\n%s", neonPicker)
-	}
-	pickerProps := neonLayer.Node().Children[0].Node().Props
-	rawLayerJSON, err := json.Marshal(pickerProps)
-	if err != nil || !strings.Contains(string(rawLayerJSON), `"xhigh"`) {
-		t.Fatalf("expected Neon thinking level picker items/badges to carry xhigh value (err=%v), got: %s", err, string(rawLayerJSON))
-	}
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-
-	// 2. Switching from Neon (xhigh) -> Gemini 4 Carbon must clamp effort to "high"
-	// and remove "Extra"/"xhigh" from Carbon's Thinking Level picker.
-	app.SetOptionByUser("model", "gemini-4-carbon")
-	carbonBar := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if strings.Contains(carbonBar, "xhigh") || !strings.Contains(carbonBar, "high") {
-		t.Fatalf("expected Carbon composer bar to clamp xhigh -> high, got:\n%s", carbonBar)
-	}
-
-	app.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-	carbonPicker := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if strings.Contains(carbonPicker, "xhigh") || strings.Contains(carbonPicker, "Extra") {
-		t.Fatalf("Carbon thinking level picker must NOT contain Extra/xhigh, got:\n%s", carbonPicker)
-	}
-	for _, want := range []string{"Low", "Medium", "High"} {
-		if !strings.Contains(carbonPicker, want) {
-			t.Fatalf("expected Carbon thinking level picker to contain %s, got:\n%s", want, carbonPicker)
-		}
-	}
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-
-	// Attempting to force `/effort xhigh` on Carbon must be rejected cleanly.
-	app.SetOptionByUser("thought_level", "xhigh")
-	carbonBarAfter := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if strings.Contains(carbonBarAfter, "xhigh") {
-		t.Fatalf("expected invalid xhigh on Carbon to be rejected, got:\n%s", carbonBarAfter)
-	}
-
-	// 3. Switching to Orchestrator (no thought_level) hides effort pill; switching
-	// back to Carbon restores Carbon's default ("medium").
-	app.SetOptionByUser("model", "gemini-pro-orchestrator-neon")
-	orchBar := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	for _, lvl := range []string{"low", "medium", "high", "xhigh"} {
-		if strings.Contains(orchBar, " "+lvl+" ") {
-			t.Fatalf("expected Orchestrator composer bar to hide effort pill, got:\n%s", orchBar)
-		}
-	}
-
-	app.SetOptionByUser("model", "gemini-4-carbon")
-	restoredBar := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if !strings.Contains(restoredBar, "medium") {
-		t.Fatalf("expected switching Orchestrator -> Carbon to default to medium, got:\n%s", restoredBar)
-	}
-
-	// 4. Verify ObserveSessionModels derives exact per-model specs without prefix collision.
-	cat := ui.SeedConfigCatalog()
-	cat.ObserveSessionModels([]acp.ModelDescriptor{
-		{ModelID: "gemini-4-carbon-medium", Name: "Gemini 4 Carbon (Medium)"},
-		{ModelID: "gemini-4-carbon-high", Name: "Gemini 4 Carbon (High)"},
-		{ModelID: "gemini-4-carbon-low", Name: "Gemini 4 Carbon (Low)"},
-		{ModelID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)"},
-		{ModelID: "gemini-pro-orchestrator", Name: "Orchestrator (Carbon)"},
-	})
-	if spec := cat.ModelThoughts["gemini-pro-orchestrator"]; spec.Supported {
-		t.Fatalf("expected gemini-pro-orchestrator Supported=false, got %+v", spec)
-	}
-	if spec := cat.ModelThoughts["gemini-4-carbon"]; !spec.Supported || spec.DefaultValue != "medium" || len(spec.Options) != 3 {
-		t.Fatalf("unexpected derived spec for gemini-4-carbon: %+v", spec)
-	}
-}
-
-func TestDiscoverLocalSkillsAndFullCommandCompletions(t *testing.T) {
-	fakeHome := t.TempDir()
-	ws := t.TempDir()
-
-	// 1. Global skill whose folder name differs from YAML `name:` (like `ref-to-pptx-skill` -> `ref-to-pptx`).
-	pptxDir := filepath.Join(fakeHome, ".agents", "skills", "ref-to-pptx-skill")
-	if err := os.MkdirAll(pptxDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pptxDir, "SKILL.md"), []byte("---\nname: ref-to-pptx\ndescription: >-\n  Create or revise editable\n  PowerPoint presentations.\n---\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. Plugin skill (`~/.gemini/config/plugins/gdrive/skills/gdrive/SKILL.md`).
-	pluginSkillDir := filepath.Join(fakeHome, ".gemini", "config", "plugins", "gdrive", "skills", "gdrive")
-	if err := os.MkdirAll(pluginSkillDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pluginSkillDir, "SKILL.md"), []byte("---\nname: gdrive\ndescription: Browse Google Drive files.\n---\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. Internal worker-only built-in skill must be filtered out.
-	internalBuiltin := filepath.Join(fakeHome, ".gemini", "antigravity", "builtin", "skills", "swarm_monitor")
-	if err := os.MkdirAll(internalBuiltin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(internalBuiltin, "SKILL.md"), []byte("---\nname: swarm_monitor\ndescription: ONLY for the native-swarm worker whose brief says it is the monitor.\n---\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	skills := ui.DiscoverLocalSkills(ws, fakeHome)
-	names := make(map[string]ui.LocalSkillSpec)
-	for _, sk := range skills {
-		names[sk.Name] = sk
-	}
-	if sk, ok := names["ref-to-pptx"]; !ok || !strings.Contains(sk.Description, "Create or revise editable PowerPoint") {
-		t.Fatalf("expected ref-to-pptx with folded YAML description, got %+v", names)
-	}
-	if sk, ok := names["gdrive"]; !ok || sk.Source != "plugin:gdrive" {
-		t.Fatalf("expected plugin:gdrive skill, got %+v", names)
-	}
-	if _, leaked := names["swarm_monitor"]; leaked {
-		t.Fatalf("expected internal worker skill swarm_monitor to be filtered out")
-	}
-
-	var dyn []ui.BuiltinCommandSpec
-	for _, sk := range skills {
-		dyn = append(dyn, ui.BuiltinCommandSpec{Name: sk.Name, Description: sk.Description, Hint: sk.Source, TakesArg: true})
-	}
-	allItems := ui.MatchCommandCompletions("/", dyn)
-	if len(allItems) < 25 {
-		t.Fatalf("expected full command list (>25 items, not truncated at 12), got %d", len(allItems))
-	}
-	foundPptx, foundGoal := false, false
-	for _, it := range allItems {
-		if it.Label == "/ref-to-pptx" {
-			foundPptx = true
-		}
-		if it.Label == "/goal" {
-			foundGoal = true
-		}
-	}
-	if !foundPptx || !foundGoal {
-		t.Fatalf("expected both /goal and /ref-to-pptx in '/' completions, got %d items", len(allItems))
-	}
-}
-
-func TestStructuredQuestionsElicitationRoundtrip(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	gotElicReply := make(chan map[string]any, 1)
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				elicReplyCh := make(chan map[string]any, 1)
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					if method == "" && id != nil {
-						elicReplyCh <- msg
-						continue
-					}
-					switch method {
-					case "initialize":
-						// Verify client advertises form elicitation capability!
-						params, _ := msg["params"].(map[string]any)
-						caps, _ := params["clientCapabilities"].(map[string]any)
-						if _, hasElic := caps["elicitation"]; !hasElic {
-							t.Errorf("expected clientCapabilities.elicitation to be advertised, got %v", caps)
-						}
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result": map[string]any{
-								"protocolVersion": 1,
-								"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.25"},
-							},
-						})
-					case "session/new":
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result":  map[string]any{"sessionId": "elic-sess-1"},
-						})
-					case "session/prompt":
-						go func(reqID any) {
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      "q-req-1",
-								"method":  "elicitation/create",
-								"params": map[string]any{
-									"sessionId": "elic-sess-1",
-									"title":     "Teamwork Scoping Interview",
-									"message":   "Align on project architecture before execution.",
-									"requestedSchema": map[string]any{
-										"type":     "object",
-										"required": []string{"q0", "q1"},
-										"properties": map[string]any{
-											"q0": map[string]any{
-												"type":  "string",
-												"title": "Which HTTP framework should we target?",
-												"oneOf": []map[string]any{
-													{"const": "fastify", "title": "(Recommended) Fastify v5"},
-													{"const": "hono", "title": "Hono"},
-												},
-											},
-											"q0_other": map[string]any{
-												"type":  "string",
-												"title": "Other framework",
-											},
-											"q1": map[string]any{
-												"type":  "array",
-												"title": "Which verification gates should run?",
-												"items": map[string]any{
-													"type": "string",
-													"anyOf": []map[string]any{
-														{"const": "unit", "title": "Unit tests"},
-														{"const": "bench", "title": "Benchmarks"},
-														{"const": "e2e", "title": "Playwright E2E"},
-													},
-												},
-											},
+									{
+										"id":           "mode",
+										"name":         "Mode",
+										"category":     "mode",
+										"type":         "select",
+										"currentValue": "auto",
+										"options": []map[string]any{
+											{"value": "auto", "name": "Auto"},
+											{"value": "plan", "name": "Plan"},
 										},
 									},
 								},
-							})
-							reply := <-elicReplyCh
-							gotElicReply <- reply
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      reqID,
-								"result":  map[string]any{"stopReason": "end_turn"},
-							})
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	app.SubmitPrompt("/teamwork Migrate service")
-
-	// Wait for inline Dock questionnaire panel to replace composer without any Layer modal.
-	deadline := time.Now().Add(2 * time.Second)
-	sawQuestions := false
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		if v.Layer == nil {
-			plain := tern.Plain(tern.View{Dock: v.Dock}, 120)
-			if strings.Contains(plain, "Teamwork Scoping Interview") && strings.Contains(plain, "Fastify v5") {
-				sawQuestions = true
-				break
-			}
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sawQuestions {
-		t.Fatal("expected inline Dock questionnaire panel for Teamwork interview")
-	}
-
-	// Step 1 (`q0`): Recommended option "fastify" is pre-selected; press Enter to advance to `q1`.
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-	// Step 2 (`q1`, multi-select): toggle option 1 ("unit") and option 3 ("e2e"), then press Enter to submit!
-	_ = app.HandleKey(tern.Key{Name: "1", Text: "1"})
-	_ = app.HandleKey(tern.Key{Name: "3", Text: "3"})
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-
-	select {
-	case reply := <-gotElicReply:
-		res, _ := reply["result"].(map[string]any)
-		if res["action"] != "accept" {
-			t.Fatalf("expected action=accept, got %v", res)
-		}
-		content, _ := res["content"].(map[string]any)
-		if content["q0"] != "fastify" {
-			t.Fatalf("expected q0=fastify, got %v", content)
-		}
-		q1Raw, _ := content["q1"].([]any)
-		if len(q1Raw) != 2 || q1Raw[0] != "unit" || q1Raw[1] != "e2e" {
-			t.Fatalf("expected q1=[unit e2e], got %v", content["q1"])
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for structured elicitation response")
-	}
-}
-
-func TestSwarmBoardOverviewArtifactsAndSubagentNavigation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	ws := t.TempDir()
-	brainRoot := t.TempDir()
-	coordSessionID := "coord-sess-1"
-	workerSessionID := "worker-verifier-1"
-
-	// Populate realistic `.system_generated/swarm/{members.json, board.jsonl, plan.json}`
-	// and a Teamwork draft artifact in `<brainRoot>/<coordSessionID>/`.
-	sessDir := filepath.Join(brainRoot, coordSessionID)
-	swarmDir := filepath.Join(sessDir, ".system_generated", "swarm")
-	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	membersJSON := `{
-		"title": "API Validation Swarm",
-		"members": {
-			"coordinator": {"conversation_id": "coord-sess-1", "role": "coordinator", "wake_mode": "mentions", "model": "gemini-4-carbon"},
-			"users-api":   {"conversation_id": "worker-users-1", "role": "worker", "wake_mode": "working", "workspace_mode": "share", "model": "gemini-4-carbon"},
-			"verifier":    {"conversation_id": "worker-verifier-1", "role": "worker", "wake_mode": "mentions", "wait_since": 2, "last_read_seq": 2, "model": "claude-sonnet-5-5"}
-		}
-	}`
-	boardJSONL := strings.Join([]string{
-		`{"seq":1,"agent":"coordinator","text":"@users-api Add Zod validation to /users endpoint.","time":"2026-12-06 14:00:01"}`,
-		`{"seq":2,"agent":"users-api","text":"@verifier [done] Added validation and 6 unit tests.","time":"2026-12-06 14:02:15"}`,
-	}, "\n") + "\n"
-	planJSON := `{
-		"goal": {"title": "Validate all REST endpoints", "line": "Zero regressions and 100% schema coverage."},
-		"tasks": {"users-api": "Validate /users route", "verifier": "Run test suite and audit diffs"},
-		"threads": [{"id": "t1", "title": "Route Validation & Audit", "goal": "Validate handlers and verify tests.", "tasks": ["users-api", "verifier"]}]
-	}`
-	_ = os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(membersJSON), 0o644)
-	_ = os.WriteFile(filepath.Join(swarmDir, "board.jsonl"), []byte(boardJSONL), 0o644)
-	_ = os.WriteFile(filepath.Join(swarmDir, "plan.json"), []byte(planJSON), 0o644)
-
-	_ = os.WriteFile(filepath.Join(sessDir, "teamwork_prompt_draft.md"), []byte("# Milestone Plan\n\n1. Schema validation\n2. Integration audit\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(sessDir, "teamwork_prompt_draft.md.metadata.json"), []byte(`{"summary":"Teamwork Milestone Draft","userFacing":true,"requestFeedback":true}`), 0o644)
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd:        ws,
-		BrainRoots: []string{brainRoot},
-		ResumeID:   coordSessionID,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}},
-						})
-					case "session/load":
-						sid, _ := params["sessionId"].(string)
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"method":  "session/update",
-							"params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "agent_message_chunk",
-									"content":       map[string]any{"type": "text", "text": "Loaded session " + sid},
-								},
-							},
-						})
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result":  map[string]any{"sessionId": sid},
-						})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	// Load coordinator session explicitly so Swarm & Artifacts sync from BrainRoots.
-	app.SubmitPrompt("/resume " + coordSessionID)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		dockPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 140)
-		if strings.Contains(dockPlain, "API Validation Swarm") && strings.Contains(dockPlain, "Teamwork Draft") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	dockPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 140)
-	if !strings.Contains(dockPlain, "API Validation Swarm") || !strings.Contains(dockPlain, "1 worker") {
-		t.Fatalf("expected compact collapsed Swarm status row in Dock, got:\n%s", dockPlain)
-	}
-	if !strings.Contains(dockPlain, "Teamwork Draft") {
-		t.Fatalf("expected Teamwork Draft artifact banner in Dock, got:\n%s", dockPlain)
-	}
-
-	// Verify Alt+X hides the Swarm status row immediately even while a worker is active,
-	// and pressing Alt+X again restores it.
-	_ = app.HandleKey(tern.Key{Name: "x", Alt: true})
-	hiddenDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 140)
-	if strings.Contains(hiddenDock, "API Validation Swarm") {
-		t.Fatalf("expected Alt+X to hide Swarm status row immediately, got:\n%s", hiddenDock)
-	}
-	_ = app.HandleKey(tern.Key{Name: "x", Alt: true})
-
-	// Open `/swarm board` and verify 3-pane board + Overview tab + filter + zoom!
-	app.SubmitPrompt("/swarm board")
-	time.Sleep(25 * time.Millisecond)
-	boardPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 160)
-	for _, want := range []string{"API Validation Swarm", "Roster (3)", "Board Feed (2)", "Added validation and 6 unit tests"} {
-		if !strings.Contains(boardPlain, want) {
-			t.Fatalf("expected Swarm Board to contain %q, got:\n%s", want, boardPlain)
-		}
-	}
-
-	// Press '2' to switch to Overview tab and verify `plan.json` threads & goal render!
-	_ = app.HandleKey(tern.Key{Name: "2", Text: "2"})
-	ovPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 160)
-	for _, want := range []string{"Validate all REST endpoints", "Route Validation & Audit"} {
-		if !strings.Contains(ovPlain, want) {
-			t.Fatalf("expected Swarm Overview tab to contain %q, got:\n%s", want, ovPlain)
-		}
-	}
-	// Close Swarm Board with 'q'.
-	_ = app.HandleKey(tern.Key{Name: "q", Text: "q"})
-
-	// Open `/artifact` viewer and verify Markdown plan content renders!
-	app.OpenArtifactViewer()
-	artPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 140)
-	if !strings.Contains(artPlain, "teamwork_prompt_draft.md") || !strings.Contains(artPlain, "Schema validation") {
-		t.Fatalf("expected Artifact Viewer to show draft Markdown, got:\n%s", artPlain)
-	}
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-
-	// Jump into `@verifier` subagent conversation and return via `Alt+B` breadcrumb!
-	app.JumpToSubagentSession(workerSessionID, "@verifier")
-	crumbPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 140)
-	if !strings.Contains(crumbPlain, "Viewing @verifier") {
-		t.Fatalf("expected subagent breadcrumb bar when viewing @verifier, got:\n%s", crumbPlain)
-	}
-	_ = app.HandleKey(tern.Key{Name: "b", Alt: true})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app.SessionID() == coordSessionID {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if app.SessionID() != coordSessionID {
-		t.Fatalf("expected Alt+B to return to coordinator session %q, got %q", coordSessionID, app.SessionID())
-	}
-}
-
-func TestVisualShowcaseInTernShot(t *testing.T) {
-	mode := os.Getenv("TAGY_VISUAL_DEMO")
-	if mode == "" {
-		t.Skip("set TAGY_VISUAL_DEMO=welcome|chat|swarm|overview|questions to render live in tern shot")
-	}
-
-	ctx := context.Background()
-	tty := ui.NewTTYWriter(os.Stdout)
-	sess, err := tern.Connect(ctx, tern.Options{
-		App:      "agy",
-		Version:  "0.1.0",
-		Features: []string{tern.FeatureEdit, tern.FeatureUndo, tern.FeatureSend},
-		Out:      tty,
-		MakeRaw:  ui.MakeRawTerminal,
-	})
-	if err != nil {
-		t.Fatalf("tern.Connect: %v", err)
-	}
-	defer sess.Close()
-
-	if mode == "welcome" {
-		fakeHome := t.TempDir()
-		cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-		_ = os.MkdirAll(cfgDir, 0o755)
-		_ = os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"model":"Gemini 4 Neon (High)","agentMode":"auto"}`), 0o644)
-		app := ui.NewApp(ctx, ui.Options{
-			Cwd:           "D:/projects/tern-agy",
-			HomeDir:       fakeHome,
-			InitialModel:  "gemini-4-neon",
-			InitialEffort: "high",
-			InitialMode:   "auto",
-			StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-				return nil, os.ErrInvalid
-			},
-		})
-		_ = app.RunTSP(sess, tty)
-		return
-	}
-
-	if mode == "chat" {
-		fakeHome := t.TempDir()
-		cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-		_ = os.MkdirAll(cfgDir, 0o755)
-		_ = os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"model":"Gemini 4 Neon (High)","agentMode":"auto"}`), 0o644)
-		sid := "demo-chat-1"
-		app := ui.NewApp(ctx, ui.Options{
-			Cwd:           "D:/projects/tern-agy",
-			HomeDir:       fakeHome,
-			InitialModel:  "gemini-4-neon",
-			InitialEffort: "high",
-			InitialMode:   "auto",
-			ResumeID:      sid,
-			StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-				clientInR, serverOutW := io.Pipe()
-				serverInR, clientOutW := io.Pipe()
-				go func() {
-					defer serverOutW.Close()
-					rd := bufio.NewReader(serverInR)
-					send := func(v any) {
-						b, _ := json.Marshal(v)
-						_, _ = serverOutW.Write(append(b, '\n'))
-					}
-					opts := ui.SeedConfigCatalog()
-					opts.ApplyModelSelection("gemini-4-neon", "high")
-					for {
-						line, err := rd.ReadBytes('\n')
-						if err != nil {
-							return
-						}
-						var msg map[string]any
-						_ = json.Unmarshal(line, &msg)
-						method, _ := msg["method"].(string)
-						id := msg["id"]
-						switch method {
-						case "initialize":
-							send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
-						case "session/load":
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "user_message_chunk",
-									"content":       map[string]any{"type": "text", "text": "Fix mode persistence so switching agent mode survives restarts and /resume."},
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "agent_thought_chunk",
-									"content":       map[string]any{"type": "text", "text": "Checking settings.json sync in internal/ui/logo.go and session/load mode synchronization in internal/ui/state.go."},
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "tool_call",
-									"toolCallId":    "tc-read-1",
-									"name":          "read_file",
-									"title":         "Read internal/ui/logo.go",
-									"kind":          "read",
-									"status":        "completed",
-									"locations":     []map[string]any{{"path": "D:/projects/tern-agy/internal/ui/logo.go", "line": 60}},
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "tool_call",
-									"toolCallId":    "tc-edit-1",
-									"name":          "edit_file",
-									"title":         "Edit internal/ui/logo.go",
-									"kind":          "edit",
-									"status":        "completed",
-									"locations":     []map[string]any{{"path": "D:/projects/tern-agy/internal/ui/logo.go", "line": 146}},
-									"content": []map[string]any{{
-										"type":    "diff",
-										"path":    "D:/projects/tern-agy/internal/ui/logo.go",
-										"oldText": "func WriteLocalAgyModelDefault(homeDir, modelLabel, effortValue string) error {\n\t// Only model was synced previously\n\treturn nil\n}",
-										"newText": "func WriteLocalAgyModeDefault(homeDir, modeValue string) error {\n\tstored := strings.ToLower(strings.TrimSpace(modeValue))\n\tif stored == \"default\" {\n\t\tstored = \"\"\n\t}\n\treturn updateLocalAgySettings(homeDir, func(doc map[string]any) bool {\n\t\tdoc[\"agentMode\"] = stored\n\t\tdelete(doc, \"mode\")\n\t\treturn true\n\t})\n}",
-									}},
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "tool_call",
-									"toolCallId":    "tc-run-1",
-									"name":          "run_command",
-									"title":         "go test -count=1 ./...",
-									"kind":          "execute",
-									"status":        "completed",
-									"args":          map[string]any{"CommandLine": "go test -count=1 ./..."},
-									"content":       []map[string]any{{"type": "content", "content": map[string]any{"type": "text", "text": "ok  github.com/XYZ1024-alt/tern-agy/cmd/tagy\nok  github.com/XYZ1024-alt/tern-agy/internal/acp\nok  github.com/XYZ1024-alt/tern-agy/internal/ui"}}},
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "agent_message_chunk",
-									"content":       map[string]any{"type": "text", "text": "Fixed agent mode persistence across restarts, new sessions, and `/resume`:\n\n- **Bi-directional `settings.json` sync**: `Shift+Tab` and `/mode` now write `agentMode` atomically (storing `\"\"` for `default` per native `agy` conventions).\n- **Session resume & fork sync**: Re-applies your active execution mode after `session/load` and `session/fork`, draining queued ACP updates via `FlushNotifications`.\n- **Regression suite**: Added `TestAgentModePersistsAcrossRestartsNewSessionAndResume` — all packages pass."},
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": sid,
-								"update": map[string]any{
-									"sessionUpdate": "usage_update",
-									"used":          68420,
-									"size":          1048576,
-								},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-								"sessionId":     sid,
-								"configOptions": opts.Options,
-							}})
-						}
-					}
-				}()
-				return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-			},
-		})
-		_ = app.RunTSP(sess, tty)
-		return
-	}
-
-	brainRoot := t.TempDir()
-	sid := "demo-swarm-1"
-	sDir := filepath.Join(brainRoot, sid, ".system_generated", "swarm")
-	_ = os.MkdirAll(sDir, 0o755)
-	_ = os.WriteFile(filepath.Join(sDir, "members.json"), []byte(`{
-		"title": "Homepage Thumbnails & Canvas Perf",
-		"members": {
-			"coordinator":    {"conversation_id": "demo-swarm-1", "role": "coordinator", "wake_mode": "mentions", "model": "gemini-4-neon"},
-			"thumb-backend":  {"conversation_id": "w-1", "role": "worker", "wake_mode": "working", "workspace_mode": "share", "model": "gemini-4-neon"},
-			"thumb-frontend": {"conversation_id": "w-2", "role": "worker", "wake_mode": "working", "workspace_mode": "share", "model": "gemini-4-carbon"},
-			"verifier":       {"conversation_id": "w-3", "role": "worker", "wake_mode": "mentions", "wait_since": 2, "last_read_seq": 2, "model": "claude-sonnet-5-5"},
-			"monitor":        {"conversation_id": "w-4", "role": "worker", "wake_mode": "anything", "wait_since": 2, "last_read_seq": 2, "model": "gemini-4-carbon"}
-		}
-	}`), 0o644)
-	post1, _ := json.Marshal(map[string]any{
-		"seq":   1,
-		"agent": "coordinator",
-		"text":  "@thumb-backend @thumb-frontend Split backend projection endpoint and frontend HTML renderer.\n\n### Contract\n- Endpoint: `GET /api/v1/canvas-projects/:id/thumbnail`\n- Cache: Weak ETag `W/\"thumb-<id>-<rev>\"`",
-		"time":  "2026-12-06 14:10:02",
-	})
-	post2, _ := json.Marshal(map[string]any{
-		"seq":   2,
-		"agent": "thumb-backend",
-		"text":  "@verifier [done] Implemented lightweight thumbnail projection and 12 unit tests (`go test -race ./...` all green).\n\n### Verification\n- Projection DTO size reduced from **1.8 MB** to **4.2 KB**\n- Zero data races under 50 concurrent requests",
-		"time":  "2026-12-06 14:12:44",
-	})
-	_ = os.WriteFile(filepath.Join(sDir, "board.jsonl"), append(append(post1, '\n'), append(post2, '\n')...), 0o644)
-	_ = os.WriteFile(filepath.Join(sDir, "plan.json"), []byte(`{
-		"goal": {"title": "Eliminate N+1 canvas fetches & foreignObject lag", "line": "Serve compact projections and verify zero regressions."},
-		"tasks": {"thumb-backend": "Add thumbnail projection endpoint", "thumb-frontend": "Replace foreignObject cards", "verifier": "Audit diffs & run race suite", "monitor": "Watch board for stalls"},
-		"threads": [
-			{"id": "t1", "title": "Thumbnail Projection Pipeline", "goal": "Backend DTO + pure HTML card renderer.", "tasks": ["thumb-backend", "thumb-frontend"]},
-			{"id": "t2", "title": "Verification & Stall Guard", "goal": "Full test suite & race checks.", "tasks": ["verifier", "monitor"]}
-		]
-	}`), 0o644)
-	_ = os.WriteFile(filepath.Join(brainRoot, sid, "teamwork_prompt_draft.md"), []byte("# Teamwork Milestone Plan\n\n- **M1**: Thumbnail API\n- **M2**: Pure HTML Cards\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(brainRoot, sid, "teamwork_prompt_draft.md.metadata.json"), []byte(`{"summary":"Teamwork Milestone Plan (Ready for Review)","userFacing":true,"requestFeedback":true}`), 0o644)
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd:        "D:/projects/tern-agy",
-		BrainRoots: []string{brainRoot},
-		ResumeID:   sid,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
-					case "session/load":
-						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-							"sessionId": sid,
-							"update": map[string]any{
-								"sessionUpdate": "plan",
-								"entries": []map[string]any{
-									{"content": "Design lightweight thumbnail DTO", "status": "completed"},
-									{"content": "Implement parallel backend & frontend workers", "status": "in_progress"},
-									{"content": "Run verifier race & E2E audit", "status": "pending"},
-								},
-							},
-						}})
-						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-							"sessionId": sid,
-							"update": map[string]any{
-								"sessionUpdate": "usage_update",
-								"used":          43400,
-								"size":          1048576,
-							},
-						}})
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": sid}})
-						if mode == "questions" {
-							go func() {
-								time.Sleep(150 * time.Millisecond)
-								send(map[string]any{
-									"jsonrpc": "2.0",
-									"id":      "q1",
-									"method":  "elicitation/create",
-									"params": map[string]any{
-										"sessionId": sid,
-										"title":     "Teamwork Scoping Interview",
-										"message":   "Align on milestone verification before spawning the team.",
-										"requestedSchema": map[string]any{
-											"type":     "object",
-											"required": []string{"q0"},
-											"properties": map[string]any{
-												"q0": map[string]any{
-													"type":        "string",
-													"title":       "How should workers isolate concurrent repository edits?",
-													"description": "Choose workspace isolation strategy for parallel authors.",
-													"oneOf": []map[string]any{
-														{"const": "share", "title": "(Recommended) Shared storage worktrees (`workspace: share`)"},
-														{"const": "branch", "title": "Full isolated git clones (`workspace: branch`)"},
-														{"const": "inherit", "title": "Single shared working tree (`workspace: inherit`)"},
-													},
-												},
-												"q0_other": map[string]any{"type": "string", "title": "Custom strategy"},
-											},
-										},
-									},
-								})
-							}()
-						}
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	if mode == "swarm" {
-		go func() {
-			time.Sleep(180 * time.Millisecond)
-			app.SubmitPrompt("/swarm board")
-		}()
-	} else if mode == "overview" {
-		go func() {
-			time.Sleep(180 * time.Millisecond)
-			app.SubmitPrompt("/swarm board")
-			time.Sleep(60 * time.Millisecond)
-			_ = app.HandleKey(tern.Key{Name: "2", Text: "2"})
-		}()
-	} else if mode == "artifact" {
-		go func() {
-			time.Sleep(180 * time.Millisecond)
-			app.OpenArtifactViewer()
-		}()
-	}
-	_ = app.RunTSP(sess, tty)
-}
-
-func TestDefaultModelPersistsAcrossRestartsAndResumes(t *testing.T) {
-	fakeHome := t.TempDir()
-	ws := t.TempDir()
-	cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	settingsPath := filepath.Join(cfgDir, "settings.json")
-	initialSettings := `{
-  "model": "Gemini 4 Hydrogen (Medium)",
-  "trustedWorkspaces": [
-    "C:\\Users\\demo"
-  ]
-}`
-	if err := os.WriteFile(settingsPath, []byte(initialSettings), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	noopBackend := func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-		return nil, os.ErrInvalid
-	}
-
-	// 1. Launch #1: reads Hydrogen (Medium) from settings.json, user switches to
-	//    Gemini 4 Carbon + High WITHOUT sending any prompt, then exits immediately.
-	app1 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:          ws,
-		HomeDir:      fakeHome,
-		StartBackend: noopBackend,
-	})
-	bar1 := tern.Plain(tern.View{Dock: app1.SnapshotView().Dock}, 120)
-	if !strings.Contains(bar1, "Hydrogen") || !strings.Contains(bar1, "medium") {
-		t.Fatalf("expected initial launch to reflect settings.json Hydrogen + medium, got:\n%s", bar1)
-	}
-	app1.SetOptionByUser("model", "gemini-4-carbon")
-	app1.SetOptionByUser("thought_level", "high")
-	app1.Shutdown()
-
-	// Verify settings.json was updated to native `agy` format while preserving `trustedWorkspaces`.
-	rawAfter1, err := os.ReadFile(settingsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parsedSettings map[string]any
-	if err := json.Unmarshal(rawAfter1, &parsedSettings); err != nil {
-		t.Fatal(err)
-	}
-	if parsedSettings["model"] != "Gemini 4 Carbon (High)" {
-		t.Fatalf("expected settings.json model = %q, got %v", "Gemini 4 Carbon (High)", parsedSettings["model"])
-	}
-	if tw, ok := parsedSettings["trustedWorkspaces"].([]any); !ok || len(tw) != 1 {
-		t.Fatalf("expected trustedWorkspaces preserved in settings.json, got %v", parsedSettings["trustedWorkspaces"])
-	}
-
-	// 2. Launch #2: restart must immediately default to Gemini 4 Carbon + high!
-	app2 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:          ws,
-		HomeDir:      fakeHome,
-		StartBackend: noopBackend,
-	})
-	bar2 := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120)
-	if !strings.Contains(bar2, "Carbon") || !strings.Contains(bar2, "high") {
-		t.Fatalf("expected restarted app to keep Gemini 4 Carbon + high, got:\n%s", bar2)
-	}
-	// User switches to Gemini 4 Neon + xhigh ("Extra"), then exits.
-	app2.SetOptionByUser("model", "gemini-4-neon")
-	app2.SetOptionByUser("thought_level", "xhigh")
-	app2.Shutdown()
-
-	defsAfter2 := ui.ReadLocalAgyDefaults(fakeHome)
-	if defsAfter2.FullModel != "Gemini 4 Neon (XHigh)" || defsAfter2.Effort != "xhigh" {
-		t.Fatalf("expected Neon (XHigh) roundtrip in settings.json, got %+v", defsAfter2)
-	}
-
-	// 3. Launch #3: user resumes an older conversation whose backend defaults
-	//    report Claude Sonnet 5.5 (`low`). `ensureConnectedAndLoad` must re-apply
-	//    the user's configured Neon + xhigh preference onto the resumed session
-	//    and keep `settings.json` intact!
-	app3 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:     ws,
-		HomeDir: fakeHome,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				cur := ui.SeedConfigCatalog()
-				cur.ApplyModelSelection("claude-sonnet-5-5", "low")
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
-					case "session/load":
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result": map[string]any{
-								"sessionId":     "old-sonnet-sess",
-								"configOptions": cur.Options,
-							},
-						})
-					case "session/set_config_option":
-						cid, _ := params["configId"].(string)
-						val, _ := params["value"].(string)
-						switch cid {
-						case "model":
-							cur.ApplyModelSelection(val, cur.PreferredEffort)
-						case "thought_level":
-							for i := range cur.Options {
-								if cur.Options[i].ID == "thought_level" {
-									cur.Options[i].CurrentValue = val
-								}
-							}
-						case "mode":
-							for i := range cur.Options {
-								if cur.Options[i].ID == "mode" {
-									cur.Options[i].CurrentValue = val
-								}
-							}
-						}
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result":  map[string]any{"configOptions": cur.Options},
-						})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	app3.SubmitPrompt("/resume old-sonnet-sess")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app3.SessionID() == "old-sonnet-sess" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	bar3 := tern.Plain(tern.View{Dock: app3.SnapshotView().Dock}, 120)
-	if !strings.Contains(bar3, "Neon") || !strings.Contains(bar3, "xhigh") {
-		t.Fatalf("expected resumed session to keep user's configured Neon + xhigh, got:\n%s", bar3)
-	}
-	app3.Shutdown()
-
-	// 4. Launch #4: fresh window must STILL default to Neon + xhigh (not Sonnet),
-	//    and even if `session/new` initially reports a transient Hydrogen config push,
-	//    `ensureSession` must keep Neon + xhigh without reverting!
-	sawSetModel := make(chan string, 2)
-	app4 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:     ws,
-		HomeDir: fakeHome,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				curOpts := ui.SeedConfigCatalog()
-				curOpts.ApplyModelSelection("gemini-4-hydrogen", "medium")
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
-					case "session/new":
-						// Simulate transient `config_option_update` arriving BEFORE `session/new` response!
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"method":  "session/update",
-							"params": map[string]any{
-								"sessionId": "fresh-sess-4",
-								"update": map[string]any{
-									"sessionUpdate": "config_option_update",
-									"configOptions": curOpts.Options,
-								},
-							},
-						})
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result": map[string]any{
-								"sessionId":     "fresh-sess-4",
-								"configOptions": curOpts.Options,
-							},
-						})
-					case "session/set_config_option":
-						cid, _ := params["configId"].(string)
-						val, _ := params["value"].(string)
-						if cid == "model" {
-							curOpts.ApplyModelSelection(val, "xhigh")
-							sawSetModel <- val
-						} else if cid == "thought_level" {
-							for i := range curOpts.Options {
-								if curOpts.Options[i].ID == "thought_level" {
-									curOpts.Options[i].CurrentValue = val
-								}
-							}
-						}
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result":  map[string]any{"configOptions": curOpts.Options},
-						})
-					case "session/prompt":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app4.Shutdown()
-
-	bar4 := tern.Plain(tern.View{Dock: app4.SnapshotView().Dock}, 120)
-	if !strings.Contains(bar4, "Neon") || !strings.Contains(bar4, "xhigh") {
-		t.Fatalf("expected fresh launch #4 after resume to still default to Neon + xhigh, got:\n%s", bar4)
-	}
-
-	app4.SubmitPrompt("hello")
-	select {
-	case appliedModel := <-sawSetModel:
-		if appliedModel != "gemini-4-neon" {
-			t.Fatalf("expected ensureSession to apply gemini-4-neon, got %q", appliedModel)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for ensureSession to sync user's preferred model")
-	}
-	bar4After := tern.Plain(tern.View{Dock: app4.SnapshotView().Dock}, 120)
-	if !strings.Contains(bar4After, "Neon") || !strings.Contains(bar4After, "xhigh") {
-		t.Fatalf("expected composer bar to stay on Neon + xhigh after session creation, got:\n%s", bar4After)
-	}
-}
-
-func TestLeakedTSPFrameScrubbedAndContextModal(t *testing.T) {
-	// 1. Character-by-character arrival of a split TSP OSC 877 frame must be completely scrubbed.
-	var comp ui.Composer
-	comp.Insert("hello ")
-	leaked := "]877;tsp;e;{\"ev\":\"ack\",\"sf\":\"s1\",\"s\":283}\x07"
-	for _, r := range leaked {
-		comp.Insert(string(r))
-	}
-	comp.Insert("world")
-	if got := comp.String(); got != "hello world" {
-		t.Fatalf("expected split TSP OSC 877 frame to be completely scrubbed, got %q", got)
-	}
-
-	// 2. Bulk paste/edit containing a headless TSP frame must also be scrubbed while keeping normal brackets/JSON.
-	var comp2 ui.Composer
-	comp2.Insert("arr[0] = {\"ok\": true}")
-	if got := comp2.String(); got != "arr[0] = {\"ok\": true}" {
-		t.Fatalf("normal code brackets/JSON must remain untouched, got %q", got)
-	}
-	comp2.Insert("]877;tsp;e;{\"ev\":\"ack\",\"sf\":\"s1\",\"s\":99}")
-	if got := comp2.String(); got != "arr[0] = {\"ok\": true}" {
-		t.Fatalf("expected bulk TSP fragment scrubbed, got %q", got)
-	}
-
-	// 3. `/context` opens the centered Context Window overlay in Layer while keeping Dock composer stationary.
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			return nil, os.ErrInvalid
-		},
-	})
-	defer app.Shutdown()
-
-	app.SubmitPrompt("/context")
-	if app.SnapshotView().Layer == nil {
-		t.Fatal("expected /context to render as a centered Layer overlay")
-	}
-	layerCtxPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	for _, want := range []string{"Context Window", "Active Context", "Remaining", "Model Limit"} {
-		if !strings.Contains(layerCtxPlain, want) {
-			t.Fatalf("expected /context Layer overlay to contain %q, got:\n%s", want, layerCtxPlain)
-		}
-	}
-
-	// 4. `/clear` keeps the user's selected model & effort intact, and `!<cmd>` executes locally without spawning backend!
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-	app.SetOptionByUser("model", "gemini-4-carbon")
-	app.SetOptionByUser("thought_level", "high")
-	app.SubmitPrompt("/clear")
-	time.Sleep(30 * time.Millisecond)
-	dockAfterClear := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if !strings.Contains(dockAfterClear, "Carbon") || !strings.Contains(dockAfterClear, "high") {
-		t.Fatalf("expected /clear to preserve selected Carbon + high model, got:\n%s", dockAfterClear)
-	}
-
-	app.SubmitPrompt("!echo tagy-bang-ok")
-	deadline := time.Now().Add(3 * time.Second)
-	sawBangOut := false
-	for time.Now().Before(deadline) {
-		mainPlain := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 140)
-		if strings.Contains(mainPlain, "tagy-bang-ok") {
-			sawBangOut = true
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !sawBangOut {
-		t.Fatalf("expected !echo command output in transcript, got:\n%s", tern.Plain(tern.View{Main: app.SnapshotView().Main}, 140))
-	}
-}
-
-func TestCtrlVPastesImagesFilesAndText(t *testing.T) {
-	ws := t.TempDir()
-	codeFile := filepath.Join(ws, "internal", "demo.go")
-	if err := os.MkdirAll(filepath.Dir(codeFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(codeFile, []byte("package demo\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	jpgFile := filepath.Join(ws, "photo.jpg")
-	fakeJPG := []byte{0xFF, 0xD8, 0xFF, 0xD9}
-	if err := os.WriteFile(jpgFile, fakeJPG, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	var currentClip ui.ClipboardPayload
-	var mu sync.Mutex
-	setClip := func(p ui.ClipboardPayload) {
-		mu.Lock()
-		currentClip = p
-		mu.Unlock()
-	}
-
-	promptBlocksCh := make(chan []any, 2)
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd: ws,
-		ReadClipboard: func(ctx context.Context, preferImage bool) (ui.ClipboardPayload, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			return currentClip, nil
-		},
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "clip-sess"}})
-					case "session/prompt":
-						if arr, ok := params["prompt"].([]any); ok {
-							promptBlocksCh <- arr
-						}
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	// 1. Ctrl+V with screenshot PNG in clipboard attaches an `omp.composer.chips` image thumbnail in Dock!
-	fakePNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00}
-	setClip(ui.ClipboardPayload{ImagePNG: fakePNG})
-	_ = app.HandleKey(tern.Key{Name: "v", Ctrl: true})
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Image #1") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Image #1") {
-		t.Fatalf("expected Ctrl+V screenshot to render Image #1 thumbnail in composer, got:\n%s", tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120))
-	}
-
-	// Backspace on an empty composer drops the last attached image, just like `omp`!
-	_ = app.HandleKey(tern.Key{Name: "backspace"})
-	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Image #1") {
-		t.Fatalf("expected Backspace on empty composer to remove Image #1 thumbnail")
-	}
-	// Paste screenshot back in.
-	_ = app.HandleKey(tern.Key{Name: "v", Ctrl: true})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Image #1") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	// 2. Ctrl+V with plain text in clipboard inserts text directly into Composer!
-	setClip(ui.ClipboardPayload{Text: "check this screenshot"})
-	_ = app.HandleKey(tern.Key{Name: "v", Ctrl: true})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "check this screenshot") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "check this screenshot") {
-		t.Fatalf("expected Ctrl+V text to insert into composer, got:\n%s", tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120))
-	}
-
-	// 3. Ctrl+V with copied Explorer files (`photo.jpg` + `internal/demo.go`) attaches `photo.jpg` thumbnail and inserts `@internal/demo.go`!
-	setClip(ui.ClipboardPayload{Files: []string{jpgFile, codeFile}})
-	_ = app.HandleKey(tern.Key{Name: "v", Ctrl: true})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		dockStr := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 160)
-		if strings.Contains(dockStr, "photo.jpg") && strings.Contains(dockStr, "@internal/demo.go") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	dockStr := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 160)
-	if !strings.Contains(dockStr, "photo.jpg") || !strings.Contains(dockStr, "@internal/demo.go") {
-		t.Fatalf("expected Ctrl+V copied files to render photo.jpg thumbnail and insert @internal/demo.go, got:\n%s", dockStr)
-	}
-
-	// Press Enter to submit and verify both PNG (`image/png`) and JPG (`image/jpeg`) blocks reach ACP
-	// AND render as `omp.user.images` thumbnails inside the sent user bubble!
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-	select {
-	case blocks := <-promptBlocksCh:
-		raw, _ := json.Marshal(blocks)
-		s := string(raw)
-		if !strings.Contains(s, `"image/png"`) || !strings.Contains(s, `"image/jpeg"`) {
-			t.Fatalf("expected both image/png and image/jpeg blocks in session/prompt, got: %s", s)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for session/prompt blocks")
-	}
-	mainPlain := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 160)
-	if !strings.Contains(mainPlain, "Image #1") || !strings.Contains(mainPlain, "photo.jpg") {
-		t.Fatalf("expected sent user message card to render omp.user.images previews, got:\n%s", mainPlain)
-	}
-}
-
-func TestAgentModePersistsAcrossRestartsNewSessionAndResume(t *testing.T) {
-	fakeHome := t.TempDir()
-	ws := t.TempDir()
-	cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	settingsPath := filepath.Join(cfgDir, "settings.json")
-	// Native `agy` stores `"agentMode": ""` for explicit `default` mode.
-	initialSettings := `{
-  "model": "Gemini 4 Neon (High)",
-  "agentMode": "",
-  "trustedWorkspaces": ["C:\\Users\\demo"]
-}`
-	if err := os.WriteFile(settingsPath, []byte(initialSettings), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Reading explicit `"agentMode": ""` must report HasMode=true and Mode="default".
-	defs0 := ui.ReadLocalAgyDefaults(fakeHome)
-	if !defs0.HasMode || defs0.Mode != "default" {
-		t.Fatalf("expected empty agentMode to parse as explicit default, got %+v", defs0)
-	}
-
-	noopBackend := func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-		return nil, os.ErrInvalid
-	}
-
-	// 2. Launch #1 starts in default mode; user switches via CycleMode -> accept-edits,
-	//    then switches model (updating settings.json mtime). Mode must stay accept-edits
-	//    in both settings.json and the restarted app!
-	app1 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:          ws,
-		HomeDir:      fakeHome,
-		StartBackend: noopBackend,
-	})
-	if dock1 := tern.Plain(tern.View{Dock: app1.SnapshotView().Dock}, 120); !strings.Contains(dock1, "Default") {
-		t.Fatalf("expected initial launch with agentMode=\"\" to show Default mode, got:\n%s", dock1)
-	}
-	app1.CycleMode() // default -> accept-edits
-	app1.SetOptionByUser("model", "gemini-4-carbon")
-	app1.Shutdown()
-
-	defs1 := ui.ReadLocalAgyDefaults(fakeHome)
-	if !defs1.HasMode || defs1.Mode != "accept-edits" {
-		t.Fatalf("expected CycleMode to persist accept-edits into settings.json, got %+v", defs1)
-	}
-
-	// 3. Launch #2 restarts: must preserve accept-edits (not reset to default),
-	//    and even when `agy acp` returns `mode: "default"` on `session/new` AND
-	//    emits stale `current_mode_update("default")` notifications, `ensureSession`
-	//    must synchronize and keep `accept-edits`.
-	sawNewMode := make(chan string, 2)
-	app2 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:     ws,
-		HomeDir: fakeHome,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				curOpts := ui.SeedConfigCatalog()
-				setModeVal := func(val string) {
-					for i := range curOpts.Options {
-						if curOpts.Options[i].ID == "mode" {
-							curOpts.Options[i].CurrentValue = val
-						}
-					}
-				}
-				setModeVal("default")
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "1.5.25"}}})
-					case "session/new":
-						setModeVal("default")
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"method":  "session/update",
-							"params": map[string]any{
-								"sessionId": "sess-mode-new",
-								"update": map[string]any{
-									"sessionUpdate": "current_mode_update",
-									"currentModeId": "default",
-								},
-							},
-						})
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result": map[string]any{
-								"sessionId":     "sess-mode-new",
-								"modes":         map[string]any{"currentModeId": "default"},
-								"configOptions": curOpts.Options,
-							},
-						})
-					case "session/load":
-						// Simulate real `agy acp` omitting `sessionId` in `session/load` result
-						// and resetting loaded sessions to `"default"` mode.
-						setModeVal("default")
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result": map[string]any{
-								"modes":         map[string]any{"currentModeId": "default"},
-								"configOptions": curOpts.Options,
-							},
-						})
-					case "session/set_config_option":
-						cid, _ := params["configId"].(string)
-						val, _ := params["value"].(string)
-						if cid == "mode" {
-							setModeVal(val)
-							sawNewMode <- val
-						}
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result":  map[string]any{"configOptions": curOpts.Options},
-						})
-					case "session/prompt":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app2.Shutdown()
-
-	if dock2 := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120); !strings.Contains(dock2, "Accept edits") {
-		t.Fatalf("expected restarted app to keep Accept edits mode, got:\n%s", dock2)
-	}
-
-	app2.SubmitPrompt("ping")
-	select {
-	case applied := <-sawNewMode:
-		if applied != "accept-edits" {
-			t.Fatalf("expected ensureSession to sync accept-edits, got %q", applied)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for ensureSession to sync mode")
-	}
-	if dockAfterNew := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120); !strings.Contains(dockAfterNew, "Accept edits") {
-		t.Fatalf("expected mode to remain Accept edits after session/new, got:\n%s", dockAfterNew)
-	}
-
-	// 4. Resuming another conversation must ALSO re-apply `accept-edits` instead of reverting to `default`!
-	app2.SubmitPrompt("/resume sess-mode-resumed")
-	select {
-	case applied := <-sawNewMode:
-		if applied != "accept-edits" {
-			t.Fatalf("expected ensureConnectedAndLoad to sync accept-edits, got %q", applied)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for ensureConnectedAndLoad to sync mode")
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app2.SessionID() == "sess-mode-resumed" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if dockAfterResume := tern.Plain(tern.View{Dock: app2.SnapshotView().Dock}, 120); !strings.Contains(dockAfterResume, "Accept edits") {
-		t.Fatalf("expected mode to stay Accept edits after /resume, got:\n%s", dockAfterResume)
-	}
-
-	// 5. Explicitly switching back to `default` writes `"agentMode": ""` to settings.json
-	//    and persists across restarts.
-	app2.SetOptionByUser("mode", "default")
-	rawFinal, err := os.ReadFile(settingsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var finalDoc map[string]any
-	if err := json.Unmarshal(rawFinal, &finalDoc); err != nil {
-		t.Fatal(err)
-	}
-	if val, ok := finalDoc["agentMode"].(string); !ok || val != "" {
-		t.Fatalf("expected explicit default mode to store agentMode=\"\", got %#v", finalDoc["agentMode"])
-	}
-	app3 := ui.NewApp(context.Background(), ui.Options{
-		Cwd:          ws,
-		HomeDir:      fakeHome,
-		StartBackend: noopBackend,
-	})
-	defer app3.Shutdown()
-	if dock3 := tern.Plain(tern.View{Dock: app3.SnapshotView().Dock}, 120); !strings.Contains(dock3, "Default") {
-		t.Fatalf("expected explicit Default mode to persist across restart, got:\n%s", dock3)
-	}
-}
-
-func TestComposerDecorUTF16Highlighting(t *testing.T) {
-	var bang ui.Composer
-	bang.Set("!go test ./...")
-	bangDecor := bang.Decor()
-	if len(bangDecor) != 2 || bangDecor[0].From != 0 || bangDecor[0].To != 1 || bangDecor[0].S != "warning strong" || bangDecor[1].From != 1 || bangDecor[1].To != 14 || bangDecor[1].S != "code" {
-		t.Fatalf("unexpected !shell decor: %+v", bangDecor)
-	}
-
-	var prompt ui.Composer
-	// "/swarm board"(12) + " 🚀 "(4 UTF-16 units: space + 2 surrogate units + space) = offset 16
-	// "@internal/ui/view.go"(20 units: 16..36) + " "(1 unit: 36..37) + "@verifier"(9 units: 37..46)
-	prompt.Set("/swarm board 🚀 @internal/ui/view.go @verifier")
-	decor := prompt.Decor()
-	if len(decor) != 3 {
-		t.Fatalf("expected 3 decor spans (/swarm board, @file, @worker), got %+v", decor)
-	}
-	if decor[0].From != 0 || decor[0].To != 12 || decor[0].S != "accent strong" {
-		t.Fatalf("unexpected slash command decor: %+v", decor[0])
-	}
-	if decor[1].From != 16 || decor[1].To != 36 || decor[1].S != "path accent" {
-		t.Fatalf("unexpected @file UTF-16 decor after emoji surrogate pair: %+v", decor[1])
-	}
-	if decor[2].From != 37 || decor[2].To != 46 || decor[2].S != "info strong" {
-		t.Fatalf("unexpected @worker decor: %+v", decor[2])
-	}
-}
-
-func TestGrillMeElicitationSchemaAndTranscriptSummaryCard(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	elicReplyCh := make(chan map[string]any, 1)
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					if method == "" && id != nil {
-						elicReplyCh <- msg
-						continue
-					}
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "grill-sess"}})
-					case "session/prompt":
-						go func(reqID any) {
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "grill-sess",
-									"update": map[string]any{
-										"sessionUpdate": "tool_call",
-										"toolCallId":    "tc-ask-1",
-										"name":          "ask_question",
-										"title":         "Ask clarifying question",
-										"status":        "in_progress",
-									},
-								},
-							})
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      "elic-grill-1",
-								"method":  "elicitation/create",
-								"params": map[string]any{
-									"sessionId":  "grill-sess",
-									"toolCallId": "tc-ask-1",
-									"title":      "Design Alignment",
-									"requestedSchema": map[string]any{
-										"type":     "object",
-										"required": []string{"q0"},
-										"properties": map[string]any{
-											"q0": map[string]any{
-												"title": "Which layout density fits best?",
-												"anyOf": []map[string]any{
-													{"type": "string", "enum": []string{"(Recommended) Balanced spacing", "Compact rows"}},
-													{"type": "string"},
-												},
-											},
-										},
-									},
-								},
-							})
-							ans := <-elicReplyCh
-							elicReplyCh <- ans // put back for outer assertion
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "grill-sess",
-									"update": map[string]any{
-										"sessionUpdate": "tool_call_update",
-										"toolCallId":    "tc-ask-1",
-										"status":        "completed",
-									},
-								},
-							})
-							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	app.SubmitPrompt("/grill-me refine UI")
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		if strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Which layout density fits best?") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	snap := app.SnapshotView()
-	if snap.Layer != nil {
-		t.Fatalf("expected /grill-me questionnaire to replace bottom Dock composer without a Layer modal, got Layer: %v", snap.Layer)
-	}
-	// While question is active and unanswered, Main transcript must NOT duplicate the prompt card!
-	if strings.Contains(tern.Plain(tern.View{Main: snap.Main}, 120), "Clarifying Question") {
-		t.Fatalf("expected Main transcript not to duplicate active unanswered question card, got:\n%s", tern.Plain(tern.View{Main: snap.Main}, 120))
-	}
-	dockText := tern.Plain(tern.View{Dock: snap.Dock}, 120)
-	if !strings.Contains(dockText, "Balanced spacing") || !strings.Contains(dockText, "Compact rows") {
-		t.Fatalf("expected nested-enum options rendered in Dock questionnaire panel, got:\n%s", dockText)
-	}
-	if strings.Contains(dockText, "1 / 1") {
-		t.Fatalf("expected single-question prompt to omit redundant 1 / 1 counter, got:\n%s", dockText)
-	}
-
-	// Pick option 2 ("Compact rows") and submit with Enter.
-	_ = app.HandleKey(tern.Key{Name: "2", Text: "2"})
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-
-	select {
-	case reply := <-elicReplyCh:
-		res, _ := reply["result"].(map[string]any)
-		content, _ := res["content"].(map[string]any)
-		if res["action"] != "accept" || content["q0"] != "Compact rows" {
-			t.Fatalf("unexpected elicitation response: %#v", reply)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for elicitation response")
-	}
-
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mainText := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 120)
-		if strings.Contains(mainText, "Clarifying Question") && strings.Contains(mainText, "Compact rows") {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("expected resolved ask_question Q&A summary card in Main transcript, got:\n%s", tern.Plain(tern.View{Main: app.SnapshotView().Main}, 120))
-}
-
-func TestInlineToolPermissionApprovalAndTraceGrouping(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	ws := t.TempDir()
-	permDone := make(chan string, 1)
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: ws,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				permCh := make(chan map[string]any, 1)
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					if method == "" && id != nil {
-						permCh <- msg
-						continue
-					}
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "trace-sess"}})
-					case "session/prompt":
-						go func(reqID any) {
-							// 3 consecutive exploration items -> must group into 1 ui.Trace!
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "trace-sess",
-								"update":    map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "Inspecting module"}},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "trace-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "r1", "name": "read_file", "kind": "read", "status": "completed", "locations": []map[string]any{{"path": filepath.Join(ws, "a.go"), "line": 10}}},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "trace-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "s1", "name": "grep_search", "kind": "search", "status": "completed", "args": map[string]any{"Query": "BuildView"}},
-							}})
-							// Mount tool_call BEFORE requesting permission -> must render inline Asking without Layer modal!
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "trace-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "exec-1", "name": "run_command", "kind": "execute", "status": "pending", "args": map[string]any{"CommandLine": "go vet ./..."}},
-							}})
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      "perm-inline-1",
-								"method":  "session/request_permission",
-								"params": map[string]any{
-									"sessionId": "trace-sess",
-									"toolCall": map[string]any{
-										"sessionUpdate": "tool_call",
-										"toolCallId":    "exec-1",
-										"name":          "run_command",
-										"kind":          "execute",
-										"status":        "pending",
-									},
-									"options": []map[string]any{
-										{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
-										{"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
-									},
-								},
-							})
-							reply := <-permCh
-							res, _ := reply["result"].(map[string]any)
-							outc, _ := res["outcome"].(map[string]any)
-							optID, _ := outc["optionId"].(string)
-							permDone <- optID
-							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	app.SubmitPrompt("audit and vet")
-
-	deadline := time.Now().Add(2 * time.Second)
-	sawInlineAsk := false
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		mainStr := tern.Plain(tern.View{Main: v.Main}, 140)
-		dockStr := tern.Plain(tern.View{Dock: v.Dock}, 140)
-		if strings.Contains(mainStr, "[ask]") && strings.Contains(mainStr, "go vet ./...") && strings.Contains(dockStr, "Approval needed") {
-			if v.Layer != nil {
-				t.Fatalf("expected in-place tool approval NOT to block Layer with a modal, got Layer: %v", tern.Plain(tern.View{Layer: v.Layer}, 120))
-			}
-			// Bottom composer must stay seated in place without being replaced!
-			if !strings.Contains(dockStr, "Queue a follow-up…") {
-				t.Fatalf("expected bottom composer to remain seated during in-place ToolAsk approval, got Dock:\n%s", dockStr)
-			}
-			// Verify exploration steps grouped into a KindTrace node and tool carries native `ask` prop.
-			mainKids := v.Main.Node().Children
-			foundTrace := false
-			foundToolAsk := false
-			for _, mk := range mainKids {
-				for _, rk := range mk.Node().Children {
-					if rk.Node().Kind == tern.KindTrace {
-						foundTrace = true
-					}
-					if rk.Node().Kind == tern.KindTool && rk.Node().Props["ask"] != nil {
-						foundToolAsk = true
-					}
-				}
-			}
-			if !foundTrace {
-				t.Fatalf("expected Thought + Read + Search grouped into ui.Trace, got:\n%s", mainStr)
-			}
-			if !foundToolAsk {
-				t.Fatalf("expected in-place ui.ToolAsk prop on asking tool card, got:\n%s", mainStr)
-			}
-			sawInlineAsk = true
-			_ = app.HandleKey(tern.Key{Name: "y", Text: "y"})
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sawInlineAsk {
-		t.Fatalf("expected inline [ask] tool card and Dock approval bar, got:\n%s", tern.Plain(app.SnapshotView(), 140))
-	}
-
-	select {
-	case gotOpt := <-permDone:
-		if gotOpt != "allow_once" {
-			t.Fatalf("expected allow_once, got %q", gotOpt)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for inline permission confirmation")
-	}
-}
-
-func TestNativePrefsModalAndArtifactDocComments(t *testing.T) {
-	brainRoot := t.TempDir()
-	sid := "doc-sess-1"
-	sDir := filepath.Join(brainRoot, sid)
-	if err := os.MkdirAll(sDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	planPath := filepath.Join(sDir, "implementation_plan.md")
-	if err := os.WriteFile(planPath, []byte("# UI Polish Plan\n\nUse native `ui.Doc` for artifact review.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(planPath+".metadata.json", []byte(`{"summary":"UI Polish Plan","userFacing":true,"requestFeedback":true}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	submittedCh := make(chan string, 2)
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd:        t.TempDir(),
-		BrainRoots: []string{brainRoot},
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/load":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": sid}})
-					case "session/prompt":
-						blocks, _ := params["prompt"].([]any)
-						if len(blocks) > 0 {
-							b0, _ := blocks[0].(map[string]any)
-							txt, _ := b0["text"].(string)
-							submittedCh <- txt
-						}
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	// 1. `/config` opens structured FormField/Select/Tabs/Switch controls inside a centered Layer overlay
-	// (never nesting `inset: 0` sheet kinds like `ui.Prefs` or `ui.Picker` inside `ui.Overlay`).
-	app.SubmitPrompt("/config")
-	cfgLayer := app.SnapshotView().Layer
-	if cfgLayer == nil {
-		t.Fatal("expected /config to open in centered Layer overlay")
-	}
-	var assertNoSheetInsideOverlay func(el tern.Element, insideOverlay bool)
-	assertNoSheetInsideOverlay = func(el tern.Element, insideOverlay bool) {
-		n := el.Node()
-		if insideOverlay && (n.Kind == tern.KindPrefs || n.Kind == tern.KindPicker) {
-			t.Fatalf("sheet kind %q must never be nested inside ui.Overlay (collapses card height to 0px)", n.Kind)
-		}
-		nextOverlay := insideOverlay || n.Kind == tern.KindOverlay
-		for _, ch := range n.Children {
-			assertNoSheetInsideOverlay(ch, nextOverlay)
-		}
-	}
-	assertNoSheetInsideOverlay(cfgLayer, false)
-	prefsPlain := tern.Plain(tern.View{Layer: cfgLayer}, 120)
-	for _, want := range []string{"Antigravity Settings", "Reasoning & Execution", "Agent Mode", "Transcript Display"} {
-		if !strings.Contains(prefsPlain, want) {
-			t.Fatalf("expected /config Layer overlay to contain %q, got:\n%s", want, prefsPlain)
-		}
-	}
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-	if app.SnapshotView().Layer != nil {
-		t.Fatal("expected Escape to close /config Layer overlay")
-	}
-
-	// 2. Load session with artifact, open `/artifact`, add margin comment, and press Enter to send feedback.
-	app.SubmitPrompt("/resume " + sid)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app.SessionID() == sid {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	app.OpenArtifactViewer()
-	layerNode := app.SnapshotView().Layer.Node()
-	if len(layerNode.Children) == 0 {
-		t.Fatal("expected artifact overlay children")
-	}
-	artPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if !strings.Contains(artPlain, "UI Polish Plan") || !strings.Contains(artPlain, "[Proceed]") {
-		t.Fatalf("expected artifact viewer with [Proceed], got:\n%s", artPlain)
-	}
-
-	at := 18
-	if cid := app.AddArtifactComment(planPath, "native `ui.Doc`", "Keep keyboard shortcuts active outside edit mode.", &at); cid == "" {
-		t.Fatal("expected non-empty comment ID")
-	}
-	artWithComment := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if !strings.Contains(artWithComment, "[Send Feedback]") {
-		t.Fatalf("expected [Send Feedback] primary action once a margin comment exists, got:\n%s", artWithComment)
-	}
-
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-	select {
-	case fb := <-submittedCh:
-		if !strings.Contains(fb, "implementation_plan.md") || !strings.Contains(fb, "Keep keyboard shortcuts active") {
-			t.Fatalf("unexpected submitted artifact feedback prompt:\n%s", fb)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for artifact comment feedback submission")
-	}
-}
-
-func TestToolTimingExcludesPendingQueueApprovalAndReplay(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	finishTool3 := make(chan struct{})
-	turnDone := make(chan struct{})
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				permReply := make(chan map[string]any, 1)
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					if method == "" && id != nil {
-						permReply <- msg
-						continue
-					}
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "timer-sess"}})
-					case "session/load":
-						// Replay historical tool call + completion back-to-back -> must NOT record fake 1ms `took`.
-						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-							"sessionId": "replay-sess",
-							"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "hist-1", "name": "run_command", "kind": "execute", "status": "pending", "title": "go build"},
-						}})
-						time.Sleep(5 * time.Millisecond)
-						send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-							"sessionId": "replay-sess",
-							"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "hist-1", "status": "completed"},
-						}})
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
-					case "session/prompt":
-						go func(reqID any) {
-							// Batch two `pending` tools at T=0; t1 takes 130ms, then t2 runs for 25ms.
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "timer-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "run_command", "kind": "execute", "status": "pending", "title": "cmd1"},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "timer-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "name": "run_command", "kind": "execute", "status": "pending", "title": "cmd2"},
-							}})
-							time.Sleep(130 * time.Millisecond)
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "timer-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"},
-							}})
-							time.Sleep(25 * time.Millisecond)
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "timer-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": "completed"},
-							}})
-
-							// Tool 3 requires user approval: waits in `ask`, then runs until finishTool3 closes.
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "timer-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t3", "name": "run_command", "kind": "execute", "status": "pending", "title": "cmd3"},
-							}})
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      "perm-t3",
-								"method":  "session/request_permission",
-								"params": map[string]any{
-									"sessionId": "timer-sess",
-									"toolCall":  map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t3", "name": "run_command", "kind": "execute", "status": "pending"},
-									"options":   []map[string]any{{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"}},
-								},
-							})
-							<-permReply
-							<-finishTool3
-							send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-								"sessionId": "timer-sess",
-								"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t3", "status": "completed"},
-							}})
-							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-							close(turnDone)
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	findToolProps := func(v tern.View, key string) map[string]any {
-		if v.Main == nil {
-			return nil
-		}
-		for _, turnNode := range v.Main.Node().Children {
-			for _, child := range turnNode.Node().Children {
-				n := child.Node()
-				if n.Kind == tern.KindTool && n.Props["key"] == key {
-					return n.Props
-				}
-			}
-		}
-		return nil
-	}
-
-	app.SubmitPrompt("run tools")
-
-	// Wait until t3 is waiting on permission in the Dock panel.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		if pr := findToolProps(v, "tc_t3"); pr != nil && strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Approval needed") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// Hold approval for 140ms to prove approval wait is NOT counted and `ask` has no running `age`.
-	time.Sleep(140 * time.Millisecond)
-	askProps := findToolProps(app.SnapshotView(), "tc_t3")
-	if askProps == nil || askProps["age"] != nil {
-		t.Fatalf("expected Asking tool to have nil age while waiting for user approval, got %#v", askProps)
-	}
-
-	// Verify t2 excluded t1's 130ms runtime!
-	t2Props := findToolProps(app.SnapshotView(), "tc_t2")
-	t2TookNum, ok := t2Props["took"].(json.Number)
-	if !ok {
-		t.Fatalf("expected numeric took on t2, got %#v", t2Props)
-	}
-	t2TookMs, _ := t2TookNum.Float64()
-	if t2TookMs >= 110 {
-		t.Fatalf("t2 took = %.0fms; expected < 110ms (must exclude t1's 130ms queue wait)", t2TookMs)
-	}
-
-	// Approve t3, verify live timer sends zero jitter `set age` ops across redraws, then complete after 35ms.
-	_ = app.HandleKey(tern.Key{Name: "y", Text: "y"})
-	rec := tern.NewReconciler("s1")
-	if _, err := rec.Diff(app.SnapshotView()); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(35 * time.Millisecond)
-	ops, err := rec.Diff(app.SnapshotView())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ops) != 0 {
-		b, _ := tern.Marshal(ops)
-		t.Fatalf("expected 0 redundant age-reset frame ops while tool runs, got: %s", string(b))
-	}
-
-	close(finishTool3)
-	<-turnDone
-	time.Sleep(20 * time.Millisecond)
-
-	t3Props := findToolProps(app.SnapshotView(), "tc_t3")
-	t3TookNum, ok := t3Props["took"].(json.Number)
-	if !ok {
-		t.Fatalf("expected numeric took on completed t3, got %#v", t3Props)
-	}
-	t3TookMs, _ := t3TookNum.Float64()
-	if t3TookMs >= 120 {
-		t.Fatalf("t3 took = %.0fms; expected < 120ms (must exclude 140ms approval wait)", t3TookMs)
-	}
-
-	// Finally verify `/resume` history replay does NOT stamp fake 1ms `took` onto replayed tools.
-	app.SubmitPrompt("/resume replay-sess")
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if pr := findToolProps(app.SnapshotView(), "tc_hist-1"); pr != nil {
-			if pr["took"] != nil {
-				t.Fatalf("expected replayed historical tool to have nil took, got %#v", pr["took"])
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for replayed session tool")
-}
-
-func TestSettingsJsonBeatsNewerStaleCatalogAndSlashNewRestoresDefaults(t *testing.T) {
-	fakeHome := t.TempDir()
-	ws := t.TempDir()
-	cfgDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// Native `agy` stores Carbon (High) and omits `"agentMode"` when set to Auto.
-	settingsPath := filepath.Join(cfgDir, "settings.json")
-	if err := os.WriteFile(settingsPath, []byte("{\n  \"model\": \"Gemini 4 Carbon (High)\"\n}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Set settings.json mtime in the past, then write a newer stale catalog cache
-	// claiming Neon (High) + Default mode to simulate background catalog flushes.
-	past := time.Now().Add(-10 * time.Minute)
-	_ = os.Chtimes(settingsPath, past, past)
-
-	staleCat := ui.SeedConfigCatalog()
-	staleCat.PreferredModel = "gemini-4-neon"
-	staleCat.PreferredEffort = "high"
-	staleCat.PreferredMode = "default"
-	staleCat.ApplyModelSelection("gemini-4-neon", "high")
-	ui.SaveCachedCatalogForHome(fakeHome, staleCat)
-
-	setCalls := make(chan [2]string, 8)
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd:     ws,
-		HomeDir: fakeHome,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				curOpts := ui.SeedConfigCatalog()
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/load":
-						curOpts = ui.SeedConfigCatalog()
-						curOpts.ApplyModelSelection("gemini-4-neon", "high")
-						for i := range curOpts.Options {
-							if curOpts.Options[i].ID == "mode" {
-								curOpts.Options[i].CurrentValue = "default"
-							}
-						}
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-							"configOptions": curOpts.Options,
-						}})
-					case "session/new":
-						curOpts = ui.SeedConfigCatalog()
-						curOpts.ApplyModelSelection("gemini-4-neon", "high")
-						for i := range curOpts.Options {
-							if curOpts.Options[i].ID == "mode" {
-								curOpts.Options[i].CurrentValue = "default"
-							}
-						}
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-							"sessionId":     "fresh-carbon-sess",
-							"configOptions": curOpts.Options,
-						}})
-					case "session/set_config_option":
-						cid, _ := params["configId"].(string)
-						val, _ := params["value"].(string)
-						setCalls <- [2]string{cid, val}
-						switch cid {
-						case "model":
-							curOpts.ApplyModelSelection(val, "high")
-						default:
-							for i := range curOpts.Options {
-								if curOpts.Options[i].ID == cid {
-									curOpts.Options[i].CurrentValue = val
-								}
-							}
-						}
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-							"configOptions": curOpts.Options,
-						}})
-					case "session/prompt":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	// 1. Fresh launch MUST show Carbon + high + Auto (never Neon or Default).
-	full0 := tern.Plain(app.SnapshotView(), 120)
-	if !strings.Contains(full0, "Carbon") || !strings.Contains(full0, "high") || !strings.Contains(full0, "Auto") || strings.Contains(full0, "Default") || strings.Contains(full0, "Neon") {
-		t.Fatalf("expected Carbon + high + Auto from settings.json despite newer catalog cache, got:\n%s", full0)
-	}
-
-	// 2. Resuming an old Neon session MUST also synchronize Carbon + high + Auto
-	//    onto the resumed session (never reverting back to Neon), and `/new` keeps it too!
-	app.SubmitPrompt("/resume old-neon-sess")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app.SessionID() == "old-neon-sess" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	dockResumed := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if !strings.Contains(dockResumed, "Carbon") || !strings.Contains(dockResumed, "high") || strings.Contains(dockResumed, "Neon") {
-		t.Fatalf("expected resumed session to stay on Carbon + high instead of reverting to Neon, got:\n%s", dockResumed)
-	}
-	for len(setCalls) > 0 {
-		<-setCalls
-	}
-
-	app.SubmitPrompt("/new")
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if app.SessionID() == "" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	fullAfterNew := tern.Plain(app.SnapshotView(), 120)
-	if !strings.Contains(fullAfterNew, "Carbon") || !strings.Contains(fullAfterNew, "high") || !strings.Contains(fullAfterNew, "Auto") || strings.Contains(fullAfterNew, "Default") || strings.Contains(fullAfterNew, "Neon") {
-		t.Fatalf("expected /new after /resume to restore Carbon + high + Auto defaults, got:\n%s", fullAfterNew)
-	}
-
-	app.SubmitPrompt("hello fresh session")
-	deadline = time.Now().Add(2 * time.Second)
-	sawCarbon := false
-	sawAuto := false
-	for time.Now().Before(deadline) && (!sawCarbon || !sawAuto) {
-		select {
-		case kv := <-setCalls:
-			if kv[0] == "model" && kv[1] == "gemini-4-carbon" {
-				sawCarbon = true
-			}
-			if kv[0] == "mode" && kv[1] == "auto" {
-				sawAuto = true
-			}
-		default:
-			time.Sleep(15 * time.Millisecond)
-		}
-	}
-	if !sawCarbon || !sawAuto {
-		t.Fatalf("expected new session to sync model=gemini-4-carbon (%v) and mode=auto (%v)", sawCarbon, sawAuto)
-	}
-}
-
-func TestDockElicitationCustomInputFocusAndZeroComposerLeak(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	elicReplyCh := make(chan map[string]any, 1)
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					if method == "" && id != nil {
-						elicReplyCh <- msg
-						continue
-					}
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "focus-sess"}})
-					case "session/prompt":
-						go func(reqID any) {
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      "elic-custom-1",
-								"method":  "elicitation/create",
-								"params": map[string]any{
-									"sessionId": "focus-sess",
-									"title":     "Grill-Me Interview",
-									"requestedSchema": map[string]any{
-										"type":     "object",
-										"required": []string{"q0"},
-										"properties": map[string]any{
-											"q0": map[string]any{
-												"title": "Where should panels render?",
-												"anyOf": []map[string]any{
-													{"const": "dock", "title": "(Recommended) Bottom Dock"},
-													{"type": "string"},
-												},
-											},
-										},
-									},
-								},
-							})
-							ans := <-elicReplyCh
-							elicReplyCh <- ans
-							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
-		t.Fatalf("initial focus = %q, want dock.wrap.composer.body.input", got)
-	}
-
-	app.SubmitPrompt("/grill-me")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Where should panels render?") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// Default question focus releases the composer (`""`) and removes `omp.editor` from Dock.
-	if got := app.FocusSyncForTest(); got != "" {
-		t.Fatalf("question choice focus = %q, want empty focus (composer released)", got)
-	}
-	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Ask Antigravity anything") {
-		t.Fatal("expected composer to be replaced while question panel is active")
-	}
-
-	// Press 'o' (or Down past choices) to enter custom answer input -> focus moves to `dock.wrap.elic.body.questions.q0.other`.
-	_ = app.HandleKey(tern.Key{Name: "o", Text: "o"})
-	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.questions.q0.other" {
-		t.Fatalf("custom input focus = %q, want dock.wrap.elic.body.questions.q0.other", got)
-	}
-
-	// Type custom Chinese + English text and edit with Left + insert; verify Up returns to choices, Down re-enters.
-	for _, r := range "替换输入框!" {
-		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
-	}
-	_ = app.HandleKey(tern.Key{Name: "left"})
-	_ = app.HandleKey(tern.Key{Name: "G", Text: "G"})
-	_ = app.HandleKey(tern.Key{Name: "up"})
-	if got := app.FocusSyncForTest(); got != "" {
-		t.Fatalf("after Up from custom input, focus = %q, want empty focus", got)
-	}
-	_ = app.HandleKey(tern.Key{Name: "down"})
-	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.questions.q0.other" {
-		t.Fatalf("after Down back into custom input, focus = %q, want dock.wrap.elic.body.questions.q0.other", got)
-	}
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-
-	select {
-	case reply := <-elicReplyCh:
-		res, _ := reply["result"].(map[string]any)
-		content, _ := res["content"].(map[string]any)
-		if res["action"] != "accept" || content["q0"] != "替换输入框G!" {
-			t.Fatalf("unexpected custom elicitation answer: %#v", reply)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for custom elicitation answer")
-	}
-
-	// Composer must be restored cleanly with zero leaked text and focus back on `dock.wrap.composer.body.input`!
-	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
-		t.Fatalf("restored focus = %q, want dock.wrap.composer.body.input", got)
-	}
-	restoredDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if strings.Contains(restoredDock, "替换输入框") {
-		t.Fatalf("custom answer text leaked into restored composer:\n%s", restoredDock)
-	}
-}
-
-func TestInlineDockUsagePickerNoLeakAndAutocompleteAnchor(t *testing.T) {
-	app := ui.NewApp(context.Background(), ui.Options{
-		Cwd:       t.TempDir(),
-		AgyBinary: "nonexistent-agy-for-fast-test",
-		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			return nil, os.ErrInvalid
-		},
-	})
-	defer app.Shutdown()
-
-	// 1. `/usage` opens as a centered Layer overlay while keeping Dock composer stationary, and closes cleanly on Esc.
-	app.SubmitPrompt("/usage")
-	vUsage := app.SnapshotView()
-	if vUsage.Layer == nil {
-		t.Fatal("expected /usage to render as a centered Layer overlay")
-	}
-	if !strings.Contains(tern.Plain(tern.View{Layer: vUsage.Layer}, 120), "Account Quota") {
-		t.Fatalf("expected Account Quota Layer overlay, got:\n%s", tern.Plain(tern.View{Layer: vUsage.Layer}, 120))
-	}
-	if got := app.FocusSyncForTest(); got != "" {
-		t.Fatalf("focus while /usage open = %q, want empty", got)
-	}
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-
-	// 2. `/model` picker focuses `layer.picker`, filters items, and never leaks into Composer.
-	app.OpenConfigPicker("model", "Select Model", "model", "Search models…")
-	if got := app.FocusSyncForTest(); got != "layer.picker" {
-		t.Fatalf("picker focus = %q, want layer.picker", got)
-	}
-	for _, r := range "sonnet" {
-		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
-	}
-	pickerLayer := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if !strings.Contains(pickerLayer, "Sonnet") || strings.Contains(pickerLayer, "Hydrogen") {
-		t.Fatalf("expected picker filter 'sonnet' to narrow model rows, got:\n%s", pickerLayer)
-	}
-	_ = app.HandleKey(tern.Key{Name: "escape"})
-	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
-		t.Fatalf("focus after closing picker = %q, want dock.wrap.composer.body.input", got)
-	}
-	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "sonnet") {
-		t.Fatal("picker search query leaked into bottom composer")
-	}
-
-	// 3. Typing `/gr` anchors autocomplete directly above `dock.wrap.composer` (not jumping `AtCaret`).
-	for _, r := range "/gr" {
-		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
-	}
-	compLayer := app.SnapshotView().Layer
-	if compLayer == nil || len(compLayer.Node().Children) == 0 {
-		t.Fatal("expected '/' autocomplete overlay in Layer")
-	}
-	ovProps := compLayer.Node().Children[0].Node().Props
-	anchorMap, _ := ovProps["anchor"].(map[string]any)
-	if anchorMap["node"] != "dock.wrap.composer" || anchorMap["side"] != "above" {
-		t.Fatalf("expected autocomplete anchored above dock.wrap.composer, got %#v", ovProps["anchor"])
-	}
-}
-
-func TestGrillMeLongOptionSplitAndNoPromptTruncation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	elicReplyCh := make(chan map[string]any, 1)
-	longPrompt := "当命令或文件修改完成后的推理空窗期（通常需要等待两到八秒让大模型消化长输出并生成下一跳动作），你更希望过渡态反馈以哪种方式呈现以消除卡死感？"
-	longRecommended := "(Recommended) 对话流末尾内联跟进：当工具刚结束、模型尚未吐出下一跳内容时，紧接在该工具卡片正下方展示轻量呼吸态指示，彻底消除底部输入框高度跳动"
-	longSecondary := "底部状态条全程常驻 —— 整轮运行期间固定保留输入框上方的状态行与累计总耗时"
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					if method == "" && id != nil {
-						elicReplyCh <- msg
-						continue
-					}
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "grill-long-sess"}})
-					case "session/prompt":
-						go func(reqID any) {
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "grill-long-sess",
-									"update": map[string]any{
-										"sessionUpdate": "tool_call",
-										"toolCallId":    "tc-ask-long",
-										"name":          "ask_question",
-										"status":        "in_progress",
-									},
-								},
-							})
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"id":      "elic-long-1",
-								"method":  "elicitation/create",
-								"params": map[string]any{
-									"sessionId":  "grill-long-sess",
-									"toolCallId": "tc-ask-long",
-									"title":      "Grill-Me Alignment",
-									"requestedSchema": map[string]any{
-										"type":     "object",
-										"required": []string{"q0"},
-										"properties": map[string]any{
-											"q0": map[string]any{
-												"title": longPrompt,
-												"oneOf": []map[string]any{
-													{"const": longRecommended, "title": longRecommended},
-													{"const": longSecondary, "title": longSecondary},
-												},
-											},
-										},
-									},
-								},
-							})
-							ans := <-elicReplyCh
-							elicReplyCh <- ans
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "grill-long-sess",
-									"update": map[string]any{
-										"sessionUpdate": "tool_call_update",
-										"toolCallId":    "tc-ask-long",
-										"status":        "completed",
-									},
-								},
-							})
-							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	app.SubmitPrompt("/grill-me")
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 200), "对话流末尾内联跟进") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// Verify native `ui.Questions` splits headline ("对话流末尾内联跟进") + full detail ("Recommended · 当工具刚结束...") without truncation!
-	var qProps map[string]any
-	var walkFindQuestions func(n tern.Node)
-	walkFindQuestions = func(n tern.Node) {
-		if n.Kind == tern.KindQuestions {
-			qProps = n.Props
-			return
-		}
-		for _, ch := range n.Children {
-			walkFindQuestions(ch.Node())
-		}
-	}
-	walkFindQuestions(app.SnapshotView().Dock.Node())
-	if qProps == nil {
-		t.Fatal("expected native KindQuestions node in Dock")
-	}
-	qPropsJSON, err := json.Marshal(qProps)
-	if err != nil {
-		t.Fatalf("marshal questions props: %v", err)
-	}
-	dockJSONStr := string(qPropsJSON)
-	for _, want := range []string{
-		`"label":"对话流末尾内联跟进"`,
-		`彻底消除底部输入框高度跳动`,
-		`"label":"底部状态条全程常驻"`,
-		`整轮运行期间固定保留输入框上方的状态行与累计总耗时`,
-	} {
-		if !strings.Contains(dockJSONStr, want) {
-			t.Fatalf("expected native ui.Questions props JSON to contain %s without truncation, got:\n%s", want, dockJSONStr)
-		}
-	}
-
-	// Recommended option is pre-selected even when split with detail; press Enter to confirm!
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-	select {
-	case reply := <-elicReplyCh:
-		res, _ := reply["result"].(map[string]any)
-		content, _ := res["content"].(map[string]any)
-		if res["action"] != "accept" || content["q0"] != longRecommended {
-			t.Fatalf("expected full un-truncated recommended const value returned, got %#v", reply)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for long-option elicitation reply")
-	}
-
-	// Verify archived transcript summary card preserves the full >70-rune prompt without 56-char ellipsis!
-	deadline = time.Now().Add(2 * time.Second)
-	sawFullArchived := false
-	for time.Now().Before(deadline) {
-		mainPlain := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 240)
-		if strings.Contains(mainPlain, "以消除卡死感？") && strings.Contains(mainPlain, "对话流末尾内联跟进") {
-			sawFullArchived = true
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sawFullArchived {
-		t.Fatalf("expected archived question summary to preserve full prompt without truncation, got:\n%s", tern.Plain(tern.View{Main: app.SnapshotView().Main}, 240))
-	}
-}
-
-func TestPostToolInlineFollowupWorkingAndCollapsedToggle(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	toolDoneGate := make(chan struct{})
-	resumeTurnGate := make(chan struct{})
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "gap-sess"}})
-					case "session/prompt":
-						go func(reqID any) {
-							var lines []string
-							for i := 1; i <= 12; i++ {
-								lines = append(lines, "line-"+string(rune('A'+i-1)))
-							}
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "gap-sess",
-									"update": map[string]any{
-										"sessionUpdate": "tool_call",
-										"toolCallId":    "cmd-1",
-										"name":          "run_command",
-										"kind":          "execute",
-										"title":         "Run suite",
-										"status":        "completed",
-										"args":          map[string]any{"CommandLine": "go test ./internal/acp/... -count=1 -race -v -run TestUnifiedDiff"},
-										"rawOutput":     map[string]any{"output": strings.Join(lines, "\n"), "exit_code": 0},
-									},
-								},
-							})
-							close(toolDoneGate)
-							<-resumeTurnGate
-							send(map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "gap-sess",
-									"update": map[string]any{
-										"sessionUpdate": "agent_message_chunk",
-										"content":       map[string]any{"type": "text", "text": "All tests passed cleanly."},
-									},
-								},
-							})
-							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(id)
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	app.SubmitPrompt("run tests")
-	<-toolDoneGate
-
-	// 1. During the post-command LLM TTFT gap, Main renders `tagy.inline.working` ("Thinking…")
-	// directly below the completed single-line collapsed tool card!
-	deadline := time.Now().Add(2 * time.Second)
-	var toolNode tern.Node
-	foundInlineWorking := false
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		for _, mk := range v.Main.Node().Children {
-			for _, rk := range mk.Node().Children {
-				n := rk.Node()
-				if n.Kind == tern.KindTool {
-					toolNode = n
-				}
-				if n.Props["role"] == "tagy.inline.working" {
-					foundInlineWorking = true
-				}
-			}
-		}
-		if foundInlineWorking && toolNode.Kind == tern.KindTool {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !foundInlineWorking {
-		t.Fatalf("expected inline post-tool Thinking indicator during LLM gap, got:\n%s", tern.Plain(app.SnapshotView(), 140))
-	}
-	if collapsed, _ := toolNode.Props["collapsed"].(bool); !collapsed {
-		t.Fatalf("expected completed command card to collapse cleanly to single line, got props: %#v", toolNode.Props)
-	}
-	if toolNode.Props["preview"] != nil {
-		t.Fatalf("expected completed collapsed command card to have nil outer preview tail, got %#v", toolNode.Props["preview"])
-	}
-
-	// 2. Simulate user clicking to expand (`Collapsed: false`) and then collapse (`Collapsed: true`) via `OnToggle`!
-	if toolNode.Handlers.OnToggle == nil {
-		t.Fatal("expected OnToggle handler on tool card")
-	}
-	toolNode.Handlers.OnToggle(&tern.Toggle{Collapsed: false})
-	expandedView := app.SnapshotView()
-	expandedPlain := tern.Plain(tern.View{Main: expandedView.Main}, 140)
-	if !strings.Contains(expandedPlain, "line-A") || !strings.Contains(expandedPlain, "line-L") {
-		t.Fatalf("expected expanded command card to show full unclamped 12-line output (no 8-line cap), got:\n%s", expandedPlain)
-	}
-	toolNode.Handlers.OnToggle(&tern.Toggle{Collapsed: true})
-	var recollapsed bool
-	for _, mk := range app.SnapshotView().Main.Node().Children {
-		for _, rk := range mk.Node().Children {
-			if rk.Node().Kind == tern.KindTool {
-				recollapsed, _ = rk.Node().Props["collapsed"].(bool)
-			}
-		}
-	}
-	if !recollapsed {
-		t.Fatal("expected Toggle{Collapsed: true} to cleanly re-collapse tool card")
-	}
-
-	// 3. Once the next chunk arrives and turn finishes, inline working indicator disappears seamlessly.
-	close(resumeTurnGate)
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(tern.Plain(tern.View{Main: app.SnapshotView().Main}, 140), "All tests passed cleanly.") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	for _, mk := range app.SnapshotView().Main.Node().Children {
-		for _, rk := range mk.Node().Children {
-			if rk.Node().Props["role"] == "tagy.inline.working" {
-				t.Fatal("expected inline working indicator to be removed once message arrives")
-			}
-		}
-	}
-}
-
-func TestBangCommandAutoContinuesQueuedPrompt(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	dequeuedPromptCh := make(chan string, 1)
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: t.TempDir(),
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
-					case "session/new":
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "bang-q-sess"}})
-					case "session/prompt":
-						blocks, _ := params["prompt"].([]any)
-						if len(blocks) > 0 {
-							b0, _ := blocks[0].(map[string]any)
-							txt, _ := b0["text"].(string)
-							dequeuedPromptCh <- txt
-						}
-						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-					}
-				}
-			}()
-			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
-		},
-	})
-	defer app.Shutdown()
-
-	// Start a local `!` shell command and immediately queue a follow-up LLM prompt while running.
-	app.SubmitPrompt("!echo bang-stream-check")
-	app.SubmitPrompt("follow-up after bang")
-
-	select {
-	case got := <-dequeuedPromptCh:
-		if got != "follow-up after bang" {
-			t.Fatalf("dequeued prompt = %q, want follow-up after bang", got)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("timed out waiting for queued prompt to auto-run after !<cmd> finished")
-	}
-}
-
-func TestResumePickerMountsDirectlyInLayerFromWelcome(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	workspace := t.TempDir()
-	listGate := make(chan struct{})
-	loadedSessionCh := make(chan string, 1)
-
-	app := ui.NewApp(ctx, ui.Options{
-		Cwd: workspace,
-		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
-			clientInR, serverOutW := io.Pipe()
-			serverInR, clientOutW := io.Pipe()
-			go func() {
-				defer serverOutW.Close()
-				rd := bufio.NewReader(serverInR)
-				send := func(v any) {
-					b, _ := json.Marshal(v)
-					_, _ = serverOutW.Write(append(b, '\n'))
-				}
-				for {
-					line, err := rd.ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var msg map[string]any
-					_ = json.Unmarshal(line, &msg)
-					method, _ := msg["method"].(string)
-					id := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch method {
-					case "initialize":
-						send(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      id,
-							"result": map[string]any{
-								"protocolVersion": 1,
-								"agentInfo":       map[string]any{"name": "agy", "version": "2.1.0"},
 							},
 						})
 					case "session/list":
-						<-listGate
 						send(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      id,
 							"result": map[string]any{
 								"sessions": []map[string]any{
-									{
-										"sessionId": "prev-conv-1",
-										"title":     "Fix UI/UX modals and Windows spawn isolation",
-										"cwd":       workspace,
-										"updatedAt": "2026-12-07T06:40:00Z",
-									},
+									{"sessionId": "saved-alpha", "title": "Alpha Refactor", "cwd": ws, "updatedAt": "2026-12-07T08:00:00Z"},
+									{"sessionId": "saved-beta", "title": "Beta Bugfix", "cwd": ws, "updatedAt": "2026-12-06T08:00:00Z"},
 								},
 							},
 						})
-					case "session/load":
-						sid, _ := params["sessionId"].(string)
-						loadedSessionCh <- sid
+					case "session/set_config_option":
+						val, _ := params["value"].(string)
 						send(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      id,
-							"result":  map[string]any{"sessionId": sid},
+							"result": map[string]any{
+								"configOptions": []map[string]any{
+									{
+										"id":           "model",
+										"name":         "Model",
+										"category":     "model",
+										"type":         "select",
+										"currentValue": val,
+										"options": []map[string]any{
+											{"value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro"},
+											{"value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
+										},
+									},
+								},
+							},
 						})
 					}
 				}
@@ -3319,67 +1261,1597 @@ func TestResumePickerMountsDirectlyInLayerFromWelcome(t *testing.T) {
 			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
 		},
 	})
-	defer app.Shutdown()
 
-	// 1. Trigger `/resume` from a fresh Welcome screen (`len(turns) == 0`).
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "initial session warmup", func() bool {
+		return app.SessionID() == "sess-init"
+	})
+
+	// 1. Open `/model` picker and verify it is mounted directly at Layer root (NOT wrapped in ui.Overlay).
+	app.SubmitPrompt("/model")
+	waitUntil(t, 2*time.Second, "layer.picker open for /model", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return len(wv.Layer) > 0 && wv.Layer[0].ID == "layer.picker" && wv.Layer[0].K == tern.KindPicker
+	})
+	wvModel := inspectView(t, app.SnapshotView())
+	if len(findWireNodesByKind(wvModel.Layer, tern.KindOverlay)) != 0 {
+		t.Fatalf("ui.Picker must never be wrapped inside ui.Overlay, got Layer: %+v", wvModel.Layer)
+	}
+	if app.FocusSyncForTest() != "layer.picker" {
+		t.Fatalf("expected focus on layer.picker, got %q", app.FocusSyncForTest())
+	}
+
+	// Type filter query "sonnet" via keys: must filter Picker and never leak into composer.
+	for _, r := range "sonnet" {
+		if err := app.HandleKey(tern.Key{Name: string(r), Text: string(r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wvFiltered := inspectView(t, app.SnapshotView())
+	ed := findWireNodeByID(wvFiltered.Dock, "dock.wrap.composer.body.input")
+	if ed == nil || (ed.P["text"] != nil && ed.P["text"] != "") {
+		t.Fatalf("picker typing leaked into composer editor: %+v", ed)
+	}
+
+	// Confirm with Enter -> Picker closes and TSP focus immediately returns to composer editor!
+	focusIdxBeforeClose := len(harness.focusHistory())
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "focus returned to composer after /model pick", func() bool {
+		return app.FocusSyncForTest() == "dock.wrap.composer.body.input" &&
+			harness.focusCountSince(focusIdxBeforeClose, "dock.wrap.composer.body.input") > 0
+	})
+
+	// 2. Open `/resume` picker, then test native `activate` event to load "saved-beta" and return focus.
 	app.SubmitPrompt("/resume")
-
-	deadline := time.Now().Add(2 * time.Second)
-	var loadingNode tern.Node
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		if v.Layer != nil && len(v.Layer.Node().Children) > 0 {
-			loadingNode = v.Layer.Node().Children[0].Node()
-			break
+	waitUntil(t, 2*time.Second, "resume picker populated and rendered", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		pk := findWireNodeByID(wv.Layer, "layer.picker")
+		if pk == nil || !harness.hasRenderedNode("layer.picker") {
+			return false
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if loadingNode.Kind != tern.KindPicker {
-		t.Fatalf("expected ui.Picker mounted directly at Layer root (not wrapped in ui.Overlay), got kind=%q", loadingNode.Kind)
-	}
-	if loadingNode.Props["state"] != "loading" || loadingNode.Props["size"] != "lg" || loadingNode.Props["preview"] != "none" {
-		t.Fatalf("unexpected loading picker props: state=%v size=%v preview=%v", loadingNode.Props["state"], loadingNode.Props["size"], loadingNode.Props["preview"])
-	}
-	// Pressing Enter while still loading must not prematurely dismiss the picker.
-	_ = app.HandleKey(tern.Key{Name: "enter"})
-	if app.SnapshotView().Layer == nil {
-		t.Fatal("Enter during loading should not close the resume picker")
-	}
-
-	// 2. Unblock `session/list` and verify ready picker state + preview + card details.
-	close(listGate)
-	deadline = time.Now().Add(2 * time.Second)
-	var readyNode tern.Node
-	for time.Now().Before(deadline) {
-		v := app.SnapshotView()
-		if v.Layer != nil && len(v.Layer.Node().Children) > 0 {
-			n := v.Layer.Node().Children[0].Node()
-			if n.Props["state"] == "ready" {
-				readyNode = n
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if readyNode.Kind != tern.KindPicker {
-		t.Fatalf("expected ready root kind=%q, got %q", tern.KindPicker, readyNode.Kind)
-	}
-	if readyNode.Props["layout"] != "cards" || readyNode.Props["preview"] != "side" {
-		t.Fatalf("expected cards layout with side preview, got layout=%v preview=%v", readyNode.Props["layout"], readyNode.Props["preview"])
-	}
-	layerPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 140)
-	if !strings.Contains(layerPlain, "Fix UI/UX modals and Windows spawn isolation") {
-		t.Fatalf("expected session title in resume picker, got:\n%s", layerPlain)
-	}
-
-	// 3. Pressing Enter loads the selected previous session cleanly.
-	_ = app.HandleKey(tern.Key{Name: "enter"})
+		items, _ := pk.P["items"].([]any)
+		return len(items) == 2
+	})
+	focusIdxBeforeResume := len(harness.focusHistory())
+	harness.sendEvent(map[string]any{
+		"ev":   "activate",
+		"id":   "layer.picker",
+		"item": "saved-beta",
+	})
 	select {
-	case sid := <-loadedSessionCh:
-		if sid != "prev-conv-1" {
-			t.Fatalf("loaded session = %q, want prev-conv-1", sid)
+	case loaded := <-loadedSessionCh:
+		if loaded != "saved-beta" {
+			t.Fatalf("loaded session = %q, want saved-beta", loaded)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Enter to load selected session")
+		t.Fatal("timed out waiting for session/load saved-beta")
+	}
+	waitUntil(t, 2*time.Second, "focus returned to composer after /resume activate", func() bool {
+		return app.FocusSyncForTest() == "dock.wrap.composer.body.input" &&
+			harness.focusCountSince(focusIdxBeforeResume, "dock.wrap.composer.body.input") > 0
+	})
+}
+
+// TestNativeTranscriptStreamComponentsAndInPlaceToolAsk verifies native stream
+// components (`ui.Trace`, `ui.Tool` + `ui.Diff`, `ui.Agent`, `ui.Checklist`) and
+// in-place `ToolAsk` permission handling (`Status: "ask"`, zero duplicate Dock
+// permission bar, card `action` + keyboard `y`/`a`/`n`, and immediate focus return).
+func TestNativeTranscriptStreamComponentsAndInPlaceToolAsk(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+	targetFile := filepath.Join(ws, "hello.go")
+	if err := os.WriteFile(targetFile, []byte("package main\n\nfunc main() {\n\tprintln(\"old\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	permOutcomeCh := make(chan map[string]any, 2)
+	releaseTurn := make(chan struct{})
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						res, _ := msg["result"].(map[string]any)
+						permOutcomeCh <- res
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "2.1.0"}},
+						})
+					case "session/new":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": "stream-sess"},
+						})
+					case "session/prompt":
+						go func(reqID any) {
+							emitUpdate := func(upd map[string]any) {
+								send(map[string]any{
+									"jsonrpc": "2.0",
+									"method":  "session/update",
+									"params": map[string]any{
+										"sessionId": "stream-sess",
+										"update":    upd,
+									},
+								})
+							}
+
+							// 1. Live plan update -> native `ui.Checklist`.
+							emitUpdate(map[string]any{
+								"sessionUpdate": "plan",
+								"entries": []map[string]any{
+									{"content": "Inspect workspace", "status": "completed"},
+									{"content": "Patch hello.go", "status": "in_progress"},
+								},
+							})
+
+							// 2. Consecutive thought + read-only tool -> grouped `ui.Trace` (`TraceSummary`).
+							emitUpdate(map[string]any{
+								"sessionUpdate": "agent_thought_chunk",
+								"content":       map[string]any{"type": "text", "text": "Checking hello.go before patching."},
+							})
+							emitUpdate(map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc_read",
+								"name":          "read_file",
+								"kind":          "read",
+								"status":        "completed",
+								"rawInput":      map[string]any{"Path": targetFile},
+							})
+
+							// 3. Subagent call (`swarm` add) -> native `ui.Agent`.
+							emitUpdate(map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc_swarm",
+								"name":          "swarm",
+								"status":        "completed",
+								"rawInput": map[string]any{
+									"action":    "add",
+									"name":      "verifier",
+									"model":     "Claude Sonnet 4.6",
+									"workspace": "inherit",
+									"brief":     "Verify clean native UI build",
+								},
+							})
+
+							// 4. Edit tool with unified/structured diff -> native `ui.Tool` + `ui.Diff`.
+							emitUpdate(map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc_edit",
+								"name":          "edit_file",
+								"kind":          "edit",
+								"status":        "completed",
+								"locations":     []map[string]any{{"path": targetFile, "line": 4}},
+								"content": []map[string]any{
+									{
+										"type":    "diff",
+										"path":    targetFile,
+										"oldText": "\tprintln(\"old\")",
+										"newText": "\tprintln(\"new\")",
+									},
+								},
+							})
+
+							// 5. Permission request #1 -> in-place `ToolAsk` approved via native `"always"` action.
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "perm-1",
+								"method":  "session/request_permission",
+								"params": map[string]any{
+									"sessionId": "stream-sess",
+									"toolCall": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "tc_cmd_1",
+										"name":          "run_command",
+										"kind":          "execute",
+										"status":        "pending",
+										"title":         "go test ./...",
+										"rawInput":      map[string]any{"CommandLine": "go test ./..."},
+									},
+									"options": []map[string]any{
+										{"optionId": "opt_once", "name": "Allow", "kind": "allow_once"},
+										{"optionId": "opt_always", "name": "Always Allow", "kind": "allow_always"},
+										{"optionId": "opt_deny", "name": "Deny", "kind": "reject_once"},
+									},
+								},
+							})
+							<-permOutcomeCh
+							emitUpdate(map[string]any{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc_cmd_1",
+								"status":        "completed",
+								"rawOutput":     "PASS\n",
+							})
+
+							// 6. Permission request #2 -> approved via keyboard `'y'`.
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "perm-2",
+								"method":  "session/request_permission",
+								"params": map[string]any{
+									"sessionId": "stream-sess",
+									"toolCall": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "tc_cmd_2",
+										"name":          "run_command",
+										"kind":          "execute",
+										"status":        "pending",
+										"title":         "go vet ./...",
+										"rawInput":      map[string]any{"CommandLine": "go vet ./..."},
+									},
+									"options": []map[string]any{
+										{"optionId": "opt_once", "name": "Allow", "kind": "allow_once"},
+										{"optionId": "opt_deny", "name": "Deny", "kind": "reject_once"},
+									},
+								},
+							})
+							<-permOutcomeCh
+							emitUpdate(map[string]any{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc_cmd_2",
+								"status":        "completed",
+							})
+
+							// Pause while all tools are settled so inline post-tool Thinking… indicator renders.
+							<-releaseTurn
+
+							emitUpdate(map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": "All checks green."},
+							})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      reqID,
+								"result": map[string]any{
+									"stopReason": "end_turn",
+									"usage":      map[string]any{"inputTokens": 1200, "outputTokens": 300, "totalTokens": 1500},
+								},
+							})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "session ready", func() bool {
+		return app.SessionID() == "stream-sess"
+	})
+
+	app.SubmitPrompt("run verification pipeline")
+
+	// Wait for permission #1 (`tc_cmd_1`) to enter `status: "ask"` on the transcript `ui.Tool`.
+	var askToolID string
+	waitUntil(t, 2*time.Second, "in-place ToolAsk on tc_cmd_1 rendered", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		for _, tl := range findWireNodesByKind(wv.Main, tern.KindTool) {
+			if tl.P["status"] == "ask" && tl.P["ask"] != nil && harness.hasRenderedNode(tl.ID) {
+				askToolID = tl.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	wvPerm := inspectView(t, app.SnapshotView())
+	// Verify native stream components in Main & Dock:
+	if len(findWireNodesByKind(wvPerm.Main, tern.KindTrace)) == 0 {
+		t.Fatal("expected native ui.Trace for thought + exploration steps")
+	}
+	if len(findWireNodesByKind(wvPerm.Main, tern.KindAgent)) == 0 {
+		t.Fatal("expected native ui.Agent for swarm/subagent tool call")
+	}
+	if len(findWireNodesByKind(wvPerm.Main, tern.KindDiff)) == 0 {
+		t.Fatal("expected native ui.Diff inside edit_file ui.Tool")
+	}
+	if len(findWireNodesByKind(wvPerm.Dock, tern.KindChecklist)) == 0 {
+		t.Fatal("expected native ui.Checklist in Dock for live UpdatePlan")
+	}
+	// Verify NO duplicate permission card/bar exists anywhere in Dock or Layer!
+	if wvPerm.Layer != nil {
+		t.Fatalf("expected nil Layer during in-place ToolAsk, got %+v", wvPerm.Layer)
+	}
+	for _, child := range wvPerm.Dock[0].C {
+		tail := wireKeyOrTail(child)
+		if tail != "activity" && tail != "plan_row" && tail != "composer" {
+			t.Fatalf("unexpected duplicate Dock node during ToolAsk: id=%s kind=%s", child.ID, child.K)
+		}
+	}
+	// Verify running composer stop control is KindText (`omp.composer.stop`), matching real `omp`!
+	stopNode := findWireNodeByID(wvPerm.Dock, "dock.wrap.composer.bar.stop")
+	if stopNode == nil || stopNode.K != tern.KindText || stopNode.P["role"] != "omp.composer.stop" || stopNode.P["tone"] != "error" {
+		t.Fatalf("omp.composer.stop must be KindText with tone=error (matching real omp), got %+v", stopNode)
+	}
+
+	// Approve permission #1 via native `ToolAsk` `"always"` action event and verify focus return.
+	focusIdx1 := len(harness.focusHistory())
+	harness.sendEvent(map[string]any{
+		"ev":  "action",
+		"id":  askToolID,
+		"act": "always",
+	})
+	waitUntil(t, 2*time.Second, "focus returned after ToolAsk action", func() bool {
+		return harness.focusCountSince(focusIdx1, "dock.wrap.composer.body.input") > 0
+	})
+
+	// Wait for permission #2 (`tc_cmd_2`) and approve via keyboard `'y'`.
+	waitUntil(t, 2*time.Second, "in-place ToolAsk on tc_cmd_2", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		for _, tl := range findWireNodesByKind(wv.Main, tern.KindTool) {
+			if strings.HasSuffix(tl.ID, "tc_tc_cmd_2") && tl.P["status"] == "ask" {
+				return true
+			}
+		}
+		return false
+	})
+	focusIdx2 := len(harness.focusHistory())
+	if err := app.HandleKey(tern.Key{Name: "y", Text: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "focus returned after keyboard 'y' approval", func() bool {
+		return harness.focusCountSince(focusIdx2, "dock.wrap.composer.body.input") > 0
+	})
+
+	// While waiting for the post-tool assistant reply, verify inline followup working row appears,
+	// and verify `Ctrl+O` toggles trace expansion cleanly.
+	waitUntil(t, 2*time.Second, "post-tool inline working indicator", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return len(wv.Main) > 0 && findWireNodeByID(wv.Main, wv.Main[len(wv.Main)-1].ID+".inline_working") != nil
+	})
+	if err := app.HandleKey(tern.Key{Name: "o", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	wvExpanded := inspectView(t, app.SnapshotView())
+	traces := findWireNodesByKind(wvExpanded.Main, tern.KindTrace)
+	if len(traces) == 0 || traces[0].P["open"] != true {
+		t.Fatalf("expected Ctrl+O to expand ui.Trace, got %+v", traces)
+	}
+
+	close(releaseTurn)
+	waitUntil(t, 2*time.Second, "final assistant message", func() bool {
+		return strings.Contains(tern.Plain(app.SnapshotView(), 100), "All checks green.")
+	})
+}
+
+// wireKeyOrTail extracts the trailing segment after the last '.' of a WireNode ID.
+func wireKeyOrTail(w tern.WireNode) string {
+	if idx := strings.LastIndexByte(w.ID, '.'); idx >= 0 {
+		return w.ID[idx+1:]
+	}
+	return w.ID
+}
+
+// TestUnwrappedDockQuestionsElicitationAndFocusReturn verifies that structured
+// interviews (`elicitation/create` / `ask_question`) mount native `ui.Questions`
+// directly in `Dock` (`dock.wrap.questions`, NOT wrapped in `ui.Card`), support
+// `<id>.other` custom inputs, split long headlines cleanly, record Q&A summary pairs,
+// handle plain-text elicitations (`dock.wrap.elic_prompt.ans`), and immediately
+// restore focus to `dock.wrap.composer.body.input` on finish or cancel.
+func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	elicReplyCh := make(chan map[string]any, 2)
+	elic1Ack := make(chan struct{})
+	elic2Ack := make(chan struct{})
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						res, _ := msg["result"].(map[string]any)
+						elicReplyCh <- res
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "2.1.0"}},
+						})
+					case "session/new":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": "elic-sess"},
+						})
+					case "session/prompt":
+						go func(reqID any) {
+							// Emit `ask_question` tool call followed by 2-step `elicitation/create`.
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "elic-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "tc_ask_1",
+										"name":          "ask_question",
+										"status":        "in_progress",
+										"rawInput": map[string]any{
+											"questions": []map[string]any{
+												{"question": "Which architecture?"},
+												{"question": "Any custom constraint?"},
+											},
+										},
+									},
+								},
+							})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "elic-1",
+								"method":  "elicitation/create",
+								"params": map[string]any{
+									"sessionId":  "elic-sess",
+									"toolCallId": "tc_ask_1",
+									"mode":       "form",
+									"message":    "Align on design choices",
+									"requestedSchema": map[string]any{
+										"type":     "object",
+										"required": []string{"q0"},
+										"properties": map[string]any{
+											"q0": map[string]any{
+												"type":  "string",
+												"title": "Which architecture?",
+												"oneOf": []map[string]any{
+													{"const": "native", "title": "(Recommended) Native Tern SDK: Zero modal bloat and full omp harmony"},
+													{"const": "legacy", "title": "Legacy Custom Cards: Keep duplicated state"},
+												},
+											},
+											"q1": map[string]any{
+												"type":  "string",
+												"title": "Any custom constraint?",
+												"anyOf": []map[string]any{
+													{"const": "strict-race", "title": "Pass -race"},
+													{"type": "string"},
+												},
+											},
+										},
+									},
+								},
+							})
+							<-elic1Ack
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "elic-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call_update",
+										"toolCallId":    "tc_ask_1",
+										"status":        "completed",
+									},
+								},
+							})
+
+							// Second elicitation: non-choice plain text prompt row -> cancel with Esc.
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "elic-2",
+								"method":  "elicitation/create",
+								"params": map[string]any{
+									"sessionId": "elic-sess",
+									"mode":      "form",
+									"message":   "Enter optional API endpoint",
+									"requestedSchema": map[string]any{
+										"type": "object",
+										"properties": map[string]any{
+											"endpoint": map[string]any{"type": "string", "title": "Endpoint"},
+										},
+									},
+								},
+							})
+							<-elic2Ack
+
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      reqID,
+								"result":  map[string]any{"stopReason": "end_turn"},
+							})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "elic-sess ready", func() bool {
+		return app.SessionID() == "elic-sess"
+	})
+
+	app.SubmitPrompt("/grill-me architecture")
+
+	// 1. Verify native `ui.Questions` is mounted directly under `dock.wrap` (`dock.wrap.questions`)
+	// above `dock.wrap.composer` WITHOUT being wrapped in any `ui.Card`!
+	waitUntil(t, 2*time.Second, "unwrapped dock.wrap.questions mounted and rendered", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return findWireNodeByID(wv.Dock, "dock.wrap.questions") != nil &&
+			harness.hasRenderedNode("dock.wrap.questions") &&
+			harness.hasRenderedNode("dock.wrap.questions.q1.other")
+	})
+	wvQ := inspectView(t, app.SnapshotView())
+	wrap := wvQ.Dock[0]
+	qNode := findWireNodeByID(wrap.C, "dock.wrap.questions")
+	if qNode == nil || qNode.K != tern.KindQuestions || qNode.P["variant"] != "steps" {
+		t.Fatalf("expected unwrapped KindQuestions (steps) at dock.wrap.questions, got %+v", qNode)
+	}
+	// Verify direct parent is `dock.wrap` (zero `ui.Card` wrapper around `ui.Questions`).
+	foundDirectUnderWrap := false
+	for _, child := range wrap.C {
+		if child.ID == "dock.wrap.questions" {
+			foundDirectUnderWrap = true
+		}
+	}
+	if !foundDirectUnderWrap {
+		t.Fatalf("ui.Questions must be a direct child of dock.wrap without Card chrome, got wrap children: %+v", wrap.C)
+	}
+
+	// Verify long `(Recommended) Headline: Detail` was split cleanly without truncation.
+	itemsProp, _ := qNode.P["items"].([]any)
+	q0Map, _ := itemsProp[0].(map[string]any)
+	q0Choices, _ := q0Map["choices"].([]any)
+	c0Map, _ := q0Choices[0].(map[string]any)
+	if c0Map["label"] != "Native Tern SDK" || !strings.Contains(c0Map["detail"].(string), "Zero modal bloat and full omp harmony") {
+		t.Fatalf("expected clean headline/detail split, got label=%v detail=%v", c0Map["label"], c0Map["detail"])
+	}
+
+	// Verify `<id>.other` child `ui.Input` exists (`dock.wrap.questions.q1.other`).
+	if otherIn := findWireNodeByID(qNode.C, "dock.wrap.questions.q1.other"); otherIn == nil || otherIn.K != tern.KindInput {
+		t.Fatalf("expected dock.wrap.questions.q1.other Input child, got %+v", qNode.C)
+	}
+
+	// Advance step 0 (which pre-selected Recommended "native") via native `"next"` action,
+	// type a custom write-in answer into `dock.wrap.questions.q1.other`, and submit!
+	harness.sendEvent(map[string]any{
+		"ev":  "action",
+		"id":  "dock.wrap.questions",
+		"act": "next",
+	})
+	waitUntil(t, 2*time.Second, "step 1 active", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		qn := findWireNodeByID(wv.Dock, "dock.wrap.questions")
+		return qn != nil && qn.P["step"] == float64(1)
+	})
+
+	harness.sendEvent(map[string]any{
+		"ev":     "edit",
+		"id":     "dock.wrap.questions.q1.other",
+		"from":   0,
+		"to":     0,
+		"text":   "zero !important hacks",
+		"cursor": 21,
+		"len":    0,
+	})
+	waitUntil(t, 2*time.Second, "q1.other focus target", func() bool {
+		return app.FocusSyncForTest() == "dock.wrap.questions.q1.other"
+	})
+
+	focusBeforeSubmit := len(harness.focusHistory())
+	harness.sendEvent(map[string]any{
+		"ev":  "action",
+		"id":  "dock.wrap.questions",
+		"act": "submit",
+	})
+
+	var firstReply map[string]any
+	select {
+	case firstReply = <-elicReplyCh:
+		close(elic1Ack)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for elicitation #1 accept payload")
+	}
+	if firstReply["action"] != "accept" {
+		t.Fatalf("expected action=accept, got %+v", firstReply)
+	}
+	contentMap, _ := firstReply["content"].(map[string]any)
+	if contentMap["q0"] != "native" || contentMap["q1"] != "zero !important hacks" {
+		t.Fatalf("unexpected elicitation answers: %+v", contentMap)
+	}
+
+	// Wait for elicitation #2 (non-choice plain text prompt row `dock.wrap.elic_prompt.ans`),
+	// then press `Escape` to decline and verify immediate focus return to main composer editor!
+	waitUntil(t, 2*time.Second, "plain text elicitation prompt focused", func() bool {
+		return app.FocusSyncForTest() == "dock.wrap.elic_prompt.ans"
+	})
+	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case secondReply := <-elicReplyCh:
+		close(elic2Ack)
+		if secondReply["action"] != "decline" {
+			t.Fatalf("expected action=decline on Escape, got %+v", secondReply)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for elicitation #2 decline")
+	}
+
+	waitUntil(t, 2*time.Second, "strict focus return to composer editor after elicitation", func() bool {
+		return app.FocusSyncForTest() == "dock.wrap.composer.body.input" &&
+			harness.focusCountSince(focusBeforeSubmit, "dock.wrap.composer.body.input") > 0
+	})
+
+	// Transcript `ask_question` summary should display both answered questions cleanly.
+	plainTranscript := tern.Plain(app.SnapshotView(), 120)
+	if !strings.Contains(plainTranscript, "Native Tern SDK") || !strings.Contains(plainTranscript, "zero !important hacks") {
+		t.Fatalf("expected transcript Q&A summary to include answers, got:\n%s", plainTranscript)
+	}
+}
+
+// TestClipboardPasteImageThumbnailsAnnotateAndBangShell verifies:
+//  1. `Ctrl+V` pasting plain text, workspace `@file` paths, and PNG screenshots.
+//  2. Composer 68x68 thumbnail (`Session.Blob` upload), `annotate` in-place update,
+//     `Backspace` removal when composer is empty, and ACP `image` prompt blocks.
+//  3. Local `!<cmd>` workspace shell execution with `ui.Tool` output card, cancellation,
+//     and queued prompt continuation.
+func TestClipboardPasteImageThumbnailsAnnotateAndBangShell(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+	docPath := filepath.Join(ws, "notes.txt")
+	if err := os.WriteFile(docPath, []byte("hello workspace"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	redPNG := samplePNGBytes(t, 24, 18, color.RGBA{R: 220, G: 50, B: 50, A: 255})
+	bluePNG := samplePNGBytes(t, 32, 24, color.RGBA{R: 40, G: 110, B: 240, A: 255})
+
+	var clipMu sync.Mutex
+	currentClip := ui.ClipboardPayload{Text: "Explain"}
+
+	promptBlocksCh := make(chan []any, 4)
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		ReadClipboard: func(context.Context, bool) (ui.ClipboardPayload, error) {
+			clipMu.Lock()
+			defer clipMu.Unlock()
+			return currentClip, nil
+		},
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "2.1.0"}},
+						})
+					case "session/new":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": "clip-sess"},
+						})
+					case "session/prompt":
+						blocks, _ := params["prompt"].([]any)
+						promptBlocksCh <- blocks
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"stopReason": "end_turn"},
+						})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx, tern.TermFeatureAnnotate)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "clip-sess ready", func() bool {
+		return app.SessionID() == "clip-sess"
+	})
+
+	// 1. Paste two screenshots into empty composer, then verify Backspace removes the second one.
+	clipMu.Lock()
+	currentClip = ui.ClipboardPayload{ImagePNG: redPNG}
+	clipMu.Unlock()
+	app.HandleClipboardPaste(false)
+	app.HandleClipboardPaste(false)
+
+	waitUntil(t, 2*time.Second, "2 image thumbnails attached with Session.Blob upload", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		chips := findWireNodeByID(wv.Dock, "dock.wrap.composer.attachments")
+		return chips != nil && len(chips.C) == 2 && chips.C[0].P["blob"] != nil && chips.C[0].P["blob"] != "" &&
+			harness.hasRenderedNode(chips.C[0].ID)
+	})
+	if err := app.HandleKey(tern.Key{Name: "backspace"}); err != nil {
+		t.Fatal(err)
+	}
+	wvOne := inspectView(t, app.SnapshotView())
+	chipsOne := findWireNodeByID(wvOne.Dock, "dock.wrap.composer.attachments")
+	if chipsOne == nil || len(chipsOne.C) != 1 {
+		t.Fatalf("expected Backspace on empty composer to remove last attached image, got %+v", chipsOne)
+	}
+	thumbID := chipsOne.C[0].ID
+
+	// 2. Annotate the remaining thumbnail via Tern's native `change` event -> replaces blob with bluePNG!
+	blueBlobWant := tern.BlobID(bluePNG)
+	harness.sendEvent(map[string]any{
+		"ev": "change",
+		"id": thumbID,
+		"value": map[string]any{
+			"mime": "image/png",
+			"data": base64.StdEncoding.EncodeToString(bluePNG),
+		},
+	})
+	waitUntil(t, 2*time.Second, "annotated image blob uploaded", func() bool {
+		return slices.Contains(harness.blobIDs(), blueBlobWant)
+	})
+
+	// 3. Paste plain text + copied workspace file (`@notes.txt`) via Ctrl+V and submit!
+	clipMu.Lock()
+	currentClip = ui.ClipboardPayload{Text: "Check"}
+	clipMu.Unlock()
+	app.HandleClipboardPaste(false)
+
+	clipMu.Lock()
+	currentClip = ui.ClipboardPayload{Files: []string{docPath}}
+	clipMu.Unlock()
+	app.HandleClipboardPaste(false)
+
+	wvReady := inspectView(t, app.SnapshotView())
+	ed := findWireNodeByID(wvReady.Dock, "dock.wrap.composer.body.input")
+	if ed == nil || !strings.Contains(ed.P["text"].(string), "Check @notes.txt") {
+		t.Fatalf("expected pasted text + @notes.txt in composer, got %+v", ed)
+	}
+
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	var sentBlocks []any
+	select {
+	case sentBlocks = <-promptBlocksCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for multimodal session/prompt")
+	}
+	var blockTypes []string
+	for _, b := range sentBlocks {
+		bm, _ := b.(map[string]any)
+		tStr, _ := bm["type"].(string)
+		blockTypes = append(blockTypes, tStr)
+	}
+	if !slices.Contains(blockTypes, "image") || !slices.Contains(blockTypes, "resource") || !slices.Contains(blockTypes, "text") {
+		t.Fatalf("expected [image, resource, text] prompt blocks, got %v", blockTypes)
+	}
+
+	// 4. Local `!<cmd>` shell execution renders a `ui.Tool` card without an ACP turn,
+	// and cancelling a long `!<cmd>` via `Esc` aborts it cleanly.
+	app.SubmitPrompt("!echo bang-ok")
+	waitUntil(t, 4*time.Second, "!echo bang-ok output rendered", func() bool {
+		return strings.Contains(tern.Plain(app.SnapshotView(), 100), "bang-ok")
+	})
+
+	sleepCmd := "!sleep 5"
+	if runtime.GOOS == "windows" {
+		sleepCmd = "!Start-Sleep -Seconds 5"
+	}
+	app.SubmitPrompt(sleepCmd)
+	waitUntil(t, 2*time.Second, "long !<cmd> running", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.stop") != nil
+	})
+	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 4*time.Second, "long !<cmd> cancelled via Escape", func() bool {
+		plain := tern.Plain(app.SnapshotView(), 100)
+		return strings.Contains(plain, "Interrupted")
+	})
+}
+
+// TestUsageJSONParsingAndQuotaResetEdgeCases verifies parsing real `agy usage --json`
+// payloads, explicit meter tones (remaining fraction: high=success, low=warning,
+// critical=error), and suppression of Unix-epoch `1970-01-01T00:00:00Z` timestamps
+// on unused 5-hour quota buckets.
+func TestUsageJSONParsingAndQuotaResetEdgeCases(t *testing.T) {
+	const realAgyUsageJSON = `{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t74%\t2026-12-12T21:58:05Z",
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 3.1 Pro, Gemini 3 Flash",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "description": "Refreshes weekly.",
+              "window": "weekly",
+              "remaining_fraction": 0.736,
+              "reset_time": "2026-12-12T21:58:05Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 0.18,
+              "reset_time": "2026-12-07T11:28:05Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 4.6, Claude Sonnet 4.6",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 0.05,
+              "reset_time": "2026-12-10T09:00:00Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`
+
+	report, err := ui.ParseUsageJSON([]byte(realAgyUsageJSON))
+	if err != nil {
+		t.Fatalf("ParseUsageJSON failed: %v", err)
+	}
+	if len(report.Groups) != 2 || len(report.Groups[0].Buckets) != 2 || len(report.Groups[1].Buckets) != 2 {
+		t.Fatalf("unexpected parsed groups: %+v", report.Groups)
+	}
+
+	now := time.Date(2026, 12, 7, 9, 28, 5, 0, time.UTC)
+	unusedShort, _ := ui.FormatQuotaResetWindow("5h", "1970-01-01T00:00:00Z", now)
+	if unusedShort != "5h · unused" || strings.Contains(unusedShort, "1970") {
+		t.Fatalf("FormatQuotaResetWindow for epoch 0 = %q, want '5h · unused'", unusedShort)
+	}
+	weeklyShort, _ := ui.FormatQuotaResetWindow("weekly", "2026-12-12T21:58:05Z", now)
+	if weeklyShort != "resets in 5d 12h" {
+		t.Fatalf("FormatQuotaResetWindow weekly = %q, want 'resets in 5d 12h'", weeklyShort)
+	}
+
+	card := ui.BuildUsageCard("u_card", report, "Google AI Ultra", now, nil)
+	nodes := elementToWireChildren(t, "main", tern.Nodes{card})
+	if len(nodes) != 1 || nodes[0].K != tern.KindCard {
+		t.Fatalf("expected root KindCard, got %+v", nodes)
+	}
+	meters := findWireNodesByKind(nodes, tern.KindMeter)
+	if len(meters) != 4 {
+		t.Fatalf("expected 4 quota meters, got %d", len(meters))
+	}
+	// Verify explicit remaining-quota tones: 74% -> success, 18% -> warning, 5% -> error, 100% -> success.
+	wantTones := []string{"success", "warning", "error", "success"}
+	for i, want := range wantTones {
+		if got, _ := meters[i].P["tone"].(string); got != want {
+			t.Fatalf("meter[%d] tone = %q, want %q (props=%+v)", i, got, want, meters[i].P)
+		}
+		if meters[i].P["thresholds"] != nil {
+			t.Fatalf("quota meter[%d] must not use inverted higher-is-worse Thresholds", i)
+		}
+	}
+
+	plain := tern.Plain(tern.View{Main: tern.Nodes{card}}, 120)
+	if strings.Contains(plain, "1970") {
+		t.Fatalf("rendered usage card must never display 1970 epoch timestamp:\n%s", plain)
+	}
+	for _, wantSub := range []string{"Account Quota Usage", "Gemini Models", "74% left", "5h · unused"} {
+		if !strings.Contains(plain, wantSub) {
+			t.Fatalf("rendered usage card missing %q:\n%s", wantSub, plain)
+		}
+	}
+}
+
+// TestRestoredNativeClientCommandsInlineCardsAndPickers verifies end-to-end execution
+// of restored native `agy` client commands (`/usage`, `/context`, `/plugin`, `/mcp`,
+// `/agents`, `/fork`, `/rename`, `/add-dir`, `/skills`) with zero modal overlays and
+// strict focus restoration.
+func TestRestoredNativeClientCommandsInlineCardsAndPickers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+	extraDir := filepath.Join(ws, "shared-lib")
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(ws, ".agents", "skills", "audit-perf")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: audit-perf\ndescription: Profile hot paths\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var cliMu sync.Mutex
+	var cliCalls []string
+	var promptCalls []string
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		RunAgyCLI: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			cliMu.Lock()
+			cliCalls = append(cliCalls, joined)
+			cliMu.Unlock()
+
+			switch joined {
+			case "usage --json":
+				return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gw","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.82,"reset_time":"2026-12-12T00:00:00Z"}]}]}}}`), nil
+			case "plugin list --json":
+				return []byte(`[{"name":"gdrive","enabled":true,"version":"0.0.11","source":"official","skills":["gdrive"]}]`), nil
+			case "mcp list":
+				return []byte("NAME  STATUS  COMMAND\ncontext7  connected  npx -y @upstash/context7-mcp\n"), nil
+			case "agents":
+				return []byte(""), nil
+			default:
+				return []byte("ok"), nil
+			}
+		},
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "1.5.25"}},
+						})
+					case "session/new":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"sessionId": "orig-sess-1",
+								"_meta":     map[string]any{"antigravity": map[string]any{"tier": map[string]any{"name": "Google AI Pro"}}},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": "orig-sess-1",
+								"update": map[string]any{
+									"sessionUpdate": "usage_update",
+									"used":          125000,
+									"size":          1048576,
+								},
+							},
+						})
+					case "session/fork":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": "forked-sess-2"},
+						})
+					case "session/prompt":
+						blocks, _ := params["prompt"].([]any)
+						last, _ := blocks[len(blocks)-1].(map[string]any)
+						txt, _ := last["text"].(string)
+						cliMu.Lock()
+						promptCalls = append(promptCalls, txt)
+						cliMu.Unlock()
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"stopReason": "end_turn"},
+						})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "orig-sess-1 ready", func() bool {
+		return app.SessionID() == "orig-sess-1"
+	})
+
+	// 1. `/usage` renders inline `Account Quota Usage` meter card in Main with zero Layer modal!
+	app.SubmitPrompt("/usage")
+	waitUntil(t, 2*time.Second, "inline /usage card rendered", func() bool {
+		plain := tern.Plain(app.SnapshotView(), 120)
+		return strings.Contains(plain, "Account Quota Usage") && strings.Contains(plain, "82% left")
+	})
+	wvUsage := inspectView(t, app.SnapshotView())
+	if len(findWireNodesByKind(wvUsage.Main, tern.KindMeter)) == 0 {
+		t.Fatal("expected native ui.Meter in Main transcript for /usage")
+	}
+	if len(findWireNodesByKind(wvUsage.Layer, tern.KindOverlay)) != 0 {
+		t.Fatalf("/usage must never render a modal overlay, got Layer: %+v", wvUsage.Layer)
+	}
+
+	// 2. `/rename`, `/add-dir`, `/fork`, and `/context` (inline card, zero modal!).
+	app.SubmitPrompt("/rename Quota & Context Audit")
+	app.SubmitPrompt("/add-dir shared-lib")
+	app.SubmitPrompt("/fork")
+	waitUntil(t, 2*time.Second, "session forked to forked-sess-2", func() bool {
+		return app.SessionID() == "forked-sess-2"
+	})
+
+	app.SubmitPrompt("/context")
+	waitUntil(t, 2*time.Second, "inline /context card rendered", func() bool {
+		plain := tern.Plain(app.SnapshotView(), 120)
+		return strings.Contains(plain, "Session Context") &&
+			strings.Contains(plain, "Quota & Context Audit") &&
+			strings.Contains(plain, "forked-sess-2") &&
+			strings.Contains(plain, "shared-lib") &&
+			strings.Contains(plain, "125,000")
+	})
+	wvCtx := inspectView(t, app.SnapshotView())
+	if len(findWireNodesByKind(wvCtx.Layer, tern.KindOverlay)) != 0 {
+		t.Fatalf("/context must be an inline transcript card, never a modal overlay: %+v", wvCtx.Layer)
+	}
+
+	// 3. `/plugin`, `/mcp`, `/agents` render inline native tables/cards.
+	app.SubmitPrompt("/plugin")
+	app.SubmitPrompt("/mcp")
+	app.SubmitPrompt("/agents")
+	waitUntil(t, 2*time.Second, "inline /plugin, /mcp, /agents cards rendered", func() bool {
+		plain := tern.Plain(app.SnapshotView(), 120)
+		return strings.Contains(plain, "Installed Plugins") &&
+			strings.Contains(plain, "gdrive") &&
+			strings.Contains(plain, "MCP Servers") &&
+			strings.Contains(plain, "context7") &&
+			strings.Contains(plain, "Available Agents")
+	})
+
+	// 4. `/diff` renders inline `Workspace Changes` with native `ui.Diff` when git repo has edits.
+	if _, gitErr := os.Stat(ws); gitErr == nil {
+		gitInit := func(args ...string) error {
+			ctxGit, cancelGit := context.WithTimeout(ctx, 3*time.Second)
+			defer cancelGit()
+			fullArgs := append([]string{
+				"--no-optional-locks",
+				"-C", ws,
+				"-c", "commit.gpgsign=false",
+				"-c", "tag.gpgsign=false",
+				"-c", "core.fsmonitor=false",
+			}, args...)
+			_, err := pathutil.RunHiddenCombinedOutput(ctxGit, "", "git", fullArgs...)
+			return err
+		}
+		if gitInit("init") == nil {
+			_ = gitInit("config", "user.email", "test@example.com")
+			_ = gitInit("config", "user.name", "Test")
+			trackedFile := filepath.Join(ws, "tracked.txt")
+			if err := os.WriteFile(trackedFile, []byte("before\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := gitInit("add", "tracked.txt"); err != nil {
+				t.Fatalf("git add failed: %v", err)
+			}
+			if err := gitInit("commit", "--no-gpg-sign", "-m", "init"); err != nil {
+				t.Fatalf("git commit --no-gpg-sign failed: %v", err)
+			}
+			if err := os.WriteFile(trackedFile, []byte("after\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			app.SubmitPrompt("/diff")
+			waitUntil(t, 3*time.Second, "inline /diff card rendered", func() bool {
+				wv := inspectView(t, app.SnapshotView())
+				return strings.Contains(tern.Plain(app.SnapshotView(), 120), "Workspace Changes") &&
+					len(findWireNodesByKind(wv.Main, tern.KindDiff)) > 0
+			})
+		}
+	}
+
+	// 5. `/skills` opens root Layer `ui.Picker`, inserts `/audit-perf ` on Enter, and returns focus!
+	app.SubmitPrompt("/skills")
+	waitUntil(t, 2*time.Second, "root Layer /skills picker open", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return len(wv.Layer) > 0 && wv.Layer[0].ID == "layer.picker" && wv.Layer[0].K == tern.KindPicker
+	})
+	focusBeforePick := len(harness.focusHistory())
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "/audit-perf inserted and composer refocused", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		ed := findWireNodeByID(wv.Dock, "dock.wrap.composer.body.input")
+		return ed != nil && ed.P["text"] == "/audit-perf " &&
+			harness.focusCountSince(focusBeforePick, "dock.wrap.composer.body.input") > 0
+	})
+
+	// Confirm zero local client commands leaked to `session/prompt`.
+	cliMu.Lock()
+	gotPrompts := slices.Clone(promptCalls)
+	cliMu.Unlock()
+	if len(gotPrompts) != 0 {
+		t.Fatalf("client commands must not leak to session/prompt, got %v", gotPrompts)
+	}
+}
+
+// TestImmediateZeroMsLoadingCardAndInPlaceUsageRefresh verifies that `/usage`
+// (and async CLI cards) mount an inline loading `ui.Card` synchronously in 0ms
+// while `RunAgyCLI` is still in-flight over the network, replace the exact same
+// notice node ID on completion, and set `Busy: true` + `Disabled: true` on
+// `Refresh` while preventing duplicate concurrent subprocesses.
+func TestImmediateZeroMsLoadingCardAndInPlaceUsageRefresh(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	cliEntered := make(chan int, 4)
+	releaseCLI := make(chan string, 4)
+	var callCount int
+	var countMu sync.Mutex
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		RunAgyCLI: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if strings.Join(args, " ") != "usage --json" {
+				return []byte("ok"), nil
+			}
+			countMu.Lock()
+			callCount++
+			n := callCount
+			countMu.Unlock()
+			cliEntered <- n
+			payload := <-releaseCLI
+			return []byte(payload), nil
+		},
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		close(releaseCLI)
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	// 1. Submit `/usage`: BEFORE `RunAgyCLI` returns, the loading card MUST already exist in Main!
+	app.SubmitPrompt("/usage")
+	select {
+	case n := <-cliEntered:
+		if n != 1 {
+			t.Fatalf("cli call index = %d, want 1", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunAgyCLI to start")
+	}
+
+	wvLoading := inspectView(t, app.SnapshotView())
+	var loadingCardID string
+	for _, card := range findWireNodesByKind(wvLoading.Main, tern.KindCard) {
+		if card.P["role"] == "tagy.notice.usage" {
+			loadingCardID = card.ID
+			break
+		}
+	}
+	if loadingCardID == "" {
+		t.Fatalf("expected immediate 0ms loading card in Main while RunAgyCLI is in-flight, got Main: %+v", wvLoading.Main)
+	}
+	if len(findWireNodesByKind(wvLoading.Main, tern.KindSpinner)) == 0 ||
+		!strings.Contains(tern.Plain(app.SnapshotView(), 120), "Fetching account quota") {
+		t.Fatalf("expected Spinner + Shimmer loading state in card %s, got:\n%s", loadingCardID, tern.Plain(app.SnapshotView(), 120))
+	}
+
+	// 2. Release CLI #1 -> must replace the EXACT same `loadingCardID` in place with quota meters!
+	refreshBtnID := loadingCardID + ".end"
+	releaseCLI <- `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gw","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.74,"reset_time":"2026-12-12T00:00:00Z"}]}]}}}`
+	waitUntil(t, 2*time.Second, "quota card replaced in place", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		card := findWireNodeByID(wv.Main, loadingCardID)
+		return card != nil &&
+			len(findWireNodesByKind([]tern.WireNode{*card}, tern.KindMeter)) == 1 &&
+			strings.Contains(tern.Plain(app.SnapshotView(), 120), "74% left") &&
+			harness.hasRenderedNode(refreshBtnID)
+	})
+
+	// Verify only 1 usage card exists in Main (replaced in place, not duplicated).
+	wvDone1 := inspectView(t, app.SnapshotView())
+	usageCards := 0
+	for _, card := range findWireNodesByKind(wvDone1.Main, tern.KindCard) {
+		if card.P["role"] == "tagy.notice.usage" {
+			usageCards++
+		}
+	}
+	if usageCards != 1 {
+		t.Fatalf("expected 1 in-place usage card, got %d", usageCards)
+	}
+
+	// 3. Click `Refresh` on the rendered card -> button immediately becomes `busy: true` / `disabled: true`,
+	// keeps existing quota meter visible while refreshing, and ignores duplicate refresh clicks!
+	harness.sendEvent(map[string]any{
+		"ev":  "action",
+		"id":  refreshBtnID,
+		"act": "click",
+	})
+	select {
+	case n := <-cliEntered:
+		if n != 2 {
+			t.Fatalf("refresh cli call index = %d, want 2", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Refresh RunAgyCLI to start")
+	}
+
+	waitUntil(t, 2*time.Second, "Refresh button busy & disabled while in-flight", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		btn := findWireNodeByID(wv.Main, refreshBtnID)
+		return btn != nil && btn.P["busy"] == true && btn.P["disabled"] == true
+	})
+
+	// Triggering `ShowAccountUsage(noticeID)` again while in-flight must NOT spawn a 3rd CLI call!
+	noticeKey := loadingCardID[strings.LastIndexByte(loadingCardID, '.')+1:]
+	app.ShowAccountUsage(noticeKey)
+	countMu.Lock()
+	gotCount := callCount
+	countMu.Unlock()
+	if gotCount != 2 {
+		t.Fatalf("expected duplicate in-flight refresh to be suppressed, callCount = %d, want 2", gotCount)
+	}
+
+	// Release CLI #2 with updated 61% quota -> replaces same `loadingCardID` and clears `busy`.
+	releaseCLI <- `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gw","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.61,"reset_time":"2026-12-12T00:00:00Z"}]}]}}}`
+	waitUntil(t, 2*time.Second, "refreshed 61% quota rendered on same card", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		btn := findWireNodeByID(wv.Main, refreshBtnID)
+		return btn != nil && btn.P["busy"] == nil &&
+			strings.Contains(tern.Plain(app.SnapshotView(), 120), "61% left")
+	})
+}
+
+// TestClarifyingQuestionLongCJKVerticalQALayoutNeverUsesKV reproduces the user's
+// long multi-sentence CJK question + long CJK answer scenario (`#27`), asserting
+// that the settled transcript `Clarifying Question` summary NEVER uses `KindKV`
+// (`"kv"` side-by-side columns that crushed answers to 1-char-wide vertical strips)
+// and instead stacks each Q&A vertically (`ui.Col` -> `ui.Text` with full-width wrap).
+func TestClarifyingQuestionLongCJKVerticalQALayoutNeverUsesKV(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	const longCJKPrompt = "【第 3/3 步：边界与排版测试】当问题标题本身也比较长、跨越两行以上时，观察标题区与下方长短不一的选项列表之间的间距、折行与对齐表现如何？"
+	const longCJKAnswer = "测试完毕，准备查看汇总结果（也可点击下方自动生成的自定义输入项测试手输文本）"
+
+	elicAnswered := make(chan struct{}, 1)
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						select {
+						case elicAnswered <- struct{}{}:
+						default:
+						}
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "1.5.25"}},
+						})
+					case "session/new":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": "qa-cjk-sess"},
+						})
+					case "session/prompt":
+						go func(reqID any) {
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "qa-cjk-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "tc_ask_cjk",
+										"name":          "ask_question",
+										"status":        "in_progress",
+										"rawInput": map[string]any{
+											"questions": []map[string]any{
+												{"question": longCJKPrompt, "options": []string{longCJKAnswer}},
+											},
+										},
+									},
+								},
+							})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "elic-cjk-1",
+								"method":  "elicitation/create",
+								"params": map[string]any{
+									"sessionId":  "qa-cjk-sess",
+									"toolCallId": "tc_ask_cjk",
+									"mode":       "form",
+									"requestedSchema": map[string]any{
+										"type": "object",
+										"properties": map[string]any{
+											"q0": map[string]any{
+												"type":  "string",
+												"title": longCJKPrompt,
+												"oneOf": []map[string]any{
+													{"const": "done", "title": "(Recommended) " + longCJKAnswer},
+												},
+											},
+										},
+									},
+								},
+							})
+							<-elicAnswered
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "qa-cjk-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call_update",
+										"toolCallId":    "tc_ask_cjk",
+										"status":        "completed",
+									},
+								},
+							})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      reqID,
+								"result":  map[string]any{"stopReason": "end_turn"},
+							})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "qa-cjk-sess ready", func() bool {
+		return app.SessionID() == "qa-cjk-sess"
+	})
+
+	app.SubmitPrompt("start interview")
+	waitUntil(t, 2*time.Second, "Dock Questions visible", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return len(findWireNodesByKind(wv.Dock, tern.KindQuestions)) == 1
+	})
+
+	// Confirm the recommended long CJK answer with Enter.
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, 2*time.Second, "completed Clarifying Question tool rendered in Main", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		return len(findWireNodesByKind(wv.Main, tern.KindTool)) == 1 &&
+			strings.Contains(tern.Plain(app.SnapshotView(), 120), "测试完毕，准备查看汇总结果")
+	})
+
+	wv := inspectView(t, app.SnapshotView())
+	tools := findWireNodesByKind(wv.Main, tern.KindTool)
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 Clarifying Question tool card, got %d", len(tools))
+	}
+	// CRITICAL: zero KindKV nodes allowed inside Clarifying Question summary!
+	if kvs := findWireNodesByKind(tools, tern.KindKV); len(kvs) != 0 {
+		t.Fatalf("Clarifying Question summary MUST NOT use KindKV (causes 1-char vertical column crush), found %+v", kvs)
+	}
+
+	qaList := findWireNodeByID(tools, tools[0].ID+".qa_list")
+	if qaList == nil || qaList.K != tern.KindCol || qaList.P["role"] != "tagy.qa.list" {
+		t.Fatalf("expected vertical ui.Col qa_list, got %+v", qaList)
+	}
+	qaItem := findWireNodeByID(tools, tools[0].ID+".qa_list.qa_0")
+	if qaItem == nil || qaItem.K != tern.KindCol || qaItem.P["role"] != "tagy.qa.item" || len(qaItem.C) != 2 {
+		t.Fatalf("expected vertical ui.Col qa_0 with 2 stacked text children, got %+v", qaItem)
+	}
+	if qaItem.C[0].K != tern.KindText || qaItem.C[1].K != tern.KindText {
+		t.Fatalf("expected stacked KindText prompt and answer nodes, got %s and %s", qaItem.C[0].K, qaItem.C[1].K)
+	}
+
+	// Verify in 120-column rendering that the answer flows horizontally on a line, never 1-char-per-line!
+	plain := tern.Plain(app.SnapshotView(), 120)
+	if !strings.Contains(plain, "→ 测试完毕，准备查看汇总结果") {
+		t.Fatalf("expected horizontal full-width answer text, got:\n%s", plain)
 	}
 }

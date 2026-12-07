@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 )
@@ -22,6 +24,8 @@ const (
 	defaultClientName    = "tagy"
 	defaultClientVersion = "0.1.0"
 	maxStderrBytes       = 16 * 1024
+	pipeDrainGrace       = 150 * time.Millisecond
+	closeWaitTimeout     = 500 * time.Millisecond
 )
 
 // Callbacks wires asynchronous server notifications and reverse requests to the UI layer.
@@ -55,17 +59,31 @@ type Client struct {
 	cfg     Config
 	conn    *Conn
 	cmd     *exec.Cmd
+	stdoutR *os.File
+	stderrR *os.File
 	roots   []string
 	stderr  *ringBuffer
+
+	closing    atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+	procExited chan struct{}
+
 	exitMu  sync.Mutex
 	exitErr error
 	exited  chan struct{}
 }
 
-// StartProcess spawns a native `agy acp` subprocess over stdio pipes.
+// StartProcess spawns a native `agy acp` subprocess over dedicated stdio pipes.
 // It strictly preserves native `agy` identity, OAuth keychain credentials,
-// settings.json, MCP servers, and skills without any prompt/agent tampering.
+// settings.json, MCP servers, and skills without any prompt/agent tampering,
+// binds the process to a kill-on-close Job Object where supported, and ensures
+// Close() never deadlocks even if grandchild helpers inherit stdio handles.
 func StartProcess(ctx context.Context, cfg Config) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	bin := strings.TrimSpace(cfg.Binary)
 	if bin == "" {
 		found, err := pathutil.FindAgy()
@@ -75,61 +93,123 @@ func StartProcess(ctx context.Context, cfg Config) (*Client, error) {
 		bin = found
 	}
 
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("create agy stdin pipe: %w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return nil, fmt.Errorf("create agy stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, fmt.Errorf("create agy stderr pipe: %w", err)
+	}
+
 	args := BuildACPArgs(cfg)
 	cmd := pathutil.BackgroundCommand(bin, args...)
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("create agy stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("create agy stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("create agy stderr pipe: %w", err)
-	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, fmt.Errorf("start %s acp: %w", bin, err)
 	}
+
+	// Release child-side descriptors in the parent immediately so natural EOF
+	// occurs when the child tree exits, and bind OS job cleanup.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	_ = pathutil.BindKillOnClose(cmd.Process)
 
 	stderrBuf := &ringBuffer{limit: maxStderrBytes}
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		sc := bufio.NewScanner(stderr)
+		sc := bufio.NewScanner(stderrR)
 		sc.Buffer(make([]byte, 4096), 256*1024)
 		for sc.Scan() {
 			stderrBuf.WriteLine(sc.Text())
 		}
 	}()
 
-	c := newClient(ctx, stdout, stdin, cfg, stderrBuf)
+	procExited := make(chan struct{})
+	var procErrMu sync.Mutex
+	var procExitErr error
+
+	onEOF := func() error {
+		select {
+		case <-procExited:
+			procErrMu.Lock()
+			defer procErrMu.Unlock()
+			return procExitErr
+		case <-time.After(pipeDrainGrace * 2):
+			return ErrClosed
+		}
+	}
+
+	c := newClient(ctx, stdoutR, stdinW, cfg, stderrBuf, onEOF)
 	c.cmd = cmd
+	c.stdoutR = stdoutR
+	c.stderrR = stderrR
+	c.procExited = procExited
 
 	go func() {
-		<-stderrDone
-		waitErr := cmd.Wait()
-		if waitErr != nil {
+		rawWaitErr := cmd.Wait()
+
+		// Allow trailing stderr diagnostics to flush, then forcibly close stderrR
+		// so orphaned grandchild processes holding inherited handles cannot hang us.
+		select {
+		case <-stderrDone:
+		case <-time.After(pipeDrainGrace):
+			_ = stderrR.Close()
+			<-stderrDone
+		}
+
+		var finalErr error
+		if c.closing.Load() || rawWaitErr == nil {
+			finalErr = ErrClosed
+		} else {
 			tail := strings.TrimSpace(stderrBuf.String())
 			if tail != "" {
-				waitErr = fmt.Errorf("agy acp exited (%w): %s", waitErr, tail)
+				finalErr = fmt.Errorf("agy acp exited (%w): %s", rawWaitErr, tail)
 			} else {
-				waitErr = fmt.Errorf("agy acp exited: %w", waitErr)
+				finalErr = fmt.Errorf("agy acp exited: %w", rawWaitErr)
 			}
-		} else {
-			waitErr = ErrClosed
 		}
-		c.recordExit(waitErr)
-		c.conn.failWithError(waitErr)
+
+		procErrMu.Lock()
+		procExitErr = finalErr
+		procErrMu.Unlock()
+		close(procExited)
+
+		c.conn.failWithError(finalErr)
 		_ = c.conn.Close()
+
+		// Ensure readLoop also unblocks promptly if an orphaned grandchild still holds stdoutW.
+		select {
+		case <-c.conn.Done():
+		case <-time.After(pipeDrainGrace):
+			_ = stdoutR.Close()
+		}
+
+		c.recordExit(finalErr)
 	}()
 
 	return c, nil
@@ -137,7 +217,7 @@ func StartProcess(ctx context.Context, cfg Config) (*Client, error) {
 
 // NewClientOverIO attaches an ACP Client to arbitrary IO streams (used by unit tests).
 func NewClientOverIO(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config) *Client {
-	c := newClient(ctx, r, w, cfg, &ringBuffer{limit: maxStderrBytes})
+	c := newClient(ctx, r, w, cfg, &ringBuffer{limit: maxStderrBytes}, nil)
 	go func() {
 		<-c.conn.Done()
 		c.recordExit(c.conn.Err())
@@ -159,7 +239,7 @@ func BuildACPArgs(cfg Config) []string {
 	return args
 }
 
-func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, stderr *ringBuffer) *Client {
+func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, stderr *ringBuffer, onEOF func() error) *Client {
 	if cfg.ClientName == "" {
 		cfg.ClientName = defaultClientName
 	}
@@ -182,6 +262,16 @@ func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, s
 		exited: make(chan struct{}),
 	}
 	c.conn = NewConn(ctx, r, w, c.handleServerRequest, c.handleNotification)
+	if onEOF != nil {
+		c.conn.setOnEOF(onEOF)
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case <-c.exited:
+		}
+	}()
 	return c
 }
 
@@ -221,13 +311,32 @@ func (c *Client) Stderr() string {
 	return c.stderr.String()
 }
 
-// Close shuts down the ACP connection and terminates any child process.
+// Close shuts down the ACP connection, closes stdio pipes, and terminates any
+// child process without deadlocking on inherited grandchild handles.
 func (c *Client) Close() error {
-	err := c.conn.Close()
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-	}
-	return err
+	c.closeOnce.Do(func() {
+		c.closing.Store(true)
+		c.closeErr = c.conn.Close()
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		if c.stdoutR != nil {
+			_ = c.stdoutR.Close()
+		}
+		if c.stderrR != nil {
+			_ = c.stderrR.Close()
+		}
+		if c.cmd != nil {
+			select {
+			case <-c.exited:
+			case <-time.After(closeWaitTimeout):
+				c.recordExit(ErrClosed)
+			}
+		} else {
+			c.recordExit(ErrClosed)
+		}
+	})
+	return c.closeErr
 }
 
 // Initialize performs the ACP `initialize` handshake.
@@ -272,6 +381,7 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (*SessionState, err
 	if err := c.conn.Call(ctx, "session/new", params, &res); err != nil {
 		return nil, err
 	}
+	c.FlushNotifications(ctx)
 	return &res, nil
 }
 
@@ -299,6 +409,7 @@ func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*Ses
 	if res.SessionID == "" {
 		res.SessionID = sessionID
 	}
+	c.FlushNotifications(ctx)
 	return &res, nil
 }
 
@@ -318,6 +429,7 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string) (*Sessi
 	if res.SessionID == "" {
 		res.SessionID = sessionID
 	}
+	c.FlushNotifications(ctx)
 	return &res, nil
 }
 
@@ -333,10 +445,12 @@ func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string) (*Sessi
 	if err := c.conn.Call(ctx, "session/fork", params, &res); err != nil {
 		return nil, err
 	}
+	c.FlushNotifications(ctx)
 	return &res, nil
 }
 
-// Prompt sends a user turn and blocks until the turn finishes or is cancelled.
+// Prompt sends a user turn and blocks until the turn finishes or is cancelled,
+// flushing all preceding streaming `session/update` notifications before returning.
 func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []PromptBlock) (*PromptResult, error) {
 	if len(blocks) == 0 {
 		return nil, errors.New("acp: prompt blocks cannot be empty")
@@ -348,6 +462,7 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []PromptBl
 	}, &res); err != nil {
 		return nil, err
 	}
+	c.FlushNotifications(ctx)
 	return &res, nil
 }
 
@@ -369,6 +484,7 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value
 	}, &res); err != nil {
 		return nil, err
 	}
+	c.FlushNotifications(ctx)
 	return res.ConfigOptions, nil
 }
 
@@ -412,7 +528,10 @@ func (c *Client) isAllowedPath(target string) (string, error) {
 		if pathutil.SameDir(norm, root) {
 			return norm, nil
 		}
-		prefix := root + string(filepath.Separator)
+		prefix := root
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
 		if runtime.GOOS == "windows" {
 			if len(norm) > len(prefix) && strings.EqualFold(norm[:len(prefix)], prefix) {
 				return norm, nil
@@ -438,11 +557,10 @@ func (c *Client) handleNotification(method string, params json.RawMessage) {
 func (c *Client) handleServerRequest(ctx context.Context, reqID string, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "session/request_permission":
-		var req PermissionRequest
-		if err := json.Unmarshal(params, &req); err != nil {
+		req, err := ParsePermissionRequest(reqID, params)
+		if err != nil {
 			return nil, &RPCError{Code: -32602, Message: "invalid permission params: " + err.Error()}
 		}
-		req.RequestID = reqID
 		if c.cfg.Callbacks.OnPermission == nil {
 			return map[string]any{
 				"outcome": PermissionOutcome{Outcome: "cancelled"},
@@ -460,15 +578,21 @@ func (c *Client) handleServerRequest(ctx context.Context, reqID string, method s
 		return map[string]any{"outcome": outcome}, nil
 
 	case "elicitation/create":
-		var req ElicitationRequest
-		if err := json.Unmarshal(params, &req); err != nil {
+		req, err := ParseElicitationRequest(reqID, params)
+		if err != nil {
 			return nil, &RPCError{Code: -32602, Message: "invalid elicitation params: " + err.Error()}
 		}
-		req.RequestID = reqID
 		if c.cfg.Callbacks.OnElicitation == nil {
 			return ElicitationResponse{Action: "decline"}, nil
 		}
-		return c.cfg.Callbacks.OnElicitation(ctx, req)
+		resp, err := c.cfg.Callbacks.OnElicitation(ctx, req)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return ElicitationResponse{Action: "cancel"}, nil
+			}
+			return nil, err
+		}
+		return resp, nil
 
 	case "fs/read_text_file":
 		var req struct {

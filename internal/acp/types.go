@@ -3,6 +3,7 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -147,8 +148,9 @@ type SessionState struct {
 type SessionMeta struct {
 	Antigravity struct {
 		Tier struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID         string `json:"id"`
+			Name       string `json:"name"`
+			UpgradeURI string `json:"upgradeUri,omitempty"`
 		} `json:"tier"`
 	} `json:"antigravity"`
 }
@@ -353,37 +355,71 @@ type ToolCallPayload struct {
 	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
 }
 
-// ExtractExitCode inspects RawOutput for an integer exit_code when present.
+// ExtractExitCode inspects RawOutput for an integer `exit_code` or `exitCode` when present.
 func (tc ToolCallPayload) ExtractExitCode() (int, bool) {
-	if len(tc.RawOutput) == 0 {
+	trimmed := bytes.TrimSpace(tc.RawOutput)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return 0, false
 	}
 	var out struct {
-		ExitCode *int `json:"exit_code"`
+		ExitCodeSnake *int `json:"exit_code"`
+		ExitCodeCamel *int `json:"exitCode"`
 	}
-	if json.Unmarshal(tc.RawOutput, &out) == nil && out.ExitCode != nil {
-		return *out.ExitCode, true
+	if json.Unmarshal(trimmed, &out) == nil {
+		if out.ExitCodeSnake != nil {
+			return *out.ExitCodeSnake, true
+		}
+		if out.ExitCodeCamel != nil {
+			return *out.ExitCodeCamel, true
+		}
 	}
 	return 0, false
 }
 
-// ExtractOutputText concatenates text content blocks (falling back to RawOutput.output).
+// ExtractOutputText concatenates text content blocks, falling back to RawOutput fields.
 func (tc ToolCallPayload) ExtractOutputText() string {
 	var parts []string
 	for _, c := range tc.Content {
-		if c.Type == "content" && c.Content != nil && c.Content.Text != "" {
+		if c.Content != nil && c.Content.Text != "" {
 			parts = append(parts, c.Content.Text)
 		}
 	}
 	if len(parts) > 0 {
 		return strings.Join(parts, "\n")
 	}
-	if len(tc.RawOutput) > 0 {
-		var out struct {
-			Output string `json:"output"`
+	trimmed := bytes.TrimSpace(tc.RawOutput)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
 		}
-		if json.Unmarshal(tc.RawOutput, &out) == nil && out.Output != "" {
-			return out.Output
+	case '{':
+		var out struct {
+			Output  string `json:"output"`
+			Content string `json:"content"`
+			Stdout  string `json:"stdout"`
+			Stderr  string `json:"stderr"`
+		}
+		if json.Unmarshal(trimmed, &out) == nil {
+			if out.Output != "" {
+				return out.Output
+			}
+			if out.Content != "" {
+				return out.Content
+			}
+			if out.Stdout != "" && out.Stderr != "" {
+				return out.Stdout + "\n" + out.Stderr
+			}
+			if out.Stdout != "" {
+				return out.Stdout
+			}
+			if out.Stderr != "" {
+				return out.Stderr
+			}
 		}
 	}
 	return ""
@@ -406,6 +442,30 @@ type SessionUpdate struct {
 	ToolCall          *ToolCallPayload
 }
 
+type wireToolMeta struct {
+	Name        string `json:"name,omitempty"`
+	ToolName    string `json:"toolName,omitempty"`
+	Antigravity struct {
+		Name     string `json:"name,omitempty"`
+		ToolName string `json:"toolName,omitempty"`
+	} `json:"antigravity,omitempty"`
+}
+
+func (m wireToolMeta) resolvedToolName() string {
+	switch {
+	case m.ToolName != "":
+		return m.ToolName
+	case m.Name != "":
+		return m.Name
+	case m.Antigravity.ToolName != "":
+		return m.Antigravity.ToolName
+	case m.Antigravity.Name != "":
+		return m.Antigravity.Name
+	default:
+		return ""
+	}
+}
+
 type wireUpdateBody struct {
 	SessionUpdate     UpdateKind      `json:"sessionUpdate"`
 	Content           json.RawMessage `json:"content,omitempty"`
@@ -417,7 +477,7 @@ type wireUpdateBody struct {
 	ConfigOptions     []ConfigOption  `json:"configOptions,omitempty"`
 	Entries           []PlanEntry     `json:"entries,omitempty"`
 
-	// Tool call fields decoded in the same single pass to avoid triple-unmarshaling large outputs.
+	// Tool call fields decoded in the same single pass.
 	ToolCallID string          `json:"toolCallId,omitempty"`
 	Name       string          `json:"name,omitempty"`
 	Kind       string          `json:"kind,omitempty"`
@@ -426,6 +486,7 @@ type wireUpdateBody struct {
 	Locations  []ToolLocation  `json:"locations,omitempty"`
 	RawInput   json.RawMessage `json:"rawInput,omitempty"`
 	RawOutput  json.RawMessage `json:"rawOutput,omitempty"`
+	Meta       wireToolMeta    `json:"_meta,omitempty"`
 }
 
 type wireSessionUpdateParams struct {
@@ -433,7 +494,7 @@ type wireSessionUpdateParams struct {
 	Update    wireUpdateBody `json:"update"`
 }
 
-// ParseSessionUpdate decodes the wire `session/update` notification payload in a single pass.
+// ParseSessionUpdate decodes the wire `session/update` notification payload.
 func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	var env wireSessionUpdateParams
 	if err := json.Unmarshal(params, &env); err != nil {
@@ -446,17 +507,7 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	}
 	switch body.SessionUpdate {
 	case UpdateAgentMessageChunk, UpdateAgentThoughtChunk, UpdateUserMessageChunk:
-		if len(body.Content) > 0 && string(body.Content) != "null" {
-			var payload TextPayload
-			if err := json.Unmarshal(body.Content, &payload); err == nil {
-				if strings.EqualFold(payload.Type, "image") && payload.Data != "" {
-					u.ImageData = payload.Data
-					u.ImageMime = payload.MimeType
-				} else {
-					u.Text = payload.Text
-				}
-			}
-		}
+		u.Text, u.ImageData, u.ImageMime = decodeMessageChunkContent(body.Content)
 	case UpdateToolCall, UpdateToolCallUpdate:
 		tc := ToolCallPayload{
 			SessionUpdate: string(body.SessionUpdate),
@@ -467,16 +518,11 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 			Status:        body.Status,
 			Args:          body.Args,
 			Locations:     body.Locations,
+			Content:       decodeToolContentList(body.Content),
 			RawInput:      body.RawInput,
 			RawOutput:     body.RawOutput,
 		}
-		if len(body.Content) > 0 && string(body.Content) != "null" {
-			var tcContent []ToolContent
-			if err := json.Unmarshal(body.Content, &tcContent); err != nil {
-				return SessionUpdate{}, fmt.Errorf("decode tool_call content: %w", err)
-			}
-			tc.Content = tcContent
-		}
+		normalizeToolCall(&tc, body.Meta)
 		u.ToolCall = &tc
 	case UpdatePlan:
 		u.Plan = body.Entries
@@ -495,6 +541,125 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	return u, nil
 }
 
+func decodeMessageChunkContent(raw json.RawMessage) (text, imgData, imgMime string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", "", ""
+	}
+	switch trimmed[0] {
+	case '{':
+		var payload TextPayload
+		if json.Unmarshal(trimmed, &payload) == nil {
+			if strings.EqualFold(payload.Type, "image") && payload.Data != "" {
+				return "", payload.Data, payload.MimeType
+			}
+			return payload.Text, "", ""
+		}
+	case '[':
+		var list []TextPayload
+		if json.Unmarshal(trimmed, &list) == nil {
+			var sb strings.Builder
+			for _, item := range list {
+				if strings.EqualFold(item.Type, "image") && item.Data != "" {
+					if imgData == "" {
+						imgData = item.Data
+						imgMime = item.MimeType
+					}
+					continue
+				}
+				sb.WriteString(item.Text)
+			}
+			return sb.String(), imgData, imgMime
+		}
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s, "", ""
+		}
+	}
+	return "", "", ""
+}
+
+func decodeToolContentList(raw json.RawMessage) []ToolContent {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	switch trimmed[0] {
+	case '[':
+		var list []ToolContent
+		if json.Unmarshal(trimmed, &list) == nil {
+			return list
+		}
+		var elems []json.RawMessage
+		if json.Unmarshal(trimmed, &elems) != nil {
+			return nil
+		}
+		out := make([]ToolContent, 0, len(elems))
+		for _, elem := range elems {
+			if tc, ok := decodeSingleToolContent(elem); ok {
+				out = append(out, tc)
+			}
+		}
+		return out
+	default:
+		if tc, ok := decodeSingleToolContent(trimmed); ok {
+			return []ToolContent{tc}
+		}
+		return nil
+	}
+}
+
+func decodeSingleToolContent(raw json.RawMessage) (ToolContent, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ToolContent{}, false
+	}
+	switch trimmed[0] {
+	case '{':
+		var tc ToolContent
+		if json.Unmarshal(trimmed, &tc) == nil {
+			if tc.Type == "text" && tc.Content == nil {
+				var tp TextPayload
+				if json.Unmarshal(trimmed, &tp) == nil && tp.Text != "" {
+					return ToolContent{Type: "content", Content: &tp}, true
+				}
+			}
+			if tc.Type != "" || tc.Content != nil || tc.Path != "" || tc.TerminalID != "" {
+				return tc, true
+			}
+		}
+		var tp TextPayload
+		if json.Unmarshal(trimmed, &tp) == nil && (tp.Text != "" || tp.Data != "") {
+			return ToolContent{Type: "content", Content: &tp}, true
+		}
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil && s != "" {
+			return ToolContent{
+				Type:    "content",
+				Content: &TextPayload{Type: "text", Text: s},
+			}, true
+		}
+	}
+	return ToolContent{}, false
+}
+
+func normalizeToolCall(tc *ToolCallPayload, meta wireToolMeta) {
+	if tc.Name == "" {
+		tc.Name = meta.resolvedToolName()
+	}
+	if len(tc.Args) == 0 {
+		trimmed := bytes.TrimSpace(tc.RawInput)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var parsed map[string]any
+			if json.Unmarshal(trimmed, &parsed) == nil && len(parsed) > 0 {
+				tc.Args = parsed
+			}
+		}
+	}
+}
+
 // PermissionOption is one choice presented in `session/request_permission`.
 type PermissionOption struct {
 	OptionID string `json:"optionId"`
@@ -508,6 +673,38 @@ type PermissionRequest struct {
 	SessionID string             `json:"sessionId"`
 	ToolCall  ToolCallPayload    `json:"toolCall"`
 	Options   []PermissionOption `json:"options"`
+}
+
+// ParsePermissionRequest decodes and normalizes a `session/request_permission` payload.
+func ParsePermissionRequest(reqID string, params json.RawMessage) (PermissionRequest, error) {
+	var wire struct {
+		SessionID string             `json:"sessionId"`
+		ToolCall  wireUpdateBody     `json:"toolCall"`
+		Options   []PermissionOption `json:"options"`
+	}
+	if err := json.Unmarshal(params, &wire); err != nil {
+		return PermissionRequest{}, err
+	}
+	tc := ToolCallPayload{
+		SessionUpdate: string(wire.ToolCall.SessionUpdate),
+		ToolCallID:    wire.ToolCall.ToolCallID,
+		Name:          wire.ToolCall.Name,
+		Title:         wire.ToolCall.Title,
+		Kind:          wire.ToolCall.Kind,
+		Status:        wire.ToolCall.Status,
+		Args:          wire.ToolCall.Args,
+		Locations:     wire.ToolCall.Locations,
+		Content:       decodeToolContentList(wire.ToolCall.Content),
+		RawInput:      wire.ToolCall.RawInput,
+		RawOutput:     wire.ToolCall.RawOutput,
+	}
+	normalizeToolCall(&tc, wire.ToolCall.Meta)
+	return PermissionRequest{
+		RequestID: reqID,
+		SessionID: wire.SessionID,
+		ToolCall:  tc,
+		Options:   wire.Options,
+	}, nil
 }
 
 // SelectOptionID finds the matching optionId for an allow/deny intent.
@@ -531,8 +728,20 @@ func (r PermissionRequest) SelectOptionID(allow bool, always bool) string {
 			}
 		}
 	} else {
+		if always {
+			for _, o := range r.Options {
+				if strings.Contains(o.Kind, "reject_always") {
+					return o.OptionID
+				}
+			}
+		}
 		for _, o := range r.Options {
-			if strings.Contains(o.Kind, "reject_once") || strings.Contains(o.Kind, "reject") || strings.Contains(o.OptionID, "deny") {
+			if strings.Contains(o.Kind, "reject_once") {
+				return o.OptionID
+			}
+		}
+		for _, o := range r.Options {
+			if strings.Contains(o.Kind, "reject") || strings.Contains(o.OptionID, "deny") {
 				return o.OptionID
 			}
 		}
@@ -566,6 +775,52 @@ type ElicitationRequest struct {
 	Message         string          `json:"message,omitempty"`
 	URL             string          `json:"url,omitempty"`
 	RequestedSchema json.RawMessage `json:"requestedSchema,omitempty"`
+}
+
+// ParseElicitationRequest decodes and normalizes an `elicitation/create` payload.
+func ParseElicitationRequest(reqID string, params json.RawMessage) (ElicitationRequest, error) {
+	var wire struct {
+		SessionID       string          `json:"sessionId,omitempty"`
+		ToolCallID      string          `json:"toolCallId,omitempty"`
+		ElicitationID   string          `json:"elicitationId,omitempty"`
+		Mode            string          `json:"mode,omitempty"`
+		Title           string          `json:"title,omitempty"`
+		Message         string          `json:"message,omitempty"`
+		URL             string          `json:"url,omitempty"`
+		RequestedSchema json.RawMessage `json:"requestedSchema,omitempty"`
+		Schema          json.RawMessage `json:"schema,omitempty"`
+		Meta            struct {
+			ToolCallID  string `json:"toolCallId,omitempty"`
+			Antigravity struct {
+				ToolCallID string `json:"toolCallId,omitempty"`
+			} `json:"antigravity,omitempty"`
+		} `json:"_meta,omitempty"`
+	}
+	if err := json.Unmarshal(params, &wire); err != nil {
+		return ElicitationRequest{}, err
+	}
+	schema := wire.RequestedSchema
+	if len(bytes.TrimSpace(schema)) == 0 || string(bytes.TrimSpace(schema)) == "null" {
+		schema = wire.Schema
+	}
+	tcID := wire.ToolCallID
+	if tcID == "" {
+		tcID = wire.Meta.ToolCallID
+	}
+	if tcID == "" {
+		tcID = wire.Meta.Antigravity.ToolCallID
+	}
+	return ElicitationRequest{
+		RequestID:       reqID,
+		SessionID:       wire.SessionID,
+		ToolCallID:      tcID,
+		ElicitationID:   wire.ElicitationID,
+		Mode:            wire.Mode,
+		Title:           wire.Title,
+		Message:         wire.Message,
+		URL:             wire.URL,
+		RequestedSchema: schema,
+	}, nil
 }
 
 // ElicitationResponse answers an `elicitation/create` server request.

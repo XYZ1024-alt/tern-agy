@@ -4,22 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
@@ -217,7 +213,7 @@ func (a *App) clipboardReader() func(ctx context.Context, preferImage bool) (Cli
 }
 
 // ReadClipboardText reads plain Unicode text from the clipboard for single-line
-// modal inputs (Picker filter and Elicitation prompts) when `Ctrl+V` is pressed.
+// inputs (Picker filter and Elicitation prompts) when `Ctrl+V` is pressed.
 func (a *App) ReadClipboardText() string {
 	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
 	defer cancel()
@@ -234,15 +230,9 @@ func (a *App) ReadClipboardText() string {
 	return ""
 }
 
-// PasteClipboardImage explicitly extracts an image from the system clipboard
-// (`/paste` or `Alt+V`) even when text is also present on the clipboard.
-func (a *App) PasteClipboardImage() {
-	a.HandleClipboardPaste(true)
-}
-
-// HandleClipboardPaste handles `Ctrl+V` (`preferImage == false`) and `/paste` / `Alt+V`
-// (`preferImage == true`), seamlessly attaching screenshots or copied image files as
-// `omp`-style visual thumbnails while preserving instant text pasting.
+// HandleClipboardPaste handles `Ctrl+V` (`preferImage == false`) and `Alt+V`
+// (`preferImage == true`), attaching screenshots or copied image files as
+// visual thumbnails while preserving instant text and `@file` pasting.
 func (a *App) HandleClipboardPaste(preferImage bool) {
 	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 	defer cancel()
@@ -260,6 +250,7 @@ func (a *App) HandleClipboardPaste(preferImage bool) {
 			a.mu.Unlock()
 			return
 		}
+		a.showShortcuts = false
 		a.composer.Insert(payload.Text)
 		a.refreshCompletionLocked(false)
 		a.mu.Unlock()
@@ -308,6 +299,7 @@ func (a *App) attachImageBytes(stagedPath, displayName, mime string, data []byte
 		att.BlobID = a.blobCache[stagedPath]
 	}
 	a.pendingImages = append(a.pendingImages, att)
+	a.showShortcuts = false
 	a.mu.Unlock()
 
 	a.requestRedraw()
@@ -355,6 +347,7 @@ func (a *App) applyPastedFiles(paths []string, imagesOnly bool) {
 	if len(textTokens) > 0 {
 		joined := strings.Join(textTokens, " ")
 		a.mu.Lock()
+		a.showShortcuts = false
 		if !a.composer.Empty() && a.composer.cursor > 0 && a.composer.text[a.composer.cursor-1] != ' ' && a.composer.text[a.composer.cursor-1] != '\n' {
 			joined = " " + joined
 		}
@@ -409,8 +402,7 @@ func stageClipboardFile(stem, ext string, data []byte) (outPath, fileName string
 func sanitizeClipStem(s string) string {
 	var b strings.Builder
 	for _, r := range s {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			b.WriteRune(r)
 		}
 		if b.Len() >= 28 {
@@ -470,8 +462,10 @@ func (a *App) buildComposerImageChipsLocked() tern.Element {
 					a.pendingImages = slices.DeleteFunc(a.pendingImages, func(item ImageAttachment) bool {
 						return item.ID == attID
 					})
+					a.forceFocus = true
 					a.mu.Unlock()
 					a.requestRedraw()
+					a.focusComposer()
 				},
 			},
 			Align:    ui.AlignCenter,
@@ -554,165 +548,43 @@ func (a *App) applyAnnotatedImage(attID string, rawVal any) {
 	}
 }
 
-// RunBangShellCommand executes a local `!<command>` directly inside the active
-// workspace without consuming an LLM turn, rendering live output in a native
-// `ui.Tool` card and allowing `Esc` / `Ctrl+C` interruption.
-func (a *App) RunBangShellCommand(rawCmd string) {
-	cmdLine := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawCmd), "!"))
-	if cmdLine == "" {
-		return
-	}
-
-	now := time.Now()
-	cmdCtx, cmdCancel := context.WithCancel(a.ctx)
-
-	a.mu.Lock()
-	a.seqCounter++
-	tid := fmt.Sprintf("t%d", a.seqCounter)
-	toolEntry := &ToolEntry{
-		ID:         tid + "_bang",
-		Name:       "run_command",
-		Title:      cmdLine,
-		Kind:       "execute",
-		Status:     "in_progress",
-		Target:     cmdLine,
-		TargetKind: ui.TargetCommand,
-		Command:    cmdLine,
-		StartedAt:  now,
-	}
-	turn := &ConversationTurn{
-		ID: tid,
-		User: &TurnItem{
-			ID:        tid + "_u",
-			Kind:      ItemUser,
-			Text:      "!" + cmdLine,
-			StartedAt: now,
-		},
-		Items: []*TurnItem{{
-			ID:        tid + "_it",
-			Kind:      ItemTool,
-			StartedAt: now,
-			Tool:      toolEntry,
-		}},
-	}
-	a.turns = append(a.turns, turn)
-	a.running = true
-	a.turnStart = now
-	a.localCmdCancel = cmdCancel
-	a.lastAct = Activity{State: "working"}
-	cwd := a.cwd
-	a.mu.Unlock()
-	a.requestRedraw()
-
-	go func() {
-		defer cmdCancel()
-		cmd := buildPlatformShellCommand(cmdCtx, cwd, cmdLine)
-		pr, pw := io.Pipe()
-		cmd.Stdout = pw
-		cmd.Stderr = pw
-
-		var outBuf bytes.Buffer
-		readDone := make(chan struct{})
-		go func() {
-			defer close(readDone)
-			chunk := make([]byte, 4096)
-			var lastFlush time.Time
-			for {
-				n, rErr := pr.Read(chunk)
-				if n > 0 {
-					outBuf.Write(chunk[:n])
-					if time.Since(lastFlush) >= 24*time.Millisecond {
-						snapshot := outBuf.String()
-						a.mu.Lock()
-						toolEntry.setOutput(snapshot)
-						a.mu.Unlock()
-						a.requestRedraw()
-						lastFlush = time.Now()
-					}
-				}
-				if rErr != nil {
-					return
-				}
-			}
-		}()
-
-		err := cmd.Start()
-		if err == nil {
-			err = cmd.Wait()
+func buildPromptBlocks(cwd, text string, extraImages []ImageAttachment) []acp.PromptBlock {
+	var blocks []acp.PromptBlock
+	for _, att := range extraImages {
+		if data, err := os.ReadFile(att.Path); err == nil && len(data) <= maxImageAttachBytes {
+			mime := firstNonEmptyStr(att.MimeType, imageMimeTypeForExt(filepath.Ext(att.Path)), "image/png")
+			blocks = append(blocks, acp.PromptBlock{
+				Type:     "image",
+				Data:     base64.StdEncoding.EncodeToString(data),
+				MimeType: mime,
+			})
 		}
-		_ = pw.Close()
-		<-readDone
-		_ = pr.Close()
-
-		ended := time.Now()
-		finalOut := outBuf.String()
-
-		exitCode := 0
-		status := "completed"
-		aborted := false
-		if err != nil {
-			if errors.Is(cmdCtx.Err(), context.Canceled) {
-				status = "cancelled"
-				aborted = true
-			} else {
-				status = "failed"
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) {
-					exitCode = exitErr.ExitCode()
-				} else {
-					exitCode = 1
-					if finalOut == "" {
-						finalOut = err.Error()
-					}
-				}
+	}
+	for _, abs := range ResolveAtMentions(cwd, text) {
+		if mime := imageMimeTypeForExt(filepath.Ext(abs)); mime != "" {
+			if data, err := os.ReadFile(abs); err == nil && len(data) <= maxImageAttachBytes {
+				blocks = append(blocks, acp.PromptBlock{
+					Type:     "image",
+					Data:     base64.StdEncoding.EncodeToString(data),
+					MimeType: mime,
+				})
+			}
+			continue
+		}
+		if st, err := os.Stat(abs); err == nil && st.Size() <= maxEmbeddedFileBytes {
+			if data, err := os.ReadFile(abs); err == nil {
+				blocks = append(blocks, acp.PromptBlock{
+					Type: "resource",
+					Resource: &acp.EmbeddedResource{
+						URI:  "file://" + filepath.ToSlash(abs),
+						Text: string(data),
+					},
+				})
 			}
 		}
-
-		a.mu.Lock()
-		toolEntry.setOutput(finalOut)
-		toolEntry.Status = status
-		toolEntry.EndedAt = ended
-		toolEntry.ExitCode = &exitCode
-		turn.Footer = &TurnFooter{
-			Duration: ended.Sub(now),
-			Aborted:  aborted,
-		}
-		a.localCmdCancel = nil
-		a.running = false
-		if status == "failed" {
-			a.lastAct = Activity{State: "idle"}
-		} else {
-			a.lastAct = Activity{State: "done"}
-		}
-
-		var nextTurn *ConversationTurn
-		var nextItem *queuedPrompt
-		if !aborted {
-			nextTurn, nextItem = a.dequeueNextPromptLocked()
-		}
-		a.mu.Unlock()
-		a.requestRedraw()
-		go a.probeGitBranchAsync()
-
-		if nextTurn != nil && nextItem != nil {
-			go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
-		}
-	}()
-}
-
-func buildPlatformShellCommand(ctx context.Context, cwd, cmdLine string) *exec.Cmd {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		if pwsh, err := exec.LookPath("pwsh.exe"); err == nil {
-			cmd = exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", cmdLine)
-		} else {
-			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-Command", cmdLine)
-		}
-	} else {
-		sh := firstNonEmptyStr(os.Getenv("SHELL"), "/bin/sh")
-		cmd = exec.CommandContext(ctx, sh, "-c", cmdLine)
 	}
-	cmd.Dir = filepath.Clean(cwd)
-	pathutil.HideBackgroundWindow(cmd)
-	return cmd
+	if strings.TrimSpace(text) != "" || len(blocks) == 0 {
+		blocks = append(blocks, acp.TextBlock(text))
+	}
+	return blocks
 }

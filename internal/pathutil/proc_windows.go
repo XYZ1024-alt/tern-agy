@@ -5,283 +5,132 @@ package pathutil
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"io"
+	"errors"
 	"os"
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-const (
-	createNoWindow    = 0x08000000
-	desktopGenericAll = 0x10000000
-	hiddenDesktopName = "tagy_headless_bg"
-)
-
 var (
-	user32DLL         = windows.NewLazySystemDLL("user32.dll")
-	procCreateDesktop = user32DLL.NewProc("CreateDesktopW")
-
-	bgDesktopOnce   sync.Once
-	bgDesktopHandle uintptr
+	killJobOnce   sync.Once
+	killJobHandle windows.Handle
+	killJobErr    error
 )
 
-func ensureHiddenDesktop() bool {
-	bgDesktopOnce.Do(func() {
-		if err := procCreateDesktop.Find(); err != nil {
-			return
-		}
-		namePtr, err := windows.UTF16PtrFromString(hiddenDesktopName)
+func ensureKillOnCloseJob() (windows.Handle, error) {
+	killJobOnce.Do(func() {
+		h, err := windows.CreateJobObject(nil, nil)
 		if err != nil {
+			killJobErr = err
 			return
 		}
-		r1, _, _ := procCreateDesktop.Call(
-			uintptr(unsafe.Pointer(namePtr)),
-			0,
-			0,
-			0,
-			desktopGenericAll,
-			0,
+		// Never allow child processes to inherit the job handle; otherwise an
+		// inherited handle would keep the job alive after tagy exits.
+		_ = windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, 0)
+
+		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+		_, err = windows.SetInformationJobObject(
+			h,
+			windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&info)),
+			uint32(unsafe.Sizeof(info)),
 		)
-		bgDesktopHandle = r1
+		if err != nil {
+			_ = windows.CloseHandle(h)
+			killJobErr = err
+			return
+		}
+		killJobHandle = h
 	})
-	return bgDesktopHandle != 0
+	return killJobHandle, killJobErr
 }
 
 // HideBackgroundWindow configures a non-interactive Windows subprocess to run
-// inside an isolated headless console (`CREATE_NO_WINDOW` + `SW_HIDE`).
+// without allocating or flashing a visible console window (`CREATE_NO_WINDOW`).
 func HideBackgroundWindow(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindow,
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+}
+
+func bindKillOnClose(proc *os.Process) error {
+	if proc == nil || proc.Pid <= 0 {
+		return nil
+	}
+	job, err := ensureKillOnCloseJob()
+	if err != nil {
+		if isBenignJobError(err) {
+			return nil
+		}
+		return err
+	}
+
+	hProc, err := windows.OpenProcess(
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
+		false,
+		uint32(proc.Pid),
+	)
+	if err != nil {
+		// Process already exited or restricted environment rejected open.
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || isBenignJobError(err) {
+			return nil
+		}
+		return err
+	}
+	defer windows.CloseHandle(hProc)
+
+	if err := windows.AssignProcessToJobObject(job, hProc); err != nil {
+		// Gracefully ignore nested-job rejection or race with fast process exit.
+		if isBenignJobError(err) || errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func isBenignJobError(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_NOT_SUPPORTED)
 }
 
 func runHiddenCapture(ctx context.Context, dir string, combined bool, name string, args ...string) ([]byte, error) {
-	if !ensureHiddenDesktop() {
-		return fallbackHiddenCapture(ctx, dir, combined, name, args...)
-	}
-	out, err := spawnOnHiddenDesktop(ctx, dir, combined, name, args...)
-	if err != nil && out == nil {
-		return fallbackHiddenCapture(ctx, dir, combined, name, args...)
-	}
-	return out, err
-}
-
-func fallbackHiddenCapture(ctx context.Context, dir string, combined bool, name string, args ...string) ([]byte, error) {
 	cmd := BackgroundCommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
 	if combined {
-		return cmd.CombinedOutput()
+		cmd.Stderr = &stdout
+	} else {
+		cmd.Stderr = &stderr
 	}
-	return cmd.Output()
-}
 
-func spawnOnHiddenDesktop(ctx context.Context, dir string, combined bool, name string, args ...string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
+	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	exePath, err := exec.LookPath(name)
-	if err != nil {
-		return nil, err
-	}
+	_ = BindKillOnClose(cmd.Process)
 
-	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer devNull.Close()
-
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	defer stdoutR.Close()
-
-	var (
-		stderrR *os.File
-		stderrW *os.File
-	)
-	if !combined {
-		stderrR, stderrW, err = os.Pipe()
-		if err != nil {
-			_ = stdoutW.Close()
-			return nil, err
-		}
-		defer stderrR.Close()
-	}
-
-	inH := windows.Handle(devNull.Fd())
-	outH := windows.Handle(stdoutW.Fd())
-	errH := outH
-	if stderrW != nil {
-		errH = windows.Handle(stderrW.Fd())
-	}
-
-	inheritHandles := []windows.Handle{inH, outH}
-	if errH != outH {
-		inheritHandles = append(inheritHandles, errH)
-	}
-	for _, h := range inheritHandles {
-		if err := windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
-			_ = stdoutW.Close()
-			if stderrW != nil {
-				_ = stderrW.Close()
-			}
-			return nil, err
+	err := cmd.Wait()
+	out := stdout.Bytes()
+	if err != nil && !combined {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitErr.Stderr = stderr.Bytes()
 		}
 	}
-
-	attrList, err := windows.NewProcThreadAttributeList(1)
-	if err != nil {
-		_ = stdoutW.Close()
-		if stderrW != nil {
-			_ = stderrW.Close()
-		}
-		return nil, err
-	}
-	defer attrList.Delete()
-
-	if err := attrList.Update(
-		windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-		unsafe.Pointer(&inheritHandles[0]),
-		uintptr(len(inheritHandles))*unsafe.Sizeof(inheritHandles[0]),
-	); err != nil {
-		_ = stdoutW.Close()
-		if stderrW != nil {
-			_ = stderrW.Close()
-		}
-		return nil, err
-	}
-
-	argv := make([]string, 0, 1+len(args))
-	argv = append(argv, exePath)
-	argv = append(argv, args...)
-	cmdLinePtr, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(argv))
-	if err != nil {
-		_ = stdoutW.Close()
-		if stderrW != nil {
-			_ = stderrW.Close()
-		}
-		return nil, err
-	}
-	appPtr, err := windows.UTF16PtrFromString(exePath)
-	if err != nil {
-		_ = stdoutW.Close()
-		if stderrW != nil {
-			_ = stderrW.Close()
-		}
-		return nil, err
-	}
-	var dirPtr *uint16
-	if dir != "" {
-		dirPtr, err = windows.UTF16PtrFromString(dir)
-		if err != nil {
-			_ = stdoutW.Close()
-			if stderrW != nil {
-				_ = stderrW.Close()
-			}
-			return nil, err
-		}
-	}
-	desktopPtr, err := windows.UTF16PtrFromString(hiddenDesktopName)
-	if err != nil {
-		_ = stdoutW.Close()
-		if stderrW != nil {
-			_ = stderrW.Close()
-		}
-		return nil, err
-	}
-
-	siEx := windows.StartupInfoEx{
-		StartupInfo: windows.StartupInfo{
-			Cb:         uint32(unsafe.Sizeof(windows.StartupInfoEx{})),
-			Desktop:    desktopPtr,
-			Flags:      windows.STARTF_USESHOWWINDOW | windows.STARTF_USESTDHANDLES,
-			ShowWindow: windows.SW_HIDE,
-			StdInput:   inH,
-			StdOutput:  outH,
-			StdErr:     errH,
-		},
-		ProcThreadAttributeList: attrList.List(),
-	}
-
-	var pi windows.ProcessInformation
-	flags := uint32(windows.CREATE_NO_WINDOW | windows.EXTENDED_STARTUPINFO_PRESENT)
-	err = windows.CreateProcess(
-		appPtr,
-		cmdLinePtr,
-		nil,
-		nil,
-		true,
-		flags,
-		nil,
-		dirPtr,
-		&siEx.StartupInfo,
-		&pi,
-	)
-	_ = stdoutW.Close()
-	if stderrW != nil {
-		_ = stderrW.Close()
-	}
-	if err != nil {
-		return nil, err
-	}
-	_ = windows.CloseHandle(pi.Thread)
-	defer windows.CloseHandle(pi.Process)
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(&stdoutBuf, stdoutR)
-	}()
-	if stderrR != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = io.Copy(&stderrBuf, stderrR)
-		}()
-	}
-
-	waitDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = windows.TerminateProcess(pi.Process, 1)
-		case <-waitDone:
-		}
-	}()
-
-	_, waitErr := windows.WaitForSingleObject(pi.Process, windows.INFINITE)
-	close(waitDone)
-	wg.Wait()
-
-	outBytes := stdoutBuf.Bytes()
-	if waitErr != nil {
-		return outBytes, waitErr
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return outBytes, ctxErr
-	}
-
-	var exitCode uint32
-	if err := windows.GetExitCodeProcess(pi.Process, &exitCode); err != nil {
-		return outBytes, err
-	}
-	if exitCode != 0 {
-		if !combined && stderrBuf.Len() > 0 {
-			return outBytes, fmt.Errorf("exit status %d: %s", exitCode, bytes.TrimSpace(stderrBuf.Bytes()))
-		}
-		return outBytes, fmt.Errorf("exit status %d", exitCode)
-	}
-	return outBytes, nil
+	return out, err
 }

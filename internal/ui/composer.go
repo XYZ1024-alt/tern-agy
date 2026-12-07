@@ -16,14 +16,13 @@ const (
 // Composer manages the multi-line prompt buffer, UTF-16 caret synchronization
 // with Tern's native `ui.Editor`, undo/redo stack, and sent-message history.
 type Composer struct {
-	text       []rune
-	cursor     int
-	undo       []editorSnapshot
-	redo       []editorSnapshot
-	history    []string
-	histIdx    int
-	stash      string
-	dropTSPRem bool
+	text    []rune
+	cursor  int
+	undo    []editorSnapshot
+	redo    []editorSnapshot
+	history []string
+	histIdx int
+	stash   string
 }
 
 type editorSnapshot struct {
@@ -40,20 +39,22 @@ func (c *Composer) Empty() bool {
 }
 
 func (c *Composer) Set(s string) {
-	s = normalizeNewlines(s)
+	s = filterIncomingText(s)
 	c.text = []rune(s)
 	c.cursor = len(c.text)
 }
 
 func (c *Composer) Reset() {
-	c.pushUndo()
+	if len(c.text) > 0 {
+		c.pushUndo()
+	}
 	c.text = nil
 	c.cursor = 0
 	c.histIdx = len(c.history)
 }
 
 func (c *Composer) Insert(s string) {
-	s = c.filterIncomingText(s)
+	s = filterIncomingText(s)
 	if s == "" {
 		return
 	}
@@ -61,7 +62,6 @@ func (c *Composer) Insert(s string) {
 	c.pushUndo()
 	c.text = append(c.text[:c.cursor], append(r, c.text[c.cursor:]...)...)
 	c.cursor += len(r)
-	c.scrubLeakedTSPFrames()
 }
 
 func (c *Composer) DeleteRange(from, to int) {
@@ -82,18 +82,18 @@ func (c *Composer) UTF16Len() int {
 
 // CursorUTF16 returns the caret position in UTF-16 code units as required by `ui.Editor`.
 func (c *Composer) CursorUTF16() int {
-	return len(utf16.Encode(c.text[:c.cursor]))
+	clamped := max(0, min(c.cursor, len(c.text)))
+	return len(utf16.Encode(c.text[:clamped]))
 }
 
 // Decor returns semantic UTF-16 highlight spans for leading `/commands`,
-// `!shell` invocations, and inline `@file` / `@worker` tokens inside `ui.Editor`.
+// `!shell` invocations, and inline `@file` / `@mention` tokens inside `ui.Editor`.
 func (c *Composer) Decor() []ui.Decor {
 	n := len(c.text)
 	if n == 0 {
 		return nil
 	}
 
-	// Precompute cumulative UTF-16 offsets per rune index for O(1) span slicing.
 	offsets := make([]int, n+1)
 	for i, r := range c.text {
 		w := 1
@@ -105,7 +105,6 @@ func (c *Composer) Decor() []ui.Decor {
 
 	var out []ui.Decor
 
-	// Skip leading horizontal spaces on first line.
 	firstNonSpace := 0
 	for firstNonSpace < n && (c.text[firstNonSpace] == ' ' || c.text[firstNonSpace] == '\t') {
 		firstNonSpace++
@@ -138,12 +137,6 @@ func (c *Composer) Decor() []ui.Decor {
 				cmdEnd++
 			}
 			if cmdEnd > firstNonSpace+1 && !strings.ContainsRune(string(c.text[firstNonSpace+1:cmdEnd]), '/') {
-				// Also highlight `/swarm board` or `/skills reload` two-word commands.
-				if strings.EqualFold(string(c.text[firstNonSpace:cmdEnd]), "/swarm") && cmdEnd+6 <= n && strings.EqualFold(string(c.text[cmdEnd:cmdEnd+6]), " board") {
-					if cmdEnd+6 == n || unicode.IsSpace(c.text[cmdEnd+6]) {
-						cmdEnd += 6
-					}
-				}
 				out = append(out, ui.Decor{
 					From: offsets[firstNonSpace],
 					To:   offsets[cmdEnd],
@@ -153,7 +146,6 @@ func (c *Composer) Decor() []ui.Decor {
 		}
 	}
 
-	// Scan inline `@file` / `@worker` tokens preceded by start-of-buffer or whitespace.
 	for i := 0; i < n; i++ {
 		if c.text[i] != '@' {
 			continue
@@ -165,7 +157,6 @@ func (c *Composer) Decor() []ui.Decor {
 		for end < n && !unicode.IsSpace(c.text[end]) {
 			end++
 		}
-		// Trim trailing punctuation from token decoration.
 		for end > i+1 && strings.ContainsRune(",.;:!?)'\"", c.text[end-1]) {
 			end--
 		}
@@ -197,14 +188,17 @@ func (c *Composer) ApplyNativeEdit(from16, to16 int, insertText string, cursor16
 	if to < from {
 		from, to = to, from
 	}
-	insertText = c.filterIncomingText(insertText)
-	if from != to || insertText != "" {
+	cleanInsert := filterIncomingText(insertText)
+	if from != to || cleanInsert != "" {
 		c.pushUndo()
-		ins := []rune(insertText)
+		ins := []rune(cleanInsert)
 		c.text = append(c.text[:from], append(ins, c.text[to:]...)...)
 	}
-	c.cursor = min(len(c.text), c.runeIndexFromUTF16(cursor16))
-	c.scrubLeakedTSPFrames()
+	if cleanInsert == insertText {
+		c.cursor = min(len(c.text), c.runeIndexFromUTF16(cursor16))
+	} else {
+		c.cursor = min(len(c.text), from+len([]rune(cleanInsert)))
+	}
 	return true
 }
 
@@ -343,22 +337,23 @@ func (c *Composer) BrowseHistory(dir int) bool {
 // ActiveToken returns the non-whitespace token preceding the caret and its
 // starting rune offset, used by `/` command and `@` file completions.
 func (c *Composer) ActiveToken() (token string, startRune int) {
-	start := c.cursor
+	clamped := max(0, min(c.cursor, len(c.text)))
+	start := clamped
 	for start > 0 && !unicode.IsSpace(c.text[start-1]) {
 		start--
 	}
-	return string(c.text[start:c.cursor]), start
+	return string(c.text[start:clamped]), start
 }
 
 // ReplaceActiveToken substitutes the token around the caret with replacement.
 func (c *Composer) ReplaceActiveToken(replacement string) {
 	_, start := c.ActiveToken()
-	end := c.cursor
+	end := max(0, min(c.cursor, len(c.text)))
 	for end < len(c.text) && !unicode.IsSpace(c.text[end]) {
 		end++
 	}
 	c.pushUndo()
-	rep := []rune(replacement)
+	rep := []rune(filterIncomingText(replacement))
 	c.text = append(c.text[:start], append(rep, c.text[end:]...)...)
 	c.cursor = start + len(rep)
 }
@@ -393,49 +388,18 @@ func normalizeNewlines(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
-func (c *Composer) filterIncomingText(s string) string {
+func filterIncomingText(s string) string {
 	s = normalizeNewlines(s)
 	if s == "" {
 		return ""
 	}
 	var out strings.Builder
+	out.Grow(len(s))
 	for _, r := range s {
-		if c.dropTSPRem {
-			if r == '\x07' || r == '}' || r == '\n' {
-				c.dropTSPRem = false
-			}
-			continue
-		}
 		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
 			continue
 		}
 		out.WriteRune(r)
 	}
 	return out.String()
-}
-
-// scrubLeakedTSPFrames strips any headless TSP OSC/APC payload (`]877;tsp;...`
-// or `_tsp;...`) if a terminal frame's leading ESC was ever split before arrival.
-func (c *Composer) scrubLeakedTSPFrames() {
-	for _, marker := range []string{"]877;tsp;", "_tsp;"} {
-		s := string(c.text)
-		idx := strings.Index(s, marker)
-		if idx < 0 {
-			continue
-		}
-		runeStart := len([]rune(s[:idx]))
-		rest := s[idx:]
-		if endBrace := strings.IndexByte(rest, '}'); endBrace >= 0 {
-			runeEnd := runeStart + len([]rune(rest[:endBrace+1]))
-			c.text = append(c.text[:runeStart], c.text[runeEnd:]...)
-			if c.cursor > runeStart {
-				c.cursor = max(runeStart, c.cursor-(runeEnd-runeStart))
-			}
-			c.dropTSPRem = false
-		} else {
-			c.text = c.text[:runeStart]
-			c.cursor = min(c.cursor, runeStart)
-			c.dropTSPRem = true
-		}
-	}
 }

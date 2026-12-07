@@ -1,0 +1,1043 @@
+package ui
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
+	"github.com/stencil-hq/tern-sdk/go/tern"
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
+)
+
+// ItemKind identifies an element inside a conversation turn.
+type ItemKind int
+
+const (
+	ItemUser ItemKind = iota
+	ItemThought
+	ItemTool
+	ItemSubagent
+	ItemMessage
+	ItemNotice
+)
+
+// DiffBlock holds structured diff hunks, unified diff fallback, and line counts for a tool call.
+type DiffBlock struct {
+	Path    string
+	Unified string
+	Hunks   []ui.Hunk
+	Added   int
+	Deleted int
+}
+
+// QuestionAnswer stores one answered prompt and user selection for vertical Q&A rendering.
+type QuestionAnswer struct {
+	Prompt  string
+	Answer  string
+	Skipped bool
+}
+
+// ToolEntry stores state for a rendered tool call or subagent invocation.
+type ToolEntry struct {
+	ID               string
+	Name             string
+	Title            string
+	Kind             string
+	Status           string // "pending", "in_progress", "completed", "failed", "cancelled", "ask"
+	Target           string
+	TargetKind       ui.TargetKind
+	Command          string
+	Output           string
+	cleanOutputCache string
+	cleanOutputFor   string
+	diffSig          string
+	ExitCode         *int
+	Diffs            []DiffBlock
+	QueuedAt         time.Time
+	StartedAt        time.Time
+	EndedAt          time.Time
+	Approved         ui.Approval
+
+	// Structured question summary captured for `ask_question` tool steps.
+	IsQuestion      bool
+	QuestionPrompts []string
+	QuestionSummary []QuestionAnswer
+
+	// Subagent / Swarm / Workflow metadata extracted from live ACP tool calls.
+	IsSubagent        bool
+	SubagentRole      string
+	SubagentType      string
+	SubagentTask      string
+	SubagentModel     string
+	SubagentWorkspace string
+}
+
+// TurnItem is one chronological block in the transcript.
+type TurnItem struct {
+	ID        string
+	Kind      ItemKind
+	Text      string
+	Streaming bool
+	StartedAt time.Time
+	EndedAt   time.Time
+	Files     []string
+	Images    []ImageAttachment
+	Tool      *ToolEntry
+	Notice    tern.Element
+}
+
+// TurnFooter summarizes token usage or errors at the end of an assistant turn.
+type TurnFooter struct {
+	Duration  time.Duration
+	Usage     acp.TurnUsage
+	Stopped   string
+	Aborted   bool
+	ErrorText string
+}
+
+// ConversationTurn groups a user prompt with everything the assistant produced for it.
+type ConversationTurn struct {
+	ID          string
+	User        *TurnItem
+	Items       []*TurnItem
+	Footer      *TurnFooter
+	cachedNodes []tern.Element
+	cachedEpoch uint64
+}
+
+func (e *ToolEntry) setOutput(raw string) {
+	if raw == e.Output && e.cleanOutputFor == raw {
+		return
+	}
+	e.Output = raw
+	trimmed := strings.TrimRight(raw, "\r\n")
+	if trimmed == "" {
+		e.cleanOutputCache = ""
+	} else {
+		e.cleanOutputCache = stripANSICodes(trimmed)
+	}
+	e.cleanOutputFor = raw
+}
+
+func (e *ToolEntry) cleanOutputText() string {
+	trimmed := strings.TrimRight(e.Output, "\r\n")
+	if trimmed == "" {
+		return ""
+	}
+	if e.cleanOutputFor == e.Output {
+		return e.cleanOutputCache
+	}
+	e.cleanOutputCache = stripANSICodes(trimmed)
+	e.cleanOutputFor = e.Output
+	return e.cleanOutputCache
+}
+
+type queuedPrompt struct {
+	ID     string
+	Text   string
+	Images []ImageAttachment
+}
+
+type pendingPermission struct {
+	Req     acp.PermissionRequest
+	ReplyCh chan acp.PermissionOutcome
+}
+
+// SubmitPrompt handles user submission: the 8 pure-UI local slash commands run
+// immediately, `!<cmd>` executes locally when idle, prompts submitted during an
+// active turn enter the queue, and all other prompts (including `/plan`, `/compact`,
+// `/swarm`, `/teamwork`, `/grill-me`, `/boost`, `/goal`, and skills) pass straight
+// through to `agy acp`.
+func (a *App) SubmitPrompt(raw string) {
+	text := strings.TrimSpace(raw)
+	a.mu.Lock()
+	if text == "" && len(a.pendingImages) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	a.showShortcuts = false
+	if text != "" {
+		a.composer.Remember(text)
+	}
+	if strings.HasPrefix(text, "/") && a.handleLocalSlashLocked(text) {
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+	if strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0 && !a.running {
+		a.mu.Unlock()
+		go a.RunBangShellCommand(text)
+		return
+	}
+	attachedImgs := slices.Clone(a.pendingImages)
+	a.pendingImages = nil
+	if a.running {
+		a.seqCounter++
+		a.queue = append(a.queue, queuedPrompt{
+			ID:     fmt.Sprintf("q%d", a.seqCounter),
+			Text:   text,
+			Images: attachedImgs,
+		})
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+	turn := a.beginUserTurnLocked(text, attachedImgs)
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	go a.executeTurn(turn, text, attachedImgs)
+}
+
+func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *ConversationTurn {
+	a.seqCounter++
+	id := fmt.Sprintf("t%d", a.seqCounter)
+	mentions := ResolveAtMentions(a.cwd, text)
+	var relFiles []string
+	userImgs := slices.Clone(extraImages)
+	var asyncBlobs []ImageAttachment
+
+	for _, abs := range mentions {
+		if mime := imageMimeTypeForExt(filepath.Ext(abs)); mime != "" {
+			if data, err := os.ReadFile(abs); err == nil && len(data) <= maxImageAttachBytes {
+				a.seqCounter++
+				att := newImageAttachment(fmt.Sprintf("uimg_%d", a.seqCounter), abs, pathutil.DisplayPath(abs, a.cwd), mime, data)
+				if a.blobCache != nil {
+					att.BlobID = a.blobCache[abs]
+				}
+				userImgs = append(userImgs, att)
+				if att.BlobID == "" {
+					asyncBlobs = append(asyncBlobs, att)
+				}
+				continue
+			}
+		}
+		relFiles = append(relFiles, pathutil.DisplayPath(abs, a.cwd))
+	}
+
+	turn := &ConversationTurn{
+		ID: id,
+		User: &TurnItem{
+			ID:        id + "_u",
+			Kind:      ItemUser,
+			Text:      text,
+			Files:     relFiles,
+			Images:    userImgs,
+			StartedAt: time.Now(),
+		},
+	}
+	a.turns = append(a.turns, turn)
+	a.running = true
+	a.turnStart = time.Now()
+	a.lastAct = Activity{State: "working"}
+
+	for _, img := range asyncBlobs {
+		p, m := img.Path, img.MimeType
+		go a.ensureImageBlobAsync(p, m, nil)
+	}
+	return turn
+}
+
+func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []ImageAttachment) {
+	startTime := time.Now()
+	cl, sid, err := a.ensureSession(a.ctx)
+	if err != nil {
+		a.finishTurnLocked(turn, nil, err, time.Since(startTime))
+		return
+	}
+
+	blocks := buildPromptBlocks(a.cwd, text, extraImages)
+	res, err := cl.Prompt(a.ctx, sid, blocks)
+	cl.FlushNotifications(a.ctx)
+	a.finishTurnLocked(turn, res, err, time.Since(startTime))
+	go a.probeGitBranchAsync()
+}
+
+func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, err error, took time.Duration) {
+	a.mu.Lock()
+	now := time.Now()
+	for _, it := range turn.Items {
+		if it.Streaming {
+			it.Streaming = false
+			if it.EndedAt.IsZero() {
+				it.EndedAt = now
+			}
+		}
+		if it.Tool != nil && (it.Tool.Status == "in_progress" || it.Tool.Status == "running" || it.Tool.Status == "pending") {
+			if err != nil {
+				it.Tool.Status = "cancelled"
+			} else {
+				it.Tool.Status = "completed"
+			}
+			if !it.Tool.StartedAt.IsZero() && it.Tool.EndedAt.IsZero() {
+				it.Tool.EndedAt = now
+			}
+		}
+	}
+
+	footer := &TurnFooter{Duration: took}
+	if res != nil {
+		footer.Usage = res.Usage
+		if res.StopReason == "cancelled" {
+			footer.Aborted = true
+		} else if res.StopReason != "" && res.StopReason != "end_turn" {
+			footer.Stopped = res.StopReason
+		}
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			footer.Aborted = true
+		} else {
+			footer.ErrorText = err.Error()
+		}
+	}
+	turn.Footer = footer
+	a.running = false
+
+	if footer.ErrorText != "" {
+		a.lastAct = Activity{State: "error", Msg: footer.ErrorText, Bell: true}
+	} else if footer.Aborted {
+		a.lastAct = Activity{State: "idle"}
+	} else {
+		a.lastAct = Activity{State: "done"}
+	}
+
+	var nextTurn *ConversationTurn
+	var nextItem *queuedPrompt
+	if !footer.Aborted && footer.ErrorText == "" {
+		nextTurn, nextItem = a.dequeueNextPromptLocked()
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	if nextTurn != nil && nextItem != nil {
+		go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
+	}
+}
+
+func (a *App) dequeueNextPromptLocked() (*ConversationTurn, *queuedPrompt) {
+	for len(a.queue) > 0 {
+		item := a.queue[0]
+		a.queue = a.queue[1:]
+		if item.Text != "" || len(item.Images) > 0 {
+			turn := a.beginUserTurnLocked(item.Text, item.Images)
+			return turn, &item
+		}
+	}
+	return nil, nil
+}
+
+// Interrupt cancels the currently running turn or `!<cmd>` shell command.
+func (a *App) Interrupt() {
+	a.mu.Lock()
+	cl := a.client
+	sid := a.sessionID
+	running := a.running
+	bangCancel := a.localCmdCancel
+	hadBlocked := len(a.permQueue) > 0 || len(a.elicQueue) > 0
+	a.drainBlockedRequestsLocked(true)
+	if hadBlocked {
+		a.forceFocus = true
+	}
+	a.mu.Unlock()
+
+	if bangCancel != nil {
+		bangCancel()
+	}
+	if running && cl != nil && sid != "" {
+		_ = cl.Cancel(sid)
+	}
+	a.requestRedraw()
+	if hadBlocked {
+		a.focusComposer()
+	}
+}
+
+func (a *App) drainBlockedRequestsLocked(cancelled bool) {
+	for _, p := range a.permQueue {
+		select {
+		case p.ReplyCh <- acp.PermissionOutcome{Outcome: "cancelled"}:
+		default:
+		}
+	}
+	a.permQueue = nil
+	for _, el := range a.elicQueue {
+		act := "decline"
+		if cancelled {
+			act = "cancel"
+		}
+		select {
+		case el.ReplyCh <- acp.ElicitationResponse{Action: act}:
+		default:
+		}
+	}
+	a.elicQueue = nil
+}
+
+func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
+	a.mu.Lock()
+	defer func() {
+		a.mu.Unlock()
+		a.requestRedraw()
+	}()
+
+	if a.sessionID != "" && upd.SessionID != "" && upd.SessionID != a.sessionID {
+		return
+	}
+
+	now := time.Now()
+	switch upd.Kind {
+	case acp.UpdateAvailableCommands:
+		a.commands = slices.Clone(upd.AvailableCommands)
+		if a.completion.Open() && a.completion.Kind == "command" {
+			a.refreshCompletionLocked(false)
+		}
+
+	case acp.UpdateConfigOptions:
+		if a.creatingSession {
+			return
+		}
+		a.updateConfigOptionsLocked(upd.ConfigOptions)
+
+	case acp.UpdateCurrentMode:
+		if a.creatingSession {
+			return
+		}
+		if upd.CurrentModeID != "" {
+			a.modeValue = upd.CurrentModeID
+			a.modeLabel = a.lookupModeDisplayNameLocked(upd.CurrentModeID)
+			for i := range a.configOpts {
+				if strings.EqualFold(a.configOpts[i].ID, "mode") {
+					a.configOpts[i].CurrentValue = upd.CurrentModeID
+					break
+				}
+			}
+		}
+
+	case acp.UpdateSessionInfo:
+		if upd.Title != "" {
+			a.sessionName = upd.Title
+			if tty := a.tty; tty != nil {
+				title := upd.Title
+				go tty.SetTitle("Antigravity · " + title)
+			}
+		}
+
+	case acp.UpdateUsage:
+		if upd.UsedTokens > 0 {
+			a.usedTokens = upd.UsedTokens
+		}
+		if upd.ContextSize > 0 {
+			a.contextWindow = upd.ContextSize
+		}
+
+	case acp.UpdatePlan:
+		a.plan = slices.Clone(upd.Plan)
+
+	case acp.UpdateUserMessageChunk:
+		if upd.Text == "" && upd.ImageData == "" {
+			return
+		}
+		var targetUser *TurnItem
+		if a.replaying && len(a.turns) > 0 {
+			last := a.turns[len(a.turns)-1]
+			if len(last.Items) == 0 && last.User != nil {
+				targetUser = last.User
+			}
+		}
+		if targetUser == nil {
+			a.seqCounter++
+			tid := fmt.Sprintf("t%d", a.seqCounter)
+			targetUser = &TurnItem{
+				ID:        tid + "_u",
+				Kind:      ItemUser,
+				StartedAt: now,
+			}
+			a.turns = append(a.turns, &ConversationTurn{
+				ID:   tid,
+				User: targetUser,
+			})
+		}
+		if upd.Text != "" {
+			targetUser.Text += upd.Text
+		}
+		if upd.ImageData != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(upd.ImageData); err == nil && len(decoded) > 0 && len(decoded) <= maxImageAttachBytes {
+				mime := firstNonEmptyStr(upd.ImageMime, "image/png")
+				if staged, _, sErr := stageClipboardFile("history", extForImageMime(mime), decoded); sErr == nil {
+					a.seqCounter++
+					att := newImageAttachment(
+						fmt.Sprintf("himg_%d", a.seqCounter),
+						staged,
+						fmt.Sprintf("Image #%d", len(targetUser.Images)+1),
+						mime,
+						decoded,
+					)
+					if a.blobCache != nil {
+						att.BlobID = a.blobCache[staged]
+					}
+					targetUser.Images = append(targetUser.Images, att)
+					go a.ensureImageBlobAsync(staged, mime, decoded)
+				}
+			}
+		}
+
+	case acp.UpdateAgentThoughtChunk:
+		if upd.Text == "" {
+			return
+		}
+		turn := a.currentTurnLocked()
+		if n := len(turn.Items); n > 0 && turn.Items[n-1].Kind == ItemThought && turn.Items[n-1].Streaming {
+			turn.Items[n-1].Text += upd.Text
+			return
+		}
+		a.closeStreamingItemsLocked(turn, now)
+		a.seqCounter++
+		var started time.Time
+		if !a.replaying {
+			started = now
+		}
+		turn.Items = append(turn.Items, &TurnItem{
+			ID:        fmt.Sprintf("th%d", a.seqCounter),
+			Kind:      ItemThought,
+			Text:      upd.Text,
+			Streaming: !a.replaying,
+			StartedAt: started,
+		})
+
+	case acp.UpdateAgentMessageChunk:
+		if upd.Text == "" {
+			return
+		}
+		turn := a.currentTurnLocked()
+		if n := len(turn.Items); n > 0 && turn.Items[n-1].Kind == ItemMessage && (turn.Items[n-1].Streaming || a.replaying) {
+			turn.Items[n-1].Text += upd.Text
+			return
+		}
+		a.closeStreamingItemsLocked(turn, now)
+		a.seqCounter++
+		turn.Items = append(turn.Items, &TurnItem{
+			ID:        fmt.Sprintf("msg%d", a.seqCounter),
+			Kind:      ItemMessage,
+			Text:      upd.Text,
+			Streaming: !a.replaying,
+			StartedAt: now,
+		})
+
+	case acp.UpdateToolCall, acp.UpdateToolCallUpdate:
+		if upd.ToolCall == nil {
+			return
+		}
+		a.upsertToolCallLocked(*upd.ToolCall, now)
+	}
+}
+
+func (a *App) currentTurnLocked() *ConversationTurn {
+	if len(a.turns) == 0 {
+		a.seqCounter++
+		tid := fmt.Sprintf("t%d", a.seqCounter)
+		t := &ConversationTurn{ID: tid}
+		a.turns = append(a.turns, t)
+	}
+	return a.turns[len(a.turns)-1]
+}
+
+func (a *App) closeStreamingItemsLocked(turn *ConversationTurn, now time.Time) {
+	for _, it := range turn.Items {
+		if it.Streaming {
+			it.Streaming = false
+			if !a.replaying && !it.StartedAt.IsZero() && it.EndedAt.IsZero() {
+				it.EndedAt = now
+			}
+		}
+	}
+}
+
+func (a *App) finalizeReplayedTurnsLocked() {
+	now := time.Now()
+	for _, t := range a.turns {
+		a.closeStreamingItemsLocked(t, now)
+	}
+}
+
+func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
+	turn := a.currentTurnLocked()
+	a.closeStreamingItemsLocked(turn, now)
+
+	id := tc.ToolCallID
+	if id == "" {
+		a.seqCounter++
+		id = fmt.Sprintf("call_%d", a.seqCounter)
+	}
+
+	item, exists := a.toolIndex[id]
+	if !exists {
+		var queuedAt time.Time
+		if !a.replaying {
+			queuedAt = now
+		}
+		entry := &ToolEntry{
+			ID:       id,
+			QueuedAt: queuedAt,
+		}
+		item = &TurnItem{
+			ID:        "tc_" + sanitizeKey(id),
+			Kind:      ItemTool,
+			Tool:      entry,
+			StartedAt: queuedAt,
+		}
+		a.toolIndex[id] = item
+		turn.Items = append(turn.Items, item)
+	}
+
+	e := item.Tool
+	if tc.Name != "" {
+		e.Name = tc.Name
+	}
+	if tc.Kind != "" {
+		e.Kind = tc.Kind
+	}
+	if tc.Title != "" {
+		e.Title = tc.Title
+	}
+	if tc.Status != "" {
+		e.Status = tc.Status
+		if !a.replaying {
+			switch tc.Status {
+			case "in_progress", "running":
+				if e.StartedAt.IsZero() {
+					e.StartedAt = now
+					item.StartedAt = now
+				}
+			case "ask":
+				e.StartedAt = time.Time{}
+			case "completed", "done", "failed", "error", "cancelled":
+				if e.EndedAt.IsZero() {
+					if e.StartedAt.IsZero() && exists && !e.QueuedAt.IsZero() && tc.Status != "cancelled" {
+						start := e.QueuedAt
+						for _, prev := range turn.Items {
+							if prev == item {
+								break
+							}
+							if prev.Tool != nil && !prev.Tool.EndedAt.IsZero() && prev.Tool.EndedAt.After(start) && !prev.Tool.EndedAt.After(now) {
+								start = prev.Tool.EndedAt
+							}
+						}
+						e.StartedAt = start
+						item.StartedAt = start
+					}
+					if !e.StartedAt.IsZero() {
+						e.EndedAt = now
+						item.EndedAt = now
+					}
+				}
+			}
+		}
+	}
+
+	populateToolPresentation(e, tc, a.cwd)
+	if e.IsSubagent {
+		item.Kind = ItemSubagent
+	}
+	if !a.replaying {
+		a.promoteLeadingPendingToolLocked(turn, now)
+	}
+}
+
+// promoteLeadingPendingToolLocked starts the execution clock on the first active
+// `"pending"` tool in `turn` when no earlier tool is running or waiting on user approval.
+func (a *App) promoteLeadingPendingToolLocked(turn *ConversationTurn, now time.Time) {
+	if turn == nil || len(a.permQueue) > 0 || len(a.elicQueue) > 0 {
+		return
+	}
+	for _, it := range turn.Items {
+		if it.Tool == nil {
+			continue
+		}
+		switch it.Tool.Status {
+		case "in_progress", "running", "ask":
+			return
+		case "pending", "":
+			if it.Tool.StartedAt.IsZero() {
+				it.Tool.StartedAt = now
+				it.StartedAt = now
+			}
+			return
+		}
+	}
+}
+
+func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) {
+	lowerName := strings.ToLower(e.Name)
+	switch lowerName {
+	case "swarm":
+		e.IsSubagent = true
+		act, _ := stringArg(tc.Args, "action")
+		nm, _ := stringArg(tc.Args, "name")
+		ttl, _ := stringArg(tc.Args, "title")
+		brief, _ := stringArg(tc.Args, "brief")
+		if mdl, ok := stringArg(tc.Args, "model"); ok {
+			e.SubagentModel = mdl
+		}
+		if ws, ok := stringArg(tc.Args, "workspace"); ok {
+			e.SubagentWorkspace = ws
+		}
+		e.SubagentType = firstNonEmptyStr(act, "swarm")
+		switch strings.ToLower(act) {
+		case "title":
+			e.SubagentRole = "Swarm"
+			e.SubagentTask = "Named swarm: " + ttl
+		case "add":
+			targets := expandSwarmTargetNames(firstNonEmptyStr(nm, "worker"), tc.Args)
+			e.SubagentRole = "@" + strings.Join(targets, ", @")
+			e.SubagentTask = truncateSingleLine(brief, 100)
+		case "kill":
+			e.SubagentRole = "@" + firstNonEmptyStr(nm, "worker")
+			e.SubagentTask = "Retired worker from swarm"
+		case "model":
+			e.SubagentRole = "@" + firstNonEmptyStr(nm, "worker")
+			e.SubagentTask = "Switched model to " + e.SubagentModel
+		default:
+			e.SubagentRole = "Swarm"
+			e.SubagentTask = firstNonEmptyStr(act, e.Title)
+		}
+
+	case "ask_question", "default_api:ask_question":
+		e.IsQuestion = true
+		e.QuestionPrompts = extractQuestionPromptsFromArgs(tc.Args)
+		if len(e.QuestionPrompts) > 0 {
+			e.Target = e.QuestionPrompts[0]
+			e.TargetKind = ui.TargetText
+		}
+
+	case "invoke_subagent", "run_workflow":
+		e.IsSubagent = true
+		if role, ok := stringArg(tc.Args, "Role", "name", "Description"); ok {
+			e.SubagentRole = role
+		}
+		if typ, ok := stringArg(tc.Args, "TypeName", "action"); ok {
+			e.SubagentType = typ
+		}
+		if prompt, ok := stringArg(tc.Args, "Prompt", "brief", "title"); ok {
+			e.SubagentTask = truncateSingleLine(prompt, 100)
+		}
+		if mdl, ok := stringArg(tc.Args, "Model", "model"); ok && !strings.EqualFold(mdl, "inherit") {
+			e.SubagentModel = mdl
+		}
+		if ws, ok := stringArg(tc.Args, "Workspace", "workspace"); ok {
+			e.SubagentWorkspace = ws
+		}
+	}
+
+	if cmdStr, ok := stringArg(tc.Args, "CommandLine", "command"); ok && cmdStr != "" {
+		e.Command = cmdStr
+		e.Target = cmdStr
+		e.TargetKind = ui.TargetCommand
+	} else if len(tc.Locations) > 0 && tc.Locations[0].Path != "" {
+		disp := pathutil.DisplayPath(tc.Locations[0].Path, cwd)
+		if tc.Locations[0].Line > 0 {
+			disp = fmt.Sprintf("%s:%d", disp, tc.Locations[0].Line)
+		}
+		e.Target = disp
+		e.TargetKind = ui.TargetPath
+	} else if pathArg, ok := stringArg(tc.Args, "Path", "TargetFile", "SearchPath", "DirectoryPath"); ok && pathArg != "" {
+		e.Target = pathutil.DisplayPath(pathArg, cwd)
+		e.TargetKind = ui.TargetPath
+	} else if qArg, ok := stringArg(tc.Args, "Query", "query", "Pattern"); ok && qArg != "" {
+		e.Target = qArg
+		e.TargetKind = ui.TargetQuery
+	} else if e.Title != "" && e.Target == "" {
+		e.Target = e.Title
+		e.TargetKind = ui.TargetText
+	}
+
+	if code, ok := tc.ExtractExitCode(); ok {
+		e.ExitCode = &code
+	}
+	if out := tc.ExtractOutputText(); out != "" {
+		e.setOutput(out)
+	}
+
+	hintLine := 0
+	if len(tc.Locations) > 0 && tc.Locations[0].Line > 0 {
+		hintLine = tc.Locations[0].Line
+	}
+
+	var sigBuilder strings.Builder
+	hasDiffContent := false
+	for _, c := range tc.Content {
+		if c.Type == "diff" {
+			hasDiffContent = true
+			fmt.Fprintf(&sigBuilder, "%s:%d:%d:%d;", c.Path, hintLine, len(c.OldText), len(c.NewText))
+			if len(c.NewText) > 0 {
+				sigBuilder.WriteString(c.NewText[:min(64, len(c.NewText))])
+			}
+		}
+	}
+	if hasDiffContent {
+		sig := sigBuilder.String()
+		if sig != e.diffSig || len(e.Diffs) == 0 {
+			var diffs []DiffBlock
+			for _, c := range tc.Content {
+				if c.Type == "diff" {
+					disp := pathutil.DisplayPath(c.Path, cwd)
+					diskText := readDiskSnippetSource(c.Path, cwd)
+					baseLine := acp.ResolveSnippetBaseLine(diskText, c.OldText, c.NewText, hintLine)
+					res := acp.ComputeDiff(disp, c.OldText, c.NewText, baseLine)
+					if res.Unified != "" || len(res.Hunks) > 0 {
+						uiHunks := make([]ui.Hunk, 0, len(res.Hunks))
+						for _, hk := range res.Hunks {
+							osLine := hk.OldStart
+							nsLine := hk.NewStart
+							uiHunks = append(uiHunks, ui.Hunk{
+								OldStart: &osLine,
+								NewStart: &nsLine,
+								Lines:    hk.Lines,
+							})
+						}
+						diffs = append(diffs, DiffBlock{
+							Path:    disp,
+							Unified: res.Unified,
+							Hunks:   uiHunks,
+							Added:   res.Added,
+							Deleted: res.Deleted,
+						})
+					}
+				}
+			}
+			if len(diffs) > 0 {
+				e.Diffs = diffs
+				e.diffSig = sig
+			}
+		}
+	}
+}
+
+func (a *App) onPermissionRequest(ctx context.Context, req acp.PermissionRequest) (acp.PermissionOutcome, error) {
+	if a.opts.SkipPermissions {
+		return acp.PermissionOutcome{
+			Outcome:  "selected",
+			OptionID: req.SelectOptionID(true, false),
+		}, nil
+	}
+
+	a.mu.Lock()
+	if req.ToolCall.ToolCallID == "" {
+		if req.RequestID != "" {
+			req.ToolCall.ToolCallID = "perm_" + sanitizeKey(req.RequestID)
+		} else {
+			a.seqCounter++
+			req.ToolCall.ToolCallID = fmt.Sprintf("perm_%d", a.seqCounter)
+		}
+	}
+	p := &pendingPermission{
+		Req:     req,
+		ReplyCh: make(chan acp.PermissionOutcome, 1),
+	}
+	a.permQueue = append(a.permQueue, p)
+	a.upsertToolCallLocked(req.ToolCall, time.Now())
+	if it, ok := a.toolIndex[req.ToolCall.ToolCallID]; ok && it.Tool != nil {
+		// Ensure even a subagent/tool requesting approval renders as a `ui.Tool`
+		// with native `ToolAsk` while pending approval.
+		it.Tool.Status = "ask"
+		it.Tool.StartedAt = time.Time{}
+		if len(a.turns) > 0 {
+			lastTurn := a.turns[len(a.turns)-1]
+			a.pendingRevealID = fmt.Sprintf("main.%s_r.%s", lastTurn.ID, it.ID)
+		}
+	}
+	a.bumpViewCacheLocked()
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	select {
+	case out := <-p.ReplyCh:
+		return out, nil
+	case <-ctx.Done():
+		a.removePendingPermission(p)
+		return acp.PermissionOutcome{Outcome: "cancelled"}, ctx.Err()
+	}
+}
+
+func (a *App) removePendingPermission(target *pendingPermission) {
+	a.mu.Lock()
+	wasEmpty := len(a.permQueue) == 0
+	if idx := slices.Index(a.permQueue, target); idx >= 0 {
+		a.permQueue = slices.Delete(a.permQueue, idx, idx+1)
+	}
+	nowEmpty := !wasEmpty && len(a.permQueue) == 0
+	if nowEmpty {
+		a.forceFocus = true
+	}
+	a.mu.Unlock()
+	if nowEmpty {
+		a.requestRedraw()
+		a.focusComposer()
+	}
+}
+
+func (a *App) resolvePermissionLocked(allow bool, always bool, cancelTurn bool) {
+	if len(a.permQueue) == 0 {
+		return
+	}
+	front := a.permQueue[0]
+	a.permQueue = a.permQueue[1:]
+
+	var outcome acp.PermissionOutcome
+	var badge ui.Approval
+	if cancelTurn {
+		outcome = acp.PermissionOutcome{Outcome: "cancelled"}
+		badge = ui.Denied
+	} else {
+		outcome = acp.PermissionOutcome{
+			Outcome:  "selected",
+			OptionID: front.Req.SelectOptionID(allow, always),
+		}
+		switch {
+		case !allow:
+			badge = ui.Denied
+		case always:
+			badge = ui.ApprovedAlways
+		default:
+			badge = ui.ApprovedOnce
+		}
+	}
+
+	if tcID := front.Req.ToolCall.ToolCallID; tcID != "" {
+		if it, ok := a.toolIndex[tcID]; ok && it.Tool != nil {
+			it.Tool.Approved = badge
+			if allow && !cancelTurn {
+				now := time.Now()
+				it.Tool.Status = "in_progress"
+				it.Tool.StartedAt = now
+				it.StartedAt = now
+			} else {
+				it.Tool.Status = "cancelled"
+				it.Tool.StartedAt = time.Time{}
+				it.Tool.EndedAt = time.Time{}
+			}
+		}
+	}
+
+	select {
+	case front.ReplyCh <- outcome:
+	default:
+	}
+	if len(a.permQueue) == 0 {
+		a.forceFocus = true
+	}
+	a.bumpViewCacheLocked()
+}
+
+func expandSwarmTargetNames(base string, args map[string]any) []string {
+	if rawTasks, ok := args["tasks"].([]any); ok && len(rawTasks) > 1 {
+		out := make([]string, len(rawTasks))
+		for i := range rawTasks {
+			out[i] = fmt.Sprintf("%s-%d", base, i+1)
+		}
+		return out
+	}
+	if nFloat, ok := args["n"].(float64); ok && int(nFloat) > 1 {
+		cnt := int(nFloat)
+		out := make([]string, cnt)
+		for i := range cnt {
+			out[i] = fmt.Sprintf("%s-%d", base, i+1)
+		}
+		return out
+	}
+	return []string{base}
+}
+
+func classifyOrchestrationBadges(role, agentType, workspaceMode string) []string {
+	var out []string
+	lower := strings.ToLower(role + " " + agentType)
+	switch {
+	case strings.Contains(lower, "sentinel"):
+		out = append(out, "sentinel")
+	case strings.Contains(lower, "orchestrator"):
+		out = append(out, "orchestrator")
+	case strings.Contains(lower, "challenger") || strings.Contains(lower, "critic"):
+		out = append(out, "critic")
+	case strings.Contains(lower, "auditor") || strings.Contains(lower, "verifier"):
+		out = append(out, "verifier")
+	case strings.EqualFold(agentType, "run_workflow"):
+		out = append(out, "workflow")
+	}
+	if workspaceMode != "" && workspaceMode != "inherit" {
+		out = append(out, "ws:"+workspaceMode)
+	}
+	return out
+}
+
+func compactSubagentModelBadge(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	base, _ := acp.SplitModelLabel(s)
+	s = firstNonEmptyStr(base, s)
+	for _, pfx := range []string{"Claude ", "Gemini ", "OpenAI "} {
+		if strings.HasPrefix(s, pfx) && len(s) > len(pfx) {
+			return strings.TrimSpace(s[len(pfx):])
+		}
+	}
+	return s
+}
+
+func readDiskSnippetSource(rawPath, cwd string) string {
+	norm := pathutil.NormalizeACPPath(rawPath)
+	if norm == "" {
+		return ""
+	}
+	if !filepath.IsAbs(norm) && cwd != "" {
+		norm = filepath.Join(cwd, norm)
+	}
+	info, err := os.Stat(norm)
+	if err != nil || info.IsDir() || info.Size() > 2*1024*1024 {
+		return ""
+	}
+	data, err := os.ReadFile(norm)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func extractQuestionPromptsFromArgs(args map[string]any) []string {
+	rawQs, ok := args["questions"]
+	if !ok {
+		return nil
+	}
+	list, ok := rawQs.([]any)
+	if !ok {
+		return nil
+	}
+	var prompts []string
+	for _, elem := range list {
+		if m, ok := elem.(map[string]any); ok {
+			if q, ok := m["question"].(string); ok && strings.TrimSpace(q) != "" {
+				prompts = append(prompts, strings.TrimSpace(q))
+			}
+		}
+	}
+	return prompts
+}
+
+func stringArg(args map[string]any, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := args[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return s, true
+			}
+		}
+	}
+	return "", false
+}

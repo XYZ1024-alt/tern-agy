@@ -2,6 +2,7 @@ package pathutil
 
 import (
 	"context"
+	"os"
 	"os/exec"
 )
 
@@ -20,15 +21,21 @@ func BackgroundCommandContext(ctx context.Context, name string, args ...string) 
 	return cmd
 }
 
-// RunHiddenOutput executes a non-interactive CLI helper and returns its standard
-// output. On Windows, the entire process tree is isolated onto a hidden WinSta0
-// desktop whenever permitted so detached grandchild helpers never flash a console window.
+// BindKillOnClose attaches proc to an OS lifecycle group (a kill-on-close Job
+// Object on Windows; a no-op elsewhere) so background helpers never outlive tagy
+// as orphan processes.
+func BindKillOnClose(proc *os.Process) error {
+	return bindKillOnClose(proc)
+}
+
+// RunHiddenOutput executes a non-interactive CLI helper without flashing a
+// console window on Windows and returns its standard output.
 func RunHiddenOutput(ctx context.Context, dir string, name string, args ...string) ([]byte, error) {
 	return runHiddenCapture(ctx, dir, false, name, args...)
 }
 
-// RunHiddenCombinedOutput executes a non-interactive CLI helper and returns its
-// combined standard output and standard error.
+// RunHiddenCombinedOutput executes a non-interactive CLI helper without flashing
+// a console window on Windows and returns its combined standard output and error.
 func RunHiddenCombinedOutput(ctx context.Context, dir string, name string, args ...string) ([]byte, error) {
 	return runHiddenCapture(ctx, dir, true, name, args...)
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +47,7 @@ type Conn struct {
 	w       io.WriteCloser
 	onReq   RequestHandler
 	onNotif NotificationHandler
+	onEOF   func() error
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -86,6 +88,21 @@ func NewConn(parent context.Context, r io.Reader, w io.WriteCloser, onReq Reques
 	go c.dispatchNotifications()
 	go c.readLoop()
 	return c
+}
+
+// setOnEOF installs an optional hook invoked when readLoop hits io.EOF so
+// subprocess transports can surface the real process exit / stderr error
+// instead of racing with ErrClosed.
+func (c *Conn) setOnEOF(fn func() error) {
+	c.mu.Lock()
+	c.onEOF = fn
+	c.mu.Unlock()
+}
+
+func (c *Conn) getOnEOF() func() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.onEOF
 }
 
 // Done closes when the connection terminates.
@@ -202,6 +219,17 @@ func (c *Conn) Notify(method string, params any) error {
 }
 
 func (c *Conn) writeJSON(v any) error {
+	c.mu.Lock()
+	if c.closed {
+		err := c.closeErr
+		c.mu.Unlock()
+		if err == nil {
+			err = ErrClosed
+		}
+		return err
+	}
+	c.mu.Unlock()
+
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -279,8 +307,14 @@ func (c *Conn) readLoop() {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				c.failWithError(ErrClosed)
+			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
+				eofErr := ErrClosed
+				if onEOF := c.getOnEOF(); errors.Is(err, io.EOF) && onEOF != nil && !c.isClosed() {
+					if resolved := onEOF(); resolved != nil {
+						eofErr = resolved
+					}
+				}
+				c.failWithError(eofErr)
 			} else {
 				c.failWithError(fmt.Errorf("acp read stream: %w", err))
 			}
@@ -370,6 +404,12 @@ func (c *Conn) handleServerRequest(rawID json.RawMessage, idStr string, method s
 		ID:      rawID,
 		Result:  res,
 	})
+}
+
+func (c *Conn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *Conn) failWithError(err error) {

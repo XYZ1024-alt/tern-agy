@@ -214,7 +214,11 @@ func findNearestOccurrenceLine(haystack, needle string, hintLine int) int {
 }
 
 func normalizeLF(s string) string {
-	return strings.ReplaceAll(s, "\r\n", "\n")
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
 }
 
 type editOp struct {
@@ -252,7 +256,7 @@ func computeEditOps(oldLines, newLines []string) []editOp {
 	}
 
 	midOld := oldLines[prefix:oldEnd]
-	midNew := oldLinesSlice(newLines, prefix, newEnd)
+	midNew := newLines[prefix:newEnd]
 	m, n := len(midOld), len(midNew)
 
 	if m == 0 {
@@ -309,8 +313,4 @@ func computeEditOps(oldLines, newLines []string) []editOp {
 		})
 	}
 	return ops
-}
-
-func oldLinesSlice(lines []string, start, end int) []string {
-	return lines[start:end]
 }

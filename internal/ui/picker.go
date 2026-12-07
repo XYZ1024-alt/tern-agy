@@ -21,8 +21,8 @@ type PickerChoice struct {
 }
 
 // PickerMenu manages state, search query editing, UTF-16 match highlights,
-// and keyboard navigation for `/model`, `/effort`, `/mode`, `/skills`, `/agents`,
-// and `/resume` pickers rendered directly in the `Layer` region via `ui.Picker`.
+// and keyboard navigation for `/model`, `/effort`, `/mode`, and `/resume`
+// pickers rendered directly at the `Layer` root via native `ui.Picker`.
 type PickerMenu struct {
 	Title          string
 	Subtitle       string
@@ -62,7 +62,7 @@ func (m *PickerMenu) SelectCurrent() {
 	m.Sel = 0
 }
 
-// HandleKey processes a keyboard event while the picker overlay is open.
+// HandleKey processes a keyboard event while the picker is open.
 func (m *PickerMenu) HandleKey(k tern.Key) (closeMenu bool, onPick func()) {
 	vis := m.VisibleIndices()
 	switch {
@@ -90,10 +90,9 @@ func (m *PickerMenu) HandleKey(k tern.Key) (closeMenu bool, onPick func()) {
 	return false, nil
 }
 
-// buildPickerNodeLocked renders Tern's native `ui.Picker` directly in the
-// `Layer` region. `ui.Picker` is itself an `inset: 0` modal glass sheet with its
-// own dimmed backdrop (`.pk-dim`), so wrapping it inside `ui.Overlay` collapses
-// `.sf-ov-card` to 0px height and clips the sheet completely.
+// buildPickerNodeLocked renders Tern's native `ui.Picker` directly at the `Layer`
+// root (never wrapped inside `ui.Overlay`), returning focus to the main composer
+// editor immediately when closed or confirmed.
 func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 	vis := m.VisibleIndices()
 	if len(vis) == 0 {
@@ -189,22 +188,32 @@ func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 		}
 	}
 
+	closeAndFocusEditor := func(cb func()) {
+		a.requestRedraw()
+		a.focusComposer()
+		if cb != nil {
+			go cb()
+		}
+	}
+
 	activateByID := func(itemID string) {
 		var cb func()
+		closed := false
 		a.mu.Lock()
 		if a.picker == m && !m.Loading {
 			for _, it := range m.Items {
 				if it.ID == itemID {
 					cb = it.OnPick
 					a.picker = nil
+					a.forceFocus = true
+					closed = true
 					break
 				}
 			}
 		}
 		a.mu.Unlock()
-		a.requestRedraw()
-		if cb != nil {
-			go cb()
+		if closed {
+			closeAndFocusEditor(cb)
 		}
 	}
 
@@ -215,8 +224,11 @@ func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 			Key:  "picker",
 			Role: "tagy.picker",
 			OnFocus: func(ev *tern.Focus) {
-				if a.surface != nil {
-					_ = a.surface.Focus(ev.ID)
+				a.mu.Lock()
+				sf := a.surface
+				a.mu.Unlock()
+				if sf != nil && !sf.Closed() {
+					_ = sf.Focus(ev.ID)
 				}
 			},
 			OnEdit: func(ev *tern.Edit) {
@@ -285,12 +297,17 @@ func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 					}
 				},
 				"close": func(*tern.Action) {
+					closed := false
 					a.mu.Lock()
 					if a.picker == m {
 						a.picker = nil
+						a.forceFocus = true
+						closed = true
 					}
 					a.mu.Unlock()
-					a.requestRedraw()
+					if closed {
+						closeAndFocusEditor(nil)
+					}
 				},
 				"clear": func(*tern.Action) {
 					a.mu.Lock()
@@ -316,7 +333,7 @@ func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 		Focus:       ui.FocusList,
 		State:       state,
 		Message:     ui.T(m.Error),
-		Empty:       ui.T("No saved " + firstNonEmptyStr(m.Noun, "options") + " found"),
+		Empty:       ui.T("No " + firstNonEmptyStr(m.Noun, "options") + " found"),
 		Total:       &totalCount,
 		Items:       catalogItems,
 		Order:       order,
@@ -350,19 +367,11 @@ func computeUTF16MatchRanges(label, query string) [][2]int {
 
 func normalizeKnownIcon(ic, fallback ui.IconName) ui.IconName {
 	switch ic {
-	case "", "model":
-		if ic == "model" {
-			return ui.IconSparkle
-		}
+	case "":
 		return fallback
+	case "model":
+		return ui.IconSparkle
 	default:
 		return ic
 	}
-}
-
-func disabledWhen(cond bool) ui.Disabled {
-	if cond {
-		return ui.Off
-	}
-	return ui.Disabled{}
 }

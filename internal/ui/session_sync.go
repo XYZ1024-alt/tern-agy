@@ -1,0 +1,1232 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
+)
+
+var canonicalThoughtOrder = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// ModelThoughtSpec holds the per-model `thought_level` capability dynamically
+// derived at runtime from live `agy acp` `SessionState` (`Models.AvailableModels`
+// and `ConfigOptions`).
+type ModelThoughtSpec struct {
+	Supported    bool
+	DefaultValue string
+	Options      []acp.ConfigChoice
+}
+
+func thoughtDisplayName(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "minimal":
+		return "Minimal"
+	case "low":
+		return "Low"
+	case "medium":
+		return "Medium"
+	case "high":
+		return "High"
+	case "xhigh":
+		return "Extra"
+	case "max":
+		return "Max"
+	default:
+		if value == "" {
+			return ""
+		}
+		return strings.ToUpper(value[:1]) + value[1:]
+	}
+}
+
+// warmupSessionOnStartup connects and initializes `agy acp` immediately on `RunTSP`
+// startup in the background (`NewSession`, or `LoadSession`/`ResumeSession` when
+// `--continue` or `--resume` was passed) while the composer stays editable.
+func (a *App) warmupSessionOnStartup() {
+	switch {
+	case a.opts.ResumeID != "":
+		if err := a.ensureConnectedAndLoad(a.ctx, a.opts.ResumeID); err != nil && !errors.Is(err, context.Canceled) {
+			a.pushToast("error", "Resume failed: "+err.Error())
+		}
+	case a.opts.ContinueLast:
+		if err := a.continueLatestSession(a.ctx); err != nil && !errors.Is(err, context.Canceled) {
+			a.pushToast("info", err.Error())
+			_, _, _ = a.ensureSession(a.ctx)
+		}
+	default:
+		_, _, _ = a.ensureSession(a.ctx)
+	}
+
+	if initPrompt := strings.TrimSpace(a.opts.InitialPrompt); initPrompt != "" {
+		a.SubmitPrompt(initPrompt)
+	}
+}
+
+// ensureClient connects and initializes `agy acp` if not already running.
+func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
+	a.mu.Lock()
+	if a.client != nil {
+		cl := a.client
+		a.mu.Unlock()
+		return cl, nil
+	}
+	a.mu.Unlock()
+
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+
+	a.mu.Lock()
+	if a.client != nil {
+		cl := a.client
+		a.mu.Unlock()
+		return cl, nil
+	}
+	a.connState = "starting"
+	a.connErr = ""
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	cl, err := a.startBackend(a.ctx, acp.Config{
+		Binary:        a.opts.AgyBinary,
+		Cwd:           a.cwd,
+		AddDirs:       a.opts.AddDirs,
+		Sandbox:       a.opts.Sandbox,
+		ClientName:    "tagy",
+		ClientVersion: a.opts.Version,
+		Callbacks: acp.Callbacks{
+			OnUpdate:      a.onSessionUpdate,
+			OnPermission:  a.onPermissionRequest,
+			OnElicitation: a.onElicitationRequest,
+			OnExit:        a.onBackendExit,
+		},
+	})
+	if err != nil {
+		a.mu.Lock()
+		a.connState = "error"
+		a.connErr = err.Error()
+		a.mu.Unlock()
+		a.requestRedraw()
+		return nil, err
+	}
+
+	initRes, err := cl.Initialize(ctx)
+	if err != nil {
+		_ = cl.Close()
+		a.mu.Lock()
+		a.connState = "error"
+		a.connErr = err.Error()
+		a.mu.Unlock()
+		a.requestRedraw()
+		return nil, err
+	}
+
+	a.mu.Lock()
+	a.client = cl
+	if initRes.AgentInfo.Version != "" {
+		a.agentVer = initRes.AgentInfo.Version
+	}
+	// Default to true unless explicitly false when AgentInfo is populated; `session/load`
+	// gracefully falls back to `session/resume` on RPC method-not-found as well.
+	a.canLoadSession = initRes.AgentCapabilities.LoadSession || initRes.AgentInfo.Name != ""
+	a.connState = "ready"
+	a.connErr = ""
+	a.mu.Unlock()
+	a.requestRedraw()
+	return cl, nil
+}
+
+// ensureSession guarantees both a live `agy acp` client and an active `sessionId`,
+// serializing concurrent callers so background warmup and user prompts share one session.
+func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
+	cl, err := a.ensureClient(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+
+	a.mu.Lock()
+	if a.sessionID != "" {
+		sid := a.sessionID
+		a.mu.Unlock()
+		return cl, sid, nil
+	}
+	a.mu.Unlock()
+
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+
+	a.mu.Lock()
+	if a.client != nil && a.sessionID != "" {
+		cl = a.client
+		sid := a.sessionID
+		a.mu.Unlock()
+		return cl, sid, nil
+	}
+	a.creatingSession = true
+	a.mu.Unlock()
+
+	st, err := cl.NewSession(ctx, a.cwd)
+	if err != nil {
+		a.mu.Lock()
+		a.creatingSession = false
+		a.mu.Unlock()
+		return nil, "", err
+	}
+
+	a.mu.Lock()
+	sid := st.SessionID
+	a.sessionID = sid
+	wantModel := a.preferredModel
+	wantEffort := a.preferredEffort
+	wantMode := a.preferredMode
+	a.observeSessionCatalogLocked(st)
+	a.mu.Unlock()
+
+	a.syncSessionPreferencesOnState(ctx, cl, st, wantModel, wantEffort, wantMode)
+	cl.FlushNotifications(ctx)
+
+	a.mu.Lock()
+	a.creatingSession = false
+	a.applySessionStateLocked(st)
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	return cl, sid, nil
+}
+
+func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string) error {
+	cl, err := a.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+
+	a.mu.Lock()
+	wantModel := a.preferredModel
+	wantEffort := a.preferredEffort
+	wantMode := a.preferredMode
+	a.turns = nil
+	a.toolIndex = make(map[string]*TurnItem)
+	a.refreshingNotices = nil
+	a.usageReports = nil
+	a.liveTimers = nil
+	a.plan = nil
+	a.replaying = true
+	a.creatingSession = true
+	a.sessionID = targetSessionID
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	st, err := cl.LoadSession(ctx, targetSessionID, a.cwd)
+	if err != nil {
+		var rpcErr *acp.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+			st, err = cl.ResumeSession(ctx, targetSessionID, a.cwd)
+		}
+	}
+	if err == nil && st != nil {
+		a.mu.Lock()
+		a.observeSessionCatalogLocked(st)
+		a.mu.Unlock()
+		a.syncSessionPreferencesOnState(ctx, cl, st, wantModel, wantEffort, wantMode)
+	}
+	cl.FlushNotifications(ctx)
+
+	a.mu.Lock()
+	a.replaying = false
+	a.creatingSession = false
+	if err == nil {
+		a.applySessionStateLocked(st)
+		a.finalizeReplayedTurnsLocked()
+	} else {
+		a.sessionID = ""
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+	return err
+}
+
+func (a *App) continueLatestSession(ctx context.Context) error {
+	cl, err := a.ensureClient(ctx)
+	if err != nil {
+		return err
+	}
+	list, err := cl.ListSessions(ctx, a.cwd)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		return errors.New("no saved conversations found; starting fresh")
+	}
+	chosen := ""
+	for _, s := range list {
+		if pathutil.SameDir(s.Cwd, a.cwd) {
+			chosen = s.SessionID
+			break
+		}
+	}
+	if chosen == "" {
+		chosen = list[0].SessionID
+	}
+	return a.ensureConnectedAndLoad(ctx, chosen)
+}
+
+func (a *App) syncSessionPreferencesOnState(ctx context.Context, cl *acp.Client, st *acp.SessionState, wantModel, wantEffort, wantMode string) {
+	if cl == nil || st == nil || st.SessionID == "" {
+		return
+	}
+	if len(st.ConfigOptions) > 0 {
+		st.ConfigOptions = a.syncSessionConfigOptions(ctx, cl, st.SessionID, st.ConfigOptions, st.Models.CurrentModelID, wantModel, wantEffort, wantMode)
+		if m, ok := acp.FindConfig(st.ConfigOptions, "model"); ok && m.CurrentValue != "" {
+			st.Models.CurrentModelID = m.CurrentValue
+		}
+		if md, ok := acp.FindConfig(st.ConfigOptions, "mode"); ok && md.CurrentValue != "" {
+			st.Modes.CurrentModeID = md.CurrentValue
+		}
+		return
+	}
+	wantMode = strings.TrimSpace(wantMode)
+	if wantMode != "" && st.Modes.CurrentModeID != "" && !strings.EqualFold(st.Modes.CurrentModeID, wantMode) {
+		if len(st.Modes.AvailableModes) == 0 || modeExistsInDescriptors(st.Modes.AvailableModes, wantMode) {
+			if updated, setErr := cl.SetConfigOption(ctx, st.SessionID, "mode", wantMode); setErr == nil {
+				if len(updated) > 0 {
+					st.ConfigOptions = updated
+				}
+				st.Modes.CurrentModeID = wantMode
+			}
+		}
+	}
+}
+
+func (a *App) syncSessionConfigOptions(ctx context.Context, cl *acp.Client, sid string, serverOpts []acp.ConfigOption, fallbackModelID, wantModel, wantEffort, wantMode string) []acp.ConfigOption {
+	if cl == nil || sid == "" {
+		return serverOpts
+	}
+	if strings.TrimSpace(wantModel) != "" {
+		curModel := fallbackModelID
+		if m, ok := acp.FindConfig(serverOpts, "model"); ok {
+			curModel = m.CurrentValue
+		}
+		if targetModel := resolveConfigChoice(serverOpts, "model", wantModel); targetModel != "" && targetModel != curModel {
+			if updated, setErr := cl.SetConfigOption(ctx, sid, "model", targetModel); setErr == nil && len(updated) > 0 {
+				serverOpts = updated
+			}
+		}
+	}
+	if tl, hasTL := acp.FindConfig(serverOpts, "thought_level"); hasTL && strings.TrimSpace(wantEffort) != "" {
+		targetEffort := resolveThoughtChoiceWithClamp(tl.Options, wantEffort)
+		if targetEffort != "" && targetEffort != tl.CurrentValue {
+			if updated, setErr := cl.SetConfigOption(ctx, sid, "thought_level", targetEffort); setErr == nil && len(updated) > 0 {
+				serverOpts = updated
+			}
+		}
+	}
+	wantMode = strings.TrimSpace(wantMode)
+	if wantMode != "" {
+		if md, hasMode := acp.FindConfig(serverOpts, "mode"); hasMode {
+			if targetMode := resolveConfigChoice(serverOpts, "mode", wantMode); targetMode != "" && targetMode != md.CurrentValue {
+				if updated, setErr := cl.SetConfigOption(ctx, sid, "mode", targetMode); setErr == nil && len(updated) > 0 {
+					serverOpts = updated
+				}
+			}
+		}
+	}
+	return serverOpts
+}
+
+func (a *App) observeSessionCatalogLocked(st *acp.SessionState) {
+	if st == nil {
+		return
+	}
+	if st.Meta.Antigravity.Tier.Name != "" {
+		a.tierName = st.Meta.Antigravity.Tier.Name
+	}
+	if len(st.Models.AvailableModels) > 0 {
+		a.availableModels = slices.Clone(st.Models.AvailableModels)
+	}
+	if len(st.Modes.AvailableModes) > 0 {
+		a.availableModes = slices.Clone(st.Modes.AvailableModes)
+	}
+	if len(st.ConfigOptions) > 0 {
+		a.observeLiveConfigOptionsLocked(st.ConfigOptions)
+	}
+	if len(a.availableModels) > 0 {
+		a.deriveModelThoughtsLocked(a.availableModels)
+	}
+}
+
+func (a *App) applySessionStateLocked(st *acp.SessionState) {
+	if st == nil {
+		return
+	}
+	if st.SessionID != "" {
+		a.sessionID = st.SessionID
+	}
+	a.observeSessionCatalogLocked(st)
+	if len(st.ConfigOptions) > 0 {
+		a.syncDisplayFromConfigOptionsLocked()
+		return
+	}
+	if st.Models.CurrentModelID != "" && a.modelValue == "" {
+		a.modelValue = st.Models.CurrentModelID
+		a.modelLabel = st.Models.CurrentModelID
+	}
+	if st.Modes.CurrentModeID != "" {
+		a.modeValue = st.Modes.CurrentModeID
+		a.modeLabel = a.lookupModeDisplayNameLocked(st.Modes.CurrentModeID)
+	}
+}
+
+func (a *App) updateConfigOptionsLocked(opts []acp.ConfigOption) {
+	if len(opts) == 0 {
+		return
+	}
+	a.observeLiveConfigOptionsLocked(opts)
+	a.syncDisplayFromConfigOptionsLocked()
+}
+
+func (a *App) observeLiveConfigOptionsLocked(opts []acp.ConfigOption) {
+	a.configOpts = cloneConfigOptions(opts)
+	if a.modelThoughts == nil {
+		a.modelThoughts = make(map[string]ModelThoughtSpec)
+	}
+	modelOpt, hasModel := acp.FindConfig(opts, "model")
+	if !hasModel || modelOpt.CurrentValue == "" {
+		return
+	}
+	curModel := modelOpt.CurrentValue
+	if tl, hasTL := acp.FindConfig(opts, "thought_level"); hasTL && len(tl.Options) > 0 {
+		prev := a.modelThoughts[curModel]
+		defVal := prev.DefaultValue
+		if defVal == "" || matchChoiceValue(tl.Options, defVal) == "" {
+			defVal = tl.CurrentValue
+		}
+		a.modelThoughts[curModel] = ModelThoughtSpec{
+			Supported:    true,
+			DefaultValue: defVal,
+			Options:      slices.Clone(tl.Options),
+		}
+	} else {
+		a.modelThoughts[curModel] = ModelThoughtSpec{Supported: false}
+	}
+}
+
+// deriveModelThoughtsLocked derives per-model `thought_level` support and choices
+// directly from `SessionState.Models.AvailableModels` + `ConfigOptions` with zero
+// hardcoded model tables.
+func (a *App) deriveModelThoughtsLocked(available []acp.ModelDescriptor) {
+	modelOpt, ok := acp.FindConfig(a.configOpts, "model")
+	if !ok || len(modelOpt.Options) == 0 {
+		return
+	}
+	if a.modelThoughts == nil {
+		a.modelThoughts = make(map[string]ModelThoughtSpec, len(modelOpt.Options))
+	}
+
+	exactModels := make(map[string]bool, len(modelOpt.Options))
+	for _, ch := range modelOpt.Options {
+		exactModels[ch.Value] = true
+	}
+
+	for _, ch := range modelOpt.Options {
+		base := ch.Value
+		sawExact := false
+		defaultVal := ""
+		var seenLevels []string
+
+		for _, desc := range available {
+			if desc.ModelID == base {
+				sawExact = true
+				continue
+			}
+			if exactModels[desc.ModelID] || !strings.HasPrefix(desc.ModelID, base+"-") {
+				continue
+			}
+			lvl := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(desc.ModelID, base+"-")))
+			if !isKnownThoughtSuffix(lvl, desc.Name) {
+				continue
+			}
+			if defaultVal == "" {
+				defaultVal = lvl
+			}
+			if !slices.Contains(seenLevels, lvl) {
+				seenLevels = append(seenLevels, lvl)
+			}
+		}
+
+		switch {
+		case len(seenLevels) > 0:
+			a.modelThoughts[base] = ModelThoughtSpec{
+				Supported:    true,
+				DefaultValue: defaultVal,
+				Options:      orderThoughtChoices(seenLevels),
+			}
+		case sawExact:
+			a.modelThoughts[base] = ModelThoughtSpec{Supported: false}
+		}
+	}
+}
+
+func (a *App) syncDisplayFromConfigOptionsLocked() {
+	if m, ok := acp.FindConfig(a.configOpts, "model"); ok && m.CurrentValue != "" {
+		a.modelValue = m.CurrentValue
+		rawLbl := m.CurrentLabel()
+		short, _ := acp.SplitModelLabel(rawLbl)
+		a.modelLabel = firstNonEmptyStr(short, rawLbl, m.CurrentValue)
+		a.welcomeModel = rawLbl
+	}
+	if eff, ok := acp.FindConfig(a.configOpts, "thought_level"); ok {
+		a.effortValue = eff.CurrentValue
+		a.effortLabel = strings.ToLower(eff.CurrentValue)
+	} else {
+		a.effortValue = ""
+		a.effortLabel = ""
+	}
+	if md, ok := acp.FindConfig(a.configOpts, "mode"); ok && md.CurrentValue != "" {
+		a.modeValue = md.CurrentValue
+		a.modeLabel = firstNonEmptyStr(md.CurrentLabel(), prettyModeName(md.CurrentValue))
+	}
+}
+
+func (a *App) lookupModeDisplayNameLocked(modeID string) string {
+	if mdOpt, ok := acp.FindConfig(a.configOpts, "mode"); ok {
+		for _, ch := range mdOpt.Options {
+			if strings.EqualFold(ch.Value, modeID) && ch.Name != "" {
+				return ch.Name
+			}
+		}
+	}
+	for _, d := range a.availableModes {
+		if strings.EqualFold(d.ID, modeID) && d.Name != "" {
+			return d.Name
+		}
+	}
+	return prettyModeName(modeID)
+}
+
+func (a *App) canPersistSettingsLocked() bool {
+	return a.opts.StartBackend == nil || a.opts.HomeDir != ""
+}
+
+func (a *App) persistUserPreferencesAsync(configID, baseModelLabel, effortVal, modeVal string) {
+	a.mu.Lock()
+	ok := a.canPersistSettingsLocked()
+	homeDir := a.opts.HomeDir
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	var patch acp.UserPreferences
+	switch configID {
+	case "model", "thought_level":
+		if strings.TrimSpace(baseModelLabel) == "" {
+			return
+		}
+		patch = acp.UserPreferences{
+			BaseModel:   baseModelLabel,
+			Effort:      effortVal,
+			ClearEffort: strings.TrimSpace(effortVal) == "",
+		}
+	case "mode":
+		if strings.TrimSpace(modeVal) == "" {
+			return
+		}
+		patch = acp.UserPreferences{Mode: modeVal}
+	default:
+		return
+	}
+	_ = acp.SaveUserPreferences(homeDir, patch)
+}
+
+// CycleMode steps through real available execution modes (`Shift+Tab`) reported
+// by live `agy acp` `SessionState` (`ConfigOptions` / `Modes.AvailableModes`).
+func (a *App) CycleMode() {
+	a.mu.Lock()
+	var modes []string
+	if opt, ok := acp.FindConfig(a.configOpts, "mode"); ok && len(opt.Options) > 0 {
+		for _, ch := range opt.Options {
+			if ch.Value != "" {
+				modes = append(modes, ch.Value)
+			}
+		}
+	} else if len(a.availableModes) > 0 {
+		for _, m := range a.availableModes {
+			if m.ID != "" {
+				modes = append(modes, m.ID)
+			}
+		}
+	}
+	if len(modes) == 0 {
+		modes = fallbackModeCycle
+	}
+	idx := slices.IndexFunc(modes, func(m string) bool { return strings.EqualFold(m, a.modeValue) })
+	next := modes[(idx+1)%len(modes)]
+	a.applyOptimisticOptionLocked("mode", next)
+	a.preferredMode = a.modeValue
+	modeVal := a.modeValue
+	cl := a.client
+	sid := a.sessionID
+	a.mu.Unlock()
+
+	a.persistUserPreferencesAsync("mode", "", "", modeVal)
+	a.requestRedraw()
+
+	if cl != nil && sid != "" {
+		if err := a.applyConfigOption(a.ctx, cl, sid, "mode", next); err != nil {
+			a.pushToast("error", "Failed to switch mode: "+err.Error())
+		} else {
+			a.mu.Lock()
+			a.preferredMode = a.modeValue
+			confirmedMode := a.modeValue
+			a.mu.Unlock()
+			a.persistUserPreferencesAsync("mode", "", "", confirmedMode)
+		}
+	}
+}
+
+// SetOptionByUser updates `model`, `thought_level`, or `mode`, synchronizing with
+// the active `agy acp` session via `SetConfigOption` and persisting losslessly to
+// `~/.gemini/antigravity-cli/settings.json`.
+func (a *App) SetOptionByUser(configID, value string) {
+	a.mu.Lock()
+	hasLiveOpts := len(a.configOpts) > 0
+	if configID == "thought_level" && hasLiveOpts {
+		if _, ok := acp.FindConfig(a.configOpts, "thought_level"); !ok {
+			modelName := firstNonEmptyStr(a.modelLabel, "Current model")
+			a.enqueueToastLocked(ui.ToneInfo, modelName+" does not use configurable thinking levels")
+			a.mu.Unlock()
+			a.requestRedraw()
+			return
+		}
+	}
+
+	resolved := strings.TrimSpace(value)
+	if hasLiveOpts {
+		matched := resolveConfigChoice(a.configOpts, configID, value)
+		if matched == "" {
+			if cfg, ok := acp.FindConfig(a.configOpts, configID); ok && len(cfg.Options) > 0 {
+				a.enqueueToastLocked(ui.ToneWarning, fmt.Sprintf("%q is not available for %s", resolved, firstNonEmptyStr(a.modelLabel, cfg.Name)))
+				a.mu.Unlock()
+				a.requestRedraw()
+				return
+			}
+		} else {
+			resolved = matched
+		}
+	} else if configID == "mode" && len(a.availableModes) > 0 {
+		if mID := matchModeDescriptor(a.availableModes, value); mID != "" {
+			resolved = mID
+		}
+	}
+
+	prevPreferredEffort := a.preferredEffort
+	a.applyOptimisticOptionLocked(configID, resolved)
+	switch configID {
+	case "model":
+		a.preferredModel = a.modelValue
+		if a.effortValue != "" {
+			a.preferredEffort = a.effortValue
+		}
+	case "thought_level":
+		a.preferredEffort = a.effortValue
+	case "mode":
+		a.preferredMode = a.modeValue
+	}
+	modelLbl := a.modelLabel
+	effVal := a.effortValue
+	modeVal := a.modeValue
+	cl := a.client
+	sid := a.sessionID
+	a.mu.Unlock()
+
+	a.persistUserPreferencesAsync(configID, modelLbl, effVal, modeVal)
+	a.requestRedraw()
+
+	if cl != nil && sid != "" {
+		if err := a.applyConfigOption(a.ctx, cl, sid, configID, resolved); err != nil {
+			a.pushToast("error", err.Error())
+			return
+		}
+		// When switching models, if the user had a preferred effort level that differs
+		// from the new model's backend default, apply or clamp it cleanly.
+		if configID == "model" && prevPreferredEffort != "" {
+			a.mu.Lock()
+			tlOpt, hasTL := acp.FindConfig(a.configOpts, "thought_level")
+			a.mu.Unlock()
+			if hasTL {
+				targetEff := resolveThoughtChoiceWithClamp(tlOpt.Options, prevPreferredEffort)
+				if targetEff != "" && targetEff != tlOpt.CurrentValue {
+					_ = a.applyConfigOption(a.ctx, cl, sid, "thought_level", targetEff)
+				}
+			}
+		}
+		a.mu.Lock()
+		switch configID {
+		case "model":
+			a.preferredModel = a.modelValue
+			if a.effortValue != "" {
+				a.preferredEffort = a.effortValue
+			}
+		case "thought_level":
+			a.preferredEffort = a.effortValue
+		case "mode":
+			a.preferredMode = a.modeValue
+		}
+		cModelLbl := a.modelLabel
+		cEffVal := a.effortValue
+		cModeVal := a.modeValue
+		a.mu.Unlock()
+		a.persistUserPreferencesAsync(configID, cModelLbl, cEffVal, cModeVal)
+	}
+}
+
+func (a *App) applyConfigOption(ctx context.Context, cl *acp.Client, sid, configID, value string) error {
+	opts, err := cl.SetConfigOption(ctx, sid, configID, value)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.updateConfigOptionsLocked(opts)
+	a.mu.Unlock()
+	a.requestRedraw()
+	return nil
+}
+
+func (a *App) applyOptimisticOptionLocked(configID, value string) {
+	switch configID {
+	case "model":
+		for i := range a.configOpts {
+			if strings.EqualFold(a.configOpts[i].ID, "model") {
+				a.configOpts[i].CurrentValue = value
+				break
+			}
+		}
+		a.modelValue = value
+		if mOpt, ok := acp.FindConfig(a.configOpts, "model"); ok {
+			lbl := mOpt.CurrentLabel()
+			short, _ := acp.SplitModelLabel(lbl)
+			a.modelLabel = firstNonEmptyStr(short, lbl, value)
+			a.welcomeModel = firstNonEmptyStr(lbl, value)
+		} else {
+			base, _ := acp.SplitModelLabel(value)
+			a.modelLabel = firstNonEmptyStr(base, value)
+			a.welcomeModel = value
+		}
+
+		if spec, known := a.modelThoughts[value]; known {
+			if !spec.Supported || len(spec.Options) == 0 {
+				a.removeThoughtConfigOptionLocked()
+				a.effortValue = ""
+				a.effortLabel = ""
+			} else {
+				wantEff := firstNonEmptyStr(a.effortValue, a.preferredEffort, spec.DefaultValue)
+				chosen := resolveThoughtChoiceWithClamp(spec.Options, wantEff)
+				if chosen == "" {
+					chosen = firstNonEmptyStr(matchChoiceValue(spec.Options, spec.DefaultValue), spec.Options[0].Value)
+				}
+				a.setThoughtConfigOptionLocked(chosen, spec.Options)
+				a.effortValue = chosen
+				a.effortLabel = strings.ToLower(chosen)
+			}
+		}
+
+	case "thought_level":
+		norm := strings.ToLower(strings.TrimSpace(value))
+		if norm == "extra" {
+			norm = "xhigh"
+		}
+		for i := range a.configOpts {
+			if strings.EqualFold(a.configOpts[i].ID, "thought_level") {
+				a.configOpts[i].CurrentValue = norm
+				break
+			}
+		}
+		a.effortValue = norm
+		a.effortLabel = norm
+
+	case "mode":
+		for i := range a.configOpts {
+			if strings.EqualFold(a.configOpts[i].ID, "mode") {
+				a.configOpts[i].CurrentValue = value
+				break
+			}
+		}
+		a.modeValue = value
+		a.modeLabel = a.lookupModeDisplayNameLocked(value)
+	}
+}
+
+func (a *App) removeThoughtConfigOptionLocked() {
+	a.configOpts = slices.DeleteFunc(a.configOpts, func(opt acp.ConfigOption) bool {
+		return strings.EqualFold(opt.ID, "thought_level") || strings.EqualFold(opt.Category, "thought_level")
+	})
+}
+
+func (a *App) setThoughtConfigOptionLocked(current string, choices []acp.ConfigChoice) {
+	tl := acp.ConfigOption{
+		ID:           "thought_level",
+		Name:         "Thinking Level",
+		Category:     "thought_level",
+		Type:         "select",
+		CurrentValue: current,
+		Options:      slices.Clone(choices),
+	}
+	for i := range a.configOpts {
+		if strings.EqualFold(a.configOpts[i].ID, "thought_level") || strings.EqualFold(a.configOpts[i].Category, "thought_level") {
+			a.configOpts[i] = tl
+			return
+		}
+	}
+	for i := range a.configOpts {
+		if strings.EqualFold(a.configOpts[i].ID, "model") {
+			a.configOpts = slices.Insert(a.configOpts, i+1, tl)
+			return
+		}
+	}
+	a.configOpts = append(a.configOpts, tl)
+}
+
+// OpenConfigPicker opens the native `ui.Picker` directly at the `Layer` root for
+// `/model`, `/effort` (`thought_level`), or `/mode`.
+func (a *App) OpenConfigPicker(configID, title string, icon ui.IconName, placeholder string) {
+	menu := &PickerMenu{
+		Title:       title,
+		Subtitle:    "Antigravity ACP",
+		Icon:        icon,
+		Placeholder: placeholder,
+		Noun:        "options",
+		Loading:     true,
+	}
+	a.mu.Lock()
+	choices := a.buildConfigChoicesLocked(configID)
+	hasOpts := len(choices) > 0
+	if !hasOpts && configID == "thought_level" && len(a.configOpts) > 0 {
+		if _, ok := acp.FindConfig(a.configOpts, "thought_level"); !ok {
+			a.enqueueToastLocked(ui.ToneInfo, firstNonEmptyStr(a.modelLabel, "Current model")+" does not use configurable thinking levels")
+			a.mu.Unlock()
+			a.requestRedraw()
+			return
+		}
+	}
+	if hasOpts {
+		menu.Loading = false
+		menu.Items = choices
+		menu.SelectCurrent()
+	}
+	a.closeTransientPanelsLocked()
+	a.picker = menu
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	if hasOpts {
+		return
+	}
+
+	_, _, err := a.ensureSession(a.ctx)
+	a.mu.Lock()
+	shouldClose := false
+	if a.picker == menu {
+		menu.Loading = false
+		if err != nil {
+			menu.Error = err.Error()
+		} else if configID == "thought_level" {
+			if _, ok := acp.FindConfig(a.configOpts, "thought_level"); !ok {
+				a.enqueueToastLocked(ui.ToneInfo, firstNonEmptyStr(a.modelLabel, "Current model")+" does not use configurable thinking levels")
+				a.picker = nil
+				a.forceFocus = true
+				shouldClose = true
+			}
+		}
+		if !shouldClose && err == nil {
+			menu.Items = a.buildConfigChoicesLocked(configID)
+			menu.SelectCurrent()
+		}
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+	if shouldClose {
+		a.focusComposer()
+	}
+}
+
+func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
+	if opt, ok := acp.FindConfig(a.configOpts, configID); ok && len(opt.Options) > 0 {
+		out := make([]PickerChoice, 0, len(opt.Options))
+		for _, ch := range opt.Options {
+			val := ch.Value
+			label := firstNonEmptyStr(ch.Name, ch.Value)
+			detail := strings.TrimSpace(ch.Description)
+			var badges []string
+			if ch.Name != "" && ch.Value != "" && !strings.EqualFold(ch.Name, ch.Value) {
+				badges = append(badges, ch.Value)
+			}
+			out = append(out, PickerChoice{
+				ID:      val,
+				Label:   label,
+				Detail:  detail,
+				Badges:  badges,
+				Current: val == opt.CurrentValue,
+				OnPick: func() {
+					a.SetOptionByUser(opt.ID, val)
+				},
+			})
+		}
+		return out
+	}
+
+	if configID == "mode" && len(a.availableModes) > 0 {
+		out := make([]PickerChoice, 0, len(a.availableModes))
+		for _, md := range a.availableModes {
+			val := md.ID
+			label := firstNonEmptyStr(md.Name, prettyModeName(val))
+			var badges []string
+			if !strings.EqualFold(label, val) {
+				badges = append(badges, val)
+			}
+			out = append(out, PickerChoice{
+				ID:      val,
+				Label:   label,
+				Detail:  strings.TrimSpace(md.Description),
+				Badges:  badges,
+				Current: strings.EqualFold(val, a.modeValue),
+				OnPick: func() {
+					a.SetOptionByUser("mode", val)
+				},
+			})
+		}
+		return out
+	}
+	return nil
+}
+
+// OpenResumePicker opens the native `ui.Picker` directly at the `Layer` root
+// listing saved conversations from `agy acp` `session/list`.
+func (a *App) OpenResumePicker() {
+	menu := &PickerMenu{
+		Title:       "Resume Conversation",
+		Subtitle:    pathutil.DisplayPath(a.cwd, ""),
+		Icon:        ui.IconHistory,
+		Size:        ui.SizeLG,
+		Layout:      ui.LayoutCards,
+		Placeholder: "Search saved conversations…",
+		Noun:        "conversations",
+		Loading:     true,
+	}
+	a.mu.Lock()
+	a.closeTransientPanelsLocked()
+	a.picker = menu
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	cl, err := a.ensureClient(a.ctx)
+	if err != nil {
+		a.mu.Lock()
+		if a.picker == menu {
+			menu.Loading = false
+			menu.Error = err.Error()
+		}
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
+	sessions, err := cl.ListSessions(a.ctx, a.cwd)
+	a.mu.Lock()
+	if a.picker == menu {
+		menu.Loading = false
+		if err != nil {
+			menu.Error = err.Error()
+		} else {
+			curID := a.sessionID
+			var localList, otherList []acp.SessionSummary
+			for _, s := range sessions {
+				if pathutil.SameDir(s.Cwd, a.cwd) {
+					localList = append(localList, s)
+				} else {
+					otherList = append(otherList, s)
+				}
+			}
+			ordered := append(localList, otherList...)
+			for _, s := range ordered {
+				sid := s.SessionID
+				cleanTitle := firstLineOnly(strings.TrimSpace(s.Title))
+				title := firstNonEmptyStr(cleanTitle, sid)
+				dispDir := pathutil.DisplayPath(s.Cwd, "")
+				ts := shortTimestamp(strings.TrimSpace(s.UpdatedAt))
+				var badges []string
+				if pathutil.SameDir(s.Cwd, a.cwd) {
+					badges = append(badges, "this folder")
+				}
+				var pvLines []string
+				pvLines = append(pvLines, "### "+title, "", "- **Session ID**: `"+sid+"`")
+				if dispDir != "" {
+					pvLines = append(pvLines, "- **Directory**: `"+dispDir+"`")
+				}
+				if ts != "" {
+					pvLines = append(pvLines, "- **Updated**: `"+ts+"`")
+				}
+				menu.Items = append(menu.Items, PickerChoice{
+					ID:      sid,
+					Label:   title,
+					Detail:  joinNonEmptyStr(" · ", dispDir, ts),
+					Badges:  badges,
+					Current: sid == curID,
+					Preview: strings.Join(pvLines, "\n"),
+					OnPick: func() {
+						if err := a.ensureConnectedAndLoad(a.ctx, sid); err != nil {
+							a.pushToast("error", "Failed to load conversation: "+err.Error())
+						}
+					},
+				})
+			}
+			menu.SelectCurrent()
+		}
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+// ResetToNewSession clears the transcript, preserves the user's active model,
+// thinking effort, and execution mode (re-reading `settings.json` when present),
+// and warms up a fresh session asynchronously when an ACP client is already live.
+func (a *App) ResetToNewSession() {
+	a.mu.Lock()
+	cl := a.client
+	oldSid := a.sessionID
+	wasRunning := a.running
+	bangCancel := a.localCmdCancel
+	tty := a.tty
+	cwdBase := filepath.Base(a.cwd)
+
+	a.drainBlockedRequestsLocked(true)
+	a.turns = nil
+	a.toolIndex = make(map[string]*TurnItem)
+	a.refreshingNotices = nil
+	a.usageReports = nil
+	clear(a.foldOverrides)
+	clear(a.liveTimers)
+	a.plan = nil
+	a.showPlan = false
+	a.picker = nil
+	a.showShortcuts = false
+	a.completion.Close()
+	a.sessionID = ""
+	a.sessionName = ""
+	a.usedTokens = 0
+	a.contextWindow = 0
+	a.queue = nil
+	a.pendingImages = nil
+	a.localCmdCancel = nil
+	a.running = false
+	a.forceFocus = true
+	a.lastAct = Activity{State: "idle"}
+
+	if a.canPersistSettingsLocked() {
+		if prefs, err := acp.LoadUserPreferences(a.opts.HomeDir); err == nil && prefs.Exists {
+			if prefs.HasModel {
+				a.preferredModel = prefs.BaseModel
+				if prefs.Effort != "" {
+					a.preferredEffort = prefs.Effort
+				}
+			}
+			if prefs.HasMode {
+				a.preferredMode = firstNonEmptyStr(prefs.Mode, "default")
+			} else {
+				a.preferredMode = "auto"
+			}
+		}
+	}
+
+	if a.preferredModel != "" {
+		resolvedModel := resolveConfigChoice(a.configOpts, "model", a.preferredModel)
+		if resolvedModel == "" {
+			resolvedModel = a.preferredModel
+		}
+		a.applyOptimisticOptionLocked("model", resolvedModel)
+	}
+	if a.preferredEffort != "" {
+		if tlOpt, ok := acp.FindConfig(a.configOpts, "thought_level"); ok {
+			if targetEff := resolveThoughtChoiceWithClamp(tlOpt.Options, a.preferredEffort); targetEff != "" {
+				a.applyOptimisticOptionLocked("thought_level", targetEff)
+			}
+		} else if len(a.configOpts) == 0 {
+			a.applyOptimisticOptionLocked("thought_level", a.preferredEffort)
+		}
+	}
+	if a.preferredMode != "" {
+		resolvedMode := resolveConfigChoice(a.configOpts, "mode", a.preferredMode)
+		if resolvedMode == "" {
+			resolvedMode = a.preferredMode
+		}
+		a.applyOptimisticOptionLocked("mode", resolvedMode)
+	}
+	a.mu.Unlock()
+
+	if bangCancel != nil {
+		bangCancel()
+	}
+	if wasRunning && cl != nil && oldSid != "" {
+		_ = cl.Cancel(oldSid)
+	}
+	if tty != nil {
+		tty.SetTitle("Antigravity · " + cwdBase)
+	}
+	a.requestRedraw()
+	a.focusComposer()
+
+	// Pre-warm the replacement session asynchronously if the ACP client is already running.
+	if cl != nil {
+		go func() {
+			_, _, _ = a.ensureSession(a.ctx)
+		}()
+	}
+}
+
+func (a *App) onBackendExit(err error) {
+	a.mu.Lock()
+	a.client = nil
+	a.sessionID = ""
+	a.drainBlockedRequestsLocked(true)
+	if err != nil && !errors.Is(err, acp.ErrClosed) && !errors.Is(err, context.Canceled) && !a.exitRequested {
+		a.connState = "error"
+		a.connErr = err.Error()
+		a.enqueueToastLocked(ui.ToneError, "agy acp exited: "+truncateSingleLine(err.Error(), 90))
+	} else {
+		a.connState = "idle"
+		a.connErr = ""
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func resolveConfigChoice(opts []acp.ConfigOption, configID, desired string) string {
+	desired = strings.TrimSpace(desired)
+	if desired == "" {
+		return ""
+	}
+	cfg, ok := acp.FindConfig(opts, configID)
+	if !ok || len(cfg.Options) == 0 {
+		return ""
+	}
+	if matched := matchChoiceValue(cfg.Options, desired); matched != "" {
+		return matched
+	}
+	shortDesired, _ := acp.SplitModelLabel(desired)
+	if shortDesired != "" && shortDesired != desired {
+		if matched := matchChoiceValue(cfg.Options, shortDesired); matched != "" {
+			return matched
+		}
+	}
+	return ""
+}
+
+func resolveThoughtChoiceWithClamp(choices []acp.ConfigChoice, desired string) string {
+	desired = strings.TrimSpace(desired)
+	if desired == "" || len(choices) == 0 {
+		return ""
+	}
+	if matched := matchChoiceValue(choices, desired); matched != "" {
+		return matched
+	}
+	switch strings.ToLower(desired) {
+	case "xhigh", "extra", "max":
+		if hi := matchChoiceValue(choices, "high"); hi != "" {
+			return hi
+		}
+	}
+	return ""
+}
+
+func matchChoiceValue(choices []acp.ConfigChoice, desired string) string {
+	desired = strings.TrimSpace(desired)
+	if desired == "" {
+		return ""
+	}
+	for _, ch := range choices {
+		if strings.EqualFold(ch.Value, desired) || strings.EqualFold(ch.Name, desired) {
+			return ch.Value
+		}
+		shortName, _ := acp.SplitModelLabel(ch.Name)
+		if shortName != "" && strings.EqualFold(shortName, desired) {
+			return ch.Value
+		}
+	}
+	bareDesired := stripThinkingSuffix(desired)
+	for _, ch := range choices {
+		shortName, _ := acp.SplitModelLabel(ch.Name)
+		if bareChoice := stripThinkingSuffix(firstNonEmptyStr(shortName, ch.Name)); bareChoice != "" && strings.EqualFold(bareChoice, bareDesired) {
+			return ch.Value
+		}
+	}
+	return ""
+}
+
+func stripThinkingSuffix(s string) string {
+	s = strings.TrimSpace(s)
+	for _, sfx := range []string{" (Thinking)", " (thinking)"} {
+		if strings.HasSuffix(s, sfx) {
+			return strings.TrimSpace(s[:len(s)-len(sfx)])
+		}
+	}
+	return s
+}
+
+func modeExistsInDescriptors(modes []acp.ModeDescriptor, target string) bool {
+	return matchModeDescriptor(modes, target) != ""
+}
+
+func matchModeDescriptor(modes []acp.ModeDescriptor, desired string) string {
+	desired = strings.TrimSpace(desired)
+	for _, m := range modes {
+		if strings.EqualFold(m.ID, desired) || strings.EqualFold(m.Name, desired) {
+			return m.ID
+		}
+	}
+	return ""
+}
+
+func isKnownThoughtSuffix(lvl, displayName string) bool {
+	if slices.Contains(canonicalThoughtOrder, lvl) {
+		return true
+	}
+	_, parsed := acp.SplitModelLabel(displayName)
+	return parsed != "" && strings.EqualFold(parsed, lvl)
+}
+
+func orderThoughtChoices(levels []string) []acp.ConfigChoice {
+	var out []acp.ConfigChoice
+	for _, canonical := range canonicalThoughtOrder {
+		if slices.Contains(levels, canonical) {
+			out = append(out, acp.ConfigChoice{
+				Value: canonical,
+				Name:  thoughtDisplayName(canonical),
+			})
+		}
+	}
+	for _, lvl := range levels {
+		if !slices.Contains(canonicalThoughtOrder, lvl) {
+			out = append(out, acp.ConfigChoice{
+				Value: lvl,
+				Name:  thoughtDisplayName(lvl),
+			})
+		}
+	}
+	return out
+}
+
+func cloneConfigOptions(opts []acp.ConfigOption) []acp.ConfigOption {
+	out := make([]acp.ConfigOption, len(opts))
+	for i, o := range opts {
+		out[i] = o
+		out[i].Options = slices.Clone(o.Options)
+	}
+	return out
+}

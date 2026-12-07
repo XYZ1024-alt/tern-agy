@@ -8,71 +8,89 @@
 	--rd-aurora: var(--tagy-amber), var(--tagy-green), var(--tagy-cyan), var(--tagy-blue), var(--tagy-amber);
 }
 
-/* Remove omp's ASCII dot-matrix backdrop and harsh horizon laser line; replace with a calm ambient glow. */
+/* Replace omp's ASCII dot-matrix backdrop and horizon line with a calm ambient glow. */
 .sf-region[data-surface='tagy.chat'] .sf-slot::after,
 .sf-region[data-surface='tagy.chat'] .sf-slot.open::after {
-	content: none !important;
-	display: none !important;
-	background: none !important;
-	animation: none !important;
-	opacity: 0 !important;
+	content: none;
+	display: none;
 }
 
 .sf-region[data-surface='tagy.chat'] .sf-slot::before,
 .sf-region[data-surface='tagy.chat'] .sf-slot.open::before {
-	content: "" !important;
-	color: transparent !important;
-	font-size: 0 !important;
-	mask-image: none !important;
-	-webkit-mask-image: none !important;
-	border: none !important;
-	box-shadow: none !important;
+	content: "";
+	color: transparent;
+	font-size: 0;
+	mask-image: none;
+	-webkit-mask-image: none;
+	border: none;
+	box-shadow: none;
 	background:
 		radial-gradient(46% 34% at 50% 42%, color-mix(in oklab, var(--tagy-blue) 11%, transparent) 0%, transparent 72%),
 		radial-gradient(34% 26% at 38% 46%, color-mix(in oklab, var(--tagy-amber) 7%, transparent) 0%, transparent 70%),
-		radial-gradient(36% 28% at 62% 45%, color-mix(in oklab, var(--tagy-cyan) 8%, transparent) 0%, transparent 72%) !important;
-	animation: rd-fade-in 0.5s var(--out, ease-out) 0s both !important;
-	pointer-events: none !important;
+		radial-gradient(36% 28% at 62% 45%, color-mix(in oklab, var(--tagy-cyan) 8%, transparent) 0%, transparent 72%);
+	animation: rd-fade-in 0.5s var(--out, ease-out) 0s both;
+	pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
 	.sf-region[data-surface='tagy.chat'] .sf-slot::before,
 	.sf-region[data-surface='tagy.chat'] .sf-slot.open::before {
-		animation: none !important;
+		animation: none;
 	}
 }
 
 .sf-region[data-surface='tagy.chat'] .sf-deco.sf-brand {
-	display: none !important;
+	display: none;
 }
 
-.sf-region[data-surface='tagy.chat'] .sf-col[data-role='omp.editor'] > [data-role='omp.composer.chips'] {
-	overflow: visible !important;
-	padding: 2px 4px 2px 0;
-	gap: 10px !important;
+/* Welcome brand lockup and quick-start row alignment. */
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.logo'] {
+	width: 54px;
+	height: 45px;
+	background: transparent;
+	box-shadow: none;
+	border: none;
+	border-radius: 0;
+	pointer-events: none;
+	flex: none;
+	filter: drop-shadow(0 4px 18px rgb(61 137 251 / 16%));
 }
 
-.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.dock.panel'] {
-	width: calc(100% - 24px);
-	max-width: 736px;
-	margin: 0 auto 10px !important;
-	border-radius: 14px;
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.logo'] .sf-img-svg {
+	width: 54px;
+	height: 45px;
+	display: block;
+	background: transparent;
+	box-shadow: none;
+	border: none;
+	shape-rendering: crispEdges;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.welcome.meta'] {
+	justify-content: center;
+	align-items: center;
+	width: 100%;
+	max-width: 640px;
+	margin-top: 12px;
+	font: 13px/1.45 var(--sans);
+	color: var(--t3);
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.welcome.suggestions'] {
+	display: flex;
+	justify-content: center;
+	margin-top: 10px;
+}
+
+/* Spacing for tagy-specific Dock panels (width & centering come natively from Tern's `.sf-dock > .sf-col:not([data-role])`). */
+.sf-region[data-surface='tagy.chat'] :is(
+	.sf-row[data-role='tagy.dock.row'],
+	[data-role='tagy.questions'],
+	[data-role='tagy.elic.prompt'],
+	[data-role='tagy.shortcuts.hint']
+) {
+	margin-bottom: 8px;
 	box-sizing: border-box;
-}
-
-/* Ensure questionnaire choices wrap multi-line copy cleanly with zero truncation. */
-.sf-region[data-surface='tagy.chat'] [data-role='tagy.questions'],
-.sf-region[data-surface='tagy.chat'] [data-role='tagy.questions'] :is(.sf-choice, .sf-q-choice, .sf-item, [class*='choice']) {
-	height: auto !important;
-	min-height: 0 !important;
-	white-space: normal !important;
-}
-.sf-region[data-surface='tagy.chat'] [data-role='tagy.questions'] :is(.sf-choice-label, .sf-choice-detail, .sf-item-label, .sf-item-detail, [class*='label'], [class*='detail']) {
-	white-space: normal !important;
-	overflow: visible !important;
-	text-overflow: clip !important;
-	overflow-wrap: anywhere !important;
-	word-break: break-word !important;
 }
 
 .sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.inline.working'] {
@@ -80,33 +98,100 @@
 	opacity: 0.92;
 }
 
-.sf-region[data-surface='tagy.chat'] [data-role='tagy.overlay.panel'] > .sf-ov-card > .sf-ov-body {
-	padding: 12px 18px 14px;
-	gap: 12px;
-	max-height: min(72vh, 580px);
-	overflow-y: auto;
+/* Full-width vertical Q&A summary inside completed Clarifying Question tool cards. */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.qa.list'] {
+	width: 100%;
 }
 
-.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] > .sf-ov-card {
-	width: min(520px, calc(100vw - 32px)) !important;
-	max-width: 520px !important;
-	margin-bottom: 6px !important;
-	border-radius: 12px !important;
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.qa.item'] {
+	width: 100%;
+	padding: 8px 6px 9px;
+	box-sizing: border-box;
+	box-shadow: inset 0 -1px 0 var(--l1);
 }
-.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-list {
-	max-height: 264px !important;
-	gap: 0 !important;
-	overflow-y: auto;
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.qa.item']:last-child {
+	box-shadow: none;
 }
-.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-item {
-	height: 32px !important;
-	min-height: 32px !important;
-	box-sizing: border-box !important;
-	padding: 0 10px !important;
-	gap: 10px !important;
-	border-radius: 8px;
+
+.sf-region[data-surface='tagy.chat'] :is([data-role='tagy.qa.prompt'], [data-role='tagy.qa.answer']) {
+	width: 100%;
+	overflow-wrap: anywhere;
 }
-.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-item-label {
-	min-width: 112px;
-	flex: 0 1 auto;
+
+/* Composer image attachment thumbnails and hover remove badge. */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='omp.editor'] > [data-role='omp.composer.chips'] {
+	overflow: visible;
+	padding: 2px 4px 2px 0;
+	gap: 10px;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.composer.thumb'] {
+	position: relative;
+	flex: none;
+	width: 68px;
+	height: 68px;
+	border-radius: 10px;
+	overflow: visible;
+	background: var(--well, var(--l1));
+	box-shadow: inset 0 0 0 1px var(--l2);
+	transition: box-shadow 0.16s var(--ease), transform 0.16s var(--ease);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.composer.thumb'] > :is(.sf-img-frame, .sf-img-card) {
+	width: 68px;
+	height: 68px;
+	max-width: 68px;
+	max-height: 68px;
+	border-radius: 10px;
+	object-fit: cover;
+	box-shadow: none;
+	box-sizing: border-box;
+	display: block;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.composer.thumb']:hover {
+	box-shadow: inset 0 0 0 1px var(--l4, var(--l3));
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.composer.thumb'] > .sf-img-over {
+	overflow: visible;
+	padding: 0;
+	pointer-events: none;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.thumb.rm'] {
+	position: absolute;
+	top: -6px;
+	right: -6px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	padding: 0;
+	border-radius: 999px;
+	background: var(--pop-bg, var(--card));
+	color: var(--t2);
+	box-shadow: 0 0 0 0.5px var(--pop-edge, var(--l3)), 0 1px 3px rgb(0 0 0 / 24%);
+	pointer-events: auto;
+	cursor: pointer;
+	opacity: 0;
+	transform: scale(0.85);
+	transition: opacity 0.14s var(--ease), transform 0.18s var(--out), color 0.12s var(--ease), background-color 0.12s var(--ease);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.thumb.rm'] :is(.sf-icon, .ico) {
+	width: 11px;
+	height: 11px;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-image[data-role='tagy.composer.thumb']:hover .sf-row[data-role='tagy.thumb.rm'] {
+	opacity: 1;
+	transform: scale(1);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.thumb.rm']:hover {
+	color: var(--t1);
+	background: var(--l2);
 }

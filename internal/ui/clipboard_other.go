@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 )
 
 func readSystemClipboard(ctx context.Context, preferImage bool) (ClipboardPayload, error) {
@@ -31,18 +33,18 @@ func readSystemClipboard(ctx context.Context, preferImage bool) (ClipboardPayloa
 func readUnixClipboardText(ctx context.Context) string {
 	switch runtime.GOOS {
 	case "darwin":
-		out, err := exec.CommandContext(ctx, "pbpaste").Output()
+		out, err := pathutil.BackgroundCommandContext(ctx, "pbpaste").Output()
 		if err == nil {
 			return string(out)
 		}
 	default:
 		if _, err := exec.LookPath("wl-paste"); err == nil {
-			if out, runErr := exec.CommandContext(ctx, "wl-paste", "--no-newline", "--type", "text/plain").Output(); runErr == nil && len(out) > 0 {
+			if out, runErr := pathutil.BackgroundCommandContext(ctx, "wl-paste", "--no-newline", "--type", "text/plain").Output(); runErr == nil && len(out) > 0 {
 				return string(out)
 			}
 		}
 		if _, err := exec.LookPath("xclip"); err == nil {
-			if out, runErr := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-o").Output(); runErr == nil && len(out) > 0 {
+			if out, runErr := pathutil.BackgroundCommandContext(ctx, "xclip", "-selection", "clipboard", "-o").Output(); runErr == nil && len(out) > 0 {
 				return string(out)
 			}
 		}
@@ -66,7 +68,7 @@ on error errMsg
 	end try
 	error errMsg
 end try`, tmpPath)
-		if err := exec.CommandContext(ctx, "osascript", "-e", osa).Run(); err != nil {
+		if err := pathutil.BackgroundCommandContext(ctx, "osascript", "-e", osa).Run(); err != nil {
 			return nil
 		}
 		data, err := os.ReadFile(tmpPath)
@@ -77,12 +79,12 @@ end try`, tmpPath)
 
 	default:
 		if _, err := exec.LookPath("wl-paste"); err == nil {
-			if data, runErr := exec.CommandContext(ctx, "wl-paste", "--no-newline", "--type", "image/png").Output(); runErr == nil && len(data) > 0 {
+			if data, runErr := pathutil.BackgroundCommandContext(ctx, "wl-paste", "--no-newline", "--type", "image/png").Output(); runErr == nil && len(data) > 0 {
 				return data
 			}
 		}
 		if _, err := exec.LookPath("xclip"); err == nil {
-			if data, runErr := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-t", "image/png", "-o").Output(); runErr == nil && len(data) > 0 {
+			if data, runErr := pathutil.BackgroundCommandContext(ctx, "xclip", "-selection", "clipboard", "-t", "image/png", "-o").Output(); runErr == nil && len(data) > 0 {
 				return data
 			}
 		}
@@ -94,12 +96,12 @@ func writeSystemClipboard(text string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("pbcopy")
+		cmd = pathutil.BackgroundCommand("pbcopy")
 	default:
 		if _, err := exec.LookPath("wl-copy"); err == nil {
-			cmd = exec.Command("wl-copy")
+			cmd = pathutil.BackgroundCommand("wl-copy")
 		} else {
-			cmd = exec.Command("xclip", "-selection", "clipboard")
+			cmd = pathutil.BackgroundCommand("xclip", "-selection", "clipboard")
 		}
 	}
 	cmd.Stdin = strings.NewReader(text)
