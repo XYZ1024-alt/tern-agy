@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
@@ -47,10 +48,14 @@ func thoughtDisplayName(value string) string {
 }
 
 // warmupSessionOnStartup connects and initializes `agy acp` immediately on `RunTSP`
-// startup in the background (`NewSession`, or `LoadSession`/`ResumeSession` when
-// `--continue` or `--resume` was passed) while the composer stays editable.
+// startup in the background (`NewSession`, `LoadSession`/`ResumeSession` when
+// `--continue` or `--resume` was passed, or opening the `/resume` picker when
+// `--open-resume` was requested) while the composer stays editable.
 func (a *App) warmupSessionOnStartup() {
 	switch {
+	case a.opts.OpenResume:
+		a.OpenResumePicker()
+		return
 	case a.opts.ResumeID != "":
 		if err := a.ensureConnectedAndLoad(a.ctx, a.opts.ResumeID); err != nil && !errors.Is(err, context.Canceled) {
 			a.pushToast("error", "Resume failed: "+err.Error())
@@ -67,6 +72,36 @@ func (a *App) warmupSessionOnStartup() {
 	if initPrompt := strings.TrimSpace(a.opts.InitialPrompt); initPrompt != "" {
 		a.SubmitPrompt(initPrompt)
 	}
+}
+
+func (a *App) recordConnectionErrorLocked(err error) {
+	if err == nil {
+		return
+	}
+	a.connState = "error"
+	a.connErr = err.Error()
+	if acp.IsAuthRequiredError(err) {
+		a.authRequired = true
+		a.authErr = err.Error()
+	}
+}
+
+func (a *App) clearAuthErrorLocked() {
+	a.authRequired = false
+	a.authErr = ""
+	if a.client != nil && a.connState == "error" {
+		a.connState = "ready"
+		a.connErr = ""
+	}
+}
+
+func (a *App) closeSessionBestEffort(cl *acp.Client, sid string) {
+	if cl == nil || strings.TrimSpace(sid) == "" {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = cl.CloseSession(closeCtx, sid)
 }
 
 // ensureClient connects and initializes `agy acp` if not already running.
@@ -88,18 +123,21 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 		a.mu.Unlock()
 		return cl, nil
 	}
+	addDirs := slices.Clone(a.opts.AddDirs)
 	a.connState = "starting"
 	a.connErr = ""
 	a.mu.Unlock()
 	a.requestRedraw()
 
-	cl, err := a.startBackend(a.ctx, acp.Config{
-		Binary:        a.opts.AgyBinary,
-		Cwd:           a.cwd,
-		AddDirs:       a.opts.AddDirs,
-		Sandbox:       a.opts.Sandbox,
-		ClientName:    "tagy",
-		ClientVersion: a.opts.Version,
+	cl, err := a.startBackend(a.backendCtx, acp.Config{
+		Binary:          a.opts.AgyBinary,
+		Cwd:             a.cwd,
+		AddDirs:         addDirs,
+		Sandbox:         a.opts.Sandbox,
+		SkipPermissions: a.opts.SkipPermissions,
+		Agent:           a.opts.Agent,
+		ClientName:      "tagy",
+		ClientVersion:   a.opts.Version,
 		Callbacks: acp.Callbacks{
 			OnUpdate:      a.onSessionUpdate,
 			OnPermission:  a.onPermissionRequest,
@@ -109,8 +147,7 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 	})
 	if err != nil {
 		a.mu.Lock()
-		a.connState = "error"
-		a.connErr = err.Error()
+		a.recordConnectionErrorLocked(err)
 		a.mu.Unlock()
 		a.requestRedraw()
 		return nil, err
@@ -120,8 +157,7 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 	if err != nil {
 		_ = cl.Close()
 		a.mu.Lock()
-		a.connState = "error"
-		a.connErr = err.Error()
+		a.recordConnectionErrorLocked(err)
 		a.mu.Unlock()
 		a.requestRedraw()
 		return nil, err
@@ -134,7 +170,11 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 	}
 	// Default to true unless explicitly false when AgentInfo is populated; `session/load`
 	// gracefully falls back to `session/resume` on RPC method-not-found as well.
-	a.canLoadSession = initRes.AgentCapabilities.LoadSession || initRes.AgentInfo.Name != ""
+	a.canLoadSession = initRes.AgentCapabilities.SupportsLoadSession() || initRes.AgentInfo.Name != ""
+	a.canCloseSession = initRes.AgentCapabilities.SupportsClose()
+	a.canAddDirs = initRes.AgentCapabilities.SupportsAdditionalDirectories()
+	a.canLogout = initRes.AgentCapabilities.SupportsLogout()
+	a.authMethods = slices.Clone(initRes.AuthMethods)
 	a.connState = "ready"
 	a.connErr = ""
 	a.mu.Unlock()
@@ -185,7 +225,11 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	if err != nil {
 		a.mu.Lock()
 		a.creatingSession = false
+		if acp.IsAuthRequiredError(err) {
+			a.recordConnectionErrorLocked(err)
+		}
 		a.mu.Unlock()
+		a.requestRedraw()
 		return nil, "", err
 	}
 
@@ -193,6 +237,7 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	sid := st.SessionID
 	a.sessionID = sid
 	a.lastSessionID = ""
+	a.clearAuthErrorLocked()
 	wantModel := a.preferredModel
 	wantEffort := a.preferredEffort
 	wantMode := a.preferredMode
@@ -221,6 +266,8 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	defer a.sessionMu.Unlock()
 
 	a.mu.Lock()
+	prevSID := a.sessionID
+	stateDir := a.stateDir
 	wantModel := a.preferredModel
 	wantEffort := a.preferredEffort
 	wantMode := a.preferredMode
@@ -232,6 +279,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.plan = nil
 	a.usedTokens = 0
 	a.contextWindow = 0
+	a.sessionName = ""
 	a.replaying = true
 	a.creatingSession = true
 	a.sessionID = targetSessionID
@@ -240,6 +288,10 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.swarm.SyncFromDisk(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots)
 	a.mu.Unlock()
 	a.requestRedraw()
+
+	if prevSID != "" && prevSID != targetSessionID {
+		a.closeSessionBestEffort(cl, prevSID)
+	}
 
 	st, err := cl.LoadSession(ctx, targetSessionID, a.cwd)
 	if err != nil {
@@ -256,16 +308,35 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	}
 	cl.FlushNotifications(ctx)
 
+	var customTitle string
+	if err == nil && stateDir != "" {
+		if titles, loadErr := acp.LoadSessionTitles(stateDir); loadErr == nil {
+			customTitle = strings.TrimSpace(firstLineOnly(titles[targetSessionID]))
+		}
+	}
+
+	var tty *TTYWriter
 	a.mu.Lock()
 	a.replaying = false
 	a.creatingSession = false
 	if err == nil {
+		a.clearAuthErrorLocked()
 		a.applySessionStateLocked(st)
+		if customTitle != "" {
+			a.sessionName = customTitle
+			tty = a.tty
+		}
 		a.finalizeReplayedTurnsLocked()
 	} else {
 		a.sessionID = ""
+		if acp.IsAuthRequiredError(err) {
+			a.recordConnectionErrorLocked(err)
+		}
 	}
 	a.mu.Unlock()
+	if tty != nil && customTitle != "" {
+		tty.SetTitle("Antigravity · " + customTitle)
+	}
 	a.requestRedraw()
 	return err
 }
@@ -960,6 +1031,20 @@ func (a *App) OpenResumePicker() {
 
 	sessions, err := cl.ListSessions(a.ctx, a.cwd)
 	a.mu.Lock()
+	stateDir := a.stateDir
+	a.mu.Unlock()
+	var customTitles map[string]string
+	if err == nil && stateDir != "" {
+		if loaded, loadErr := acp.LoadSessionTitles(stateDir); loadErr == nil {
+			customTitles = loaded
+		}
+	}
+	a.mu.Lock()
+	if err != nil && acp.IsAuthRequiredError(err) {
+		a.recordConnectionErrorLocked(err)
+	} else if err == nil {
+		a.clearAuthErrorLocked()
+	}
 	if a.picker == menu {
 		menu.Loading = false
 		if err != nil {
@@ -977,8 +1062,9 @@ func (a *App) OpenResumePicker() {
 			ordered := append(localList, otherList...)
 			for _, s := range ordered {
 				sid := s.SessionID
-				cleanTitle := firstLineOnly(strings.TrimSpace(s.Title))
-				title := firstNonEmptyStr(cleanTitle, sid)
+				serverTitle := firstLineOnly(strings.TrimSpace(s.Title))
+				customTitle := firstLineOnly(strings.TrimSpace(customTitles[sid]))
+				title := firstNonEmptyStr(customTitle, serverTitle, sid)
 				dispDir := pathutil.DisplayPath(s.Cwd, "")
 				ts := shortTimestamp(strings.TrimSpace(s.UpdatedAt))
 				var badges []string
@@ -987,6 +1073,9 @@ func (a *App) OpenResumePicker() {
 				}
 				var pvLines []string
 				pvLines = append(pvLines, "### "+title, "", "- **Session ID**: `"+sid+"`")
+				if customTitle != "" && serverTitle != "" && !strings.EqualFold(customTitle, serverTitle) {
+					pvLines = append(pvLines, "- **Original Title**: "+serverTitle)
+				}
 				if dispDir != "" {
 					pvLines = append(pvLines, "- **Directory**: `"+dispDir+"`")
 				}
@@ -1104,12 +1193,305 @@ func (a *App) ResetToNewSession() {
 	a.requestRedraw()
 	a.focusComposer()
 
-	// Pre-warm the replacement session asynchronously if the ACP client is already running.
+	// Close the previous session cleanly on the ACP server, then pre-warm the
+	// replacement session asynchronously when an ACP client is already running.
 	if cl != nil {
 		go func() {
+			if oldSid != "" {
+				a.closeSessionBestEffort(cl, oldSid)
+			}
 			_, _, _ = a.ensureSession(a.ctx)
 		}()
 	}
+}
+
+// SyncAdditionalDirectories updates the live ACP client's tracked
+// `additionalDirectories` from `a.opts.AddDirs`. When the session is idle and
+// the server advertises both `additionalDirectories` and `resume`, it re-attaches
+// the active session via `session/resume` without replaying history so the new
+// directories take effect immediately; otherwise it updates client roots cleanly
+// for the next session open.
+func (a *App) SyncAdditionalDirectories(ctx context.Context) error {
+	a.mu.Lock()
+	cl := a.client
+	sid := a.sessionID
+	cwd := a.cwd
+	running := a.running
+	dirs := slices.Clone(a.opts.AddDirs)
+	a.mu.Unlock()
+
+	if cl == nil {
+		return nil
+	}
+	cl.SetAdditionalDirectories(dirs)
+
+	caps := cl.Capabilities()
+	if running || sid == "" || !caps.SupportsAdditionalDirectories() || !caps.SupportsResume() {
+		return nil
+	}
+
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+
+	a.mu.Lock()
+	curClient := a.client
+	curSID := a.sessionID
+	curRunning := a.running
+	a.mu.Unlock()
+	if curClient != cl || curSID != sid || curRunning {
+		return nil
+	}
+
+	st, err := cl.ResumeSession(ctx, sid, cwd)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.applySessionStateLocked(st)
+	a.mu.Unlock()
+	a.requestRedraw()
+	return nil
+}
+
+// AddSessionDirectory appends dir to the workspace's additional directories and
+// synchronizes it with the active ACP client/session.
+func (a *App) AddSessionDirectory(ctx context.Context, dir string) error {
+	norm := pathutil.NormalizeACPPath(dir)
+	if norm == "" {
+		return errors.New("directory path cannot be empty")
+	}
+	a.mu.Lock()
+	already := pathutil.SameDir(a.cwd, norm) || slices.ContainsFunc(a.opts.AddDirs, func(existing string) bool {
+		return pathutil.SameDir(existing, norm)
+	})
+	if !already {
+		a.opts.AddDirs = append(a.opts.AddDirs, norm)
+	}
+	a.mu.Unlock()
+	return a.SyncAdditionalDirectories(ctx)
+}
+
+// Reconnect tears down any disconnected or error-state ACP client and establishes
+// a fresh connection and session immediately.
+func (a *App) Reconnect() error {
+	a.mu.Lock()
+	if a.reconnecting {
+		a.mu.Unlock()
+		return nil
+	}
+	a.reconnecting = true
+	oldClient := a.client
+	oldSID := a.sessionID
+	if oldSID != "" {
+		a.lastSessionID = oldSID
+	}
+	a.client = nil
+	a.sessionID = ""
+	a.connState = "starting"
+	a.connErr = ""
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.reconnecting = false
+		a.mu.Unlock()
+	}()
+	a.requestRedraw()
+
+	if oldClient != nil {
+		if oldSID != "" {
+			a.closeSessionBestEffort(oldClient, oldSID)
+		}
+		_ = oldClient.Close()
+	}
+
+	_, _, err := a.ensureSession(a.ctx)
+	if err != nil {
+		a.mu.Lock()
+		a.recordConnectionErrorLocked(err)
+		a.mu.Unlock()
+		a.requestRedraw()
+		a.pushToast("error", "Reconnect failed: "+truncateSingleLine(err.Error(), 90))
+		return err
+	}
+
+	a.mu.Lock()
+	a.clearAuthErrorLocked()
+	a.mu.Unlock()
+	a.requestRedraw()
+	a.pushToast("success", "Reconnected to Antigravity")
+	return nil
+}
+
+// AuthenticateWithMethod invokes the ACP `authenticate` RPC for methodID and
+// immediately opens/restores a session on success.
+func (a *App) AuthenticateWithMethod(methodID string) error {
+	methodID = strings.TrimSpace(methodID)
+	if methodID == "" {
+		return errors.New("authentication method cannot be empty")
+	}
+
+	a.mu.Lock()
+	if a.authInFlight {
+		a.mu.Unlock()
+		return nil
+	}
+	a.authInFlight = true
+	a.mu.Unlock()
+	a.requestRedraw()
+	defer func() {
+		a.mu.Lock()
+		a.authInFlight = false
+		a.mu.Unlock()
+		a.requestRedraw()
+	}()
+
+	cl, err := a.ensureClient(a.ctx)
+	if err != nil {
+		a.pushToast("error", "Sign-in failed: "+truncateSingleLine(err.Error(), 90))
+		return err
+	}
+	if err := cl.Authenticate(a.ctx, methodID); err != nil {
+		a.mu.Lock()
+		a.recordConnectionErrorLocked(err)
+		a.mu.Unlock()
+		a.pushToast("warning", "Authentication failed; run `agy acp --login` in a terminal to sign in.")
+		return err
+	}
+
+	a.mu.Lock()
+	a.clearAuthErrorLocked()
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	if _, _, sessErr := a.ensureSession(a.ctx); sessErr != nil {
+		a.mu.Lock()
+		a.recordConnectionErrorLocked(sessErr)
+		a.mu.Unlock()
+		a.pushToast("error", "Signed in, but session start failed: "+truncateSingleLine(sessErr.Error(), 90))
+		return sessErr
+	}
+	a.pushToast("success", "Signed in to Antigravity")
+	return nil
+}
+
+// LaunchTerminalLogin runs `agy acp --login` to complete interactive OAuth login,
+// then reconnects the ACP session automatically on success.
+func (a *App) LaunchTerminalLogin() error {
+	a.mu.Lock()
+	if a.authInFlight {
+		a.mu.Unlock()
+		return nil
+	}
+	a.authInFlight = true
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	loginCtx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
+	out, err := a.execAgyCLI(loginCtx, false, "acp", "--login")
+	cancel()
+
+	a.mu.Lock()
+	a.authInFlight = false
+	a.mu.Unlock()
+	a.requestRedraw()
+
+	if err != nil {
+		detail := firstLineOnly(strings.TrimSpace(string(out)))
+		if detail == "" {
+			detail = err.Error()
+		}
+		a.pushToast("error", "Login failed: "+truncateSingleLine(detail, 90))
+		return err
+	}
+	return a.Reconnect()
+}
+
+// LogoutAccount signs out via the ACP `logout` RPC, closing any active session
+// and surfacing auth recovery controls so the user can re-authenticate cleanly.
+func (a *App) LogoutAccount() error {
+	cl, err := a.ensureClient(a.ctx)
+	if err != nil {
+		a.pushToast("error", "Logout failed: "+truncateSingleLine(err.Error(), 90))
+		return err
+	}
+	a.mu.Lock()
+	activeSID := a.sessionID
+	a.mu.Unlock()
+	if activeSID != "" {
+		a.closeSessionBestEffort(cl, activeSID)
+	}
+	if err := cl.Logout(a.ctx); err != nil {
+		a.pushToast("error", "Logout failed: "+truncateSingleLine(err.Error(), 90))
+		return err
+	}
+
+	a.mu.Lock()
+	a.sessionID = ""
+	a.lastSessionID = ""
+	a.authRequired = true
+	a.authErr = "Signed out of Antigravity"
+	a.connState = "error"
+	a.connErr = "Signed out"
+	a.mu.Unlock()
+	a.requestRedraw()
+	a.pushToast("info", "Signed out of Antigravity")
+	return nil
+}
+
+// OpenAuthPicker displays available ACP `authMethods`, terminal login
+// (`agy acp --login`), and logout (when advertised) inside the native picker.
+func (a *App) OpenAuthPicker() {
+	a.mu.Lock()
+	methods := slices.Clone(a.authMethods)
+	canLogout := a.canLogout
+	a.mu.Unlock()
+
+	var items []PickerChoice
+	for _, m := range methods {
+		mid := m.ID
+		label := firstNonEmptyStr(m.Name, m.ID)
+		items = append(items, PickerChoice{
+			ID:     mid,
+			Label:  label,
+			Detail: strings.TrimSpace(m.Description),
+			Badges: []string{mid},
+			OnPick: func() {
+				_ = a.AuthenticateWithMethod(mid)
+			},
+		})
+	}
+	items = append(items, PickerChoice{
+		ID:     "__terminal_login__",
+		Label:  "Interactive login (agy acp --login)",
+		Detail: "Run `agy acp --login` to authenticate with Google in browser/terminal",
+		OnPick: func() {
+			_ = a.LaunchTerminalLogin()
+		},
+	})
+	if canLogout {
+		items = append(items, PickerChoice{
+			ID:     "__logout__",
+			Label:  "Sign out",
+			Detail: "Revoke active Antigravity credentials via ACP logout",
+			OnPick: func() {
+				_ = a.LogoutAccount()
+			},
+		})
+	}
+
+	menu := &PickerMenu{
+		Title:       "Antigravity Authentication",
+		Subtitle:    "ACP Auth",
+		Icon:        ui.IconSparkle,
+		Placeholder: "Select authentication action…",
+		Noun:        "options",
+		Items:       items,
+	}
+	a.mu.Lock()
+	a.closeTransientPanelsLocked()
+	a.picker = menu
+	a.mu.Unlock()
+	a.requestRedraw()
 }
 
 func (a *App) onBackendExit(err error) {
@@ -1118,11 +1500,12 @@ func (a *App) onBackendExit(err error) {
 	if a.sessionID != "" {
 		a.lastSessionID = a.sessionID
 	}
-	a.sessionID = ""
+	if !a.exitRequested {
+		a.sessionID = ""
+	}
 	a.drainBlockedRequestsLocked(true)
 	if err != nil && !errors.Is(err, acp.ErrClosed) && !errors.Is(err, context.Canceled) && !a.exitRequested {
-		a.connState = "error"
-		a.connErr = err.Error()
+		a.recordConnectionErrorLocked(err)
 		a.enqueueToastLocked(ui.ToneError, "agy acp exited: "+truncateSingleLine(err.Error(), 90))
 	} else {
 		a.connState = "idle"

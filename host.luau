@@ -172,7 +172,7 @@ end
 -- Explicitly probe $PATH plus standard GUI-fallback locations required by Guardrail 3:
 -- ~/.local/go/bin, /usr/local/go/bin, ~/go/bin, /opt/homebrew/bin, ~/.local/bin,
 -- and common Windows Go / Antigravity installation directories.
-local function findExecutable(baseName: string, envOverrideName: string, extraDirs: { string }, skipPluginData: boolean): string?
+local function findExecutableNames(binNames: { string }, envOverrideName: string, extraDirs: { string }, skipPluginData: boolean): string?
 	local override = tern.getenv(envOverrideName)
 	if override ~= nil and override ~= "" and fileExistsSafe(override) then
 		if not (skipPluginData and isInsidePluginData(override)) then
@@ -180,16 +180,19 @@ local function findExecutable(baseName: string, envOverrideName: string, extraDi
 		end
 	end
 
-	local binName = baseName .. EXE_SUFFIX
 	local candidates: { string } = {}
 	for _, dir in splitPathEnv(tern.getenv("PATH") or "") do
 		if not (skipPluginData and isInsidePluginData(dir)) then
-			table.insert(candidates, dir .. "/" .. binName)
+			for _, binName in binNames do
+				table.insert(candidates, dir .. "/" .. binName)
+			end
 		end
 	end
 	for _, dir in extraDirs do
 		if dir ~= "" and not (skipPluginData and isInsidePluginData(dir)) then
-			table.insert(candidates, dir .. "/" .. binName)
+			for _, binName in binNames do
+				table.insert(candidates, dir .. "/" .. binName)
+			end
 		end
 	end
 
@@ -199,6 +202,24 @@ local function findExecutable(baseName: string, envOverrideName: string, extraDi
 		end
 	end
 	return nil
+end
+
+local function findExecutable(baseName: string, envOverrideName: string, extraDirs: { string }, skipPluginData: boolean): string?
+	return findExecutableNames({ baseName .. EXE_SUFFIX }, envOverrideName, extraDirs, skipPluginData)
+end
+
+local function readPluginVersion(): string
+	local ok, raw = pcall(tern.fs.read, tern.plugin.dir .. "/plugin.toml", 64 * 1024)
+	if ok and type(raw) == "string" then
+		for line in string.gmatch(raw, "[^\r\n]+") do
+			local ver = string.match(line, '^%s*version%s*=%s*"([^"]+)"')
+				or string.match(line, "^%s*version%s*=%s*'([^']+)'")
+			if ver ~= nil and string.match(ver, "^[%w%.%-%+]+$") ~= nil then
+				return ver
+			end
+		end
+	end
+	return "0.1.0"
 end
 
 local function locateGo(): string?
@@ -257,7 +278,8 @@ local function locateAgy(): string?
 		table.insert(extras, "/usr/local/go/bin")
 		table.insert(extras, "/usr/bin")
 	end
-	return findExecutable("agy", "TAGY_AGY_BIN", extras, true)
+	local names: { string } = if IS_WINDOWS then { "agy.exe", "agy.cmd", "agy.bat" } else { "agy" }
+	return findExecutableNames(names, "TAGY_AGY_BIN", extras, true)
 end
 
 local function collectGoSources(relDir: string, acc: { string })
@@ -411,7 +433,17 @@ local function startGoBuildAsync(currentStamp: string, agyPath: string?)
 		envVars.PATH = table.concat(pathParts, PATH_SEP)
 	end
 
-	local argv: { string } = { goBin, "build", "-trimpath", "-o", tmpBuildExe, "./cmd/tagy" }
+	local pluginVersion = readPluginVersion()
+	local argv: { string } = {
+		goBin,
+		"build",
+		"-trimpath",
+		"-ldflags",
+		"-X main.version=" .. pluginVersion,
+		"-o",
+		tmpBuildExe,
+		"./cmd/tagy",
+	}
 	local started, spawnErr = pcall(function(): boolean
 		tern.process.run(
 			argv,
@@ -670,9 +702,12 @@ end
 -- 1. Prepends Tern-only `shims` + `bin` directories to pane PATH so typing `agy`
 --    inside any Tern shell opens the native UI directly (just like `omp`), without
 --    touching external terminals, user shell profiles, or the real `agy` binary.
--- 2. Passes resolved TAGY_AGY_BIN, TAGY_AGY_VERSION, and TAGY_BIN to panes.
+-- 2. Passes resolved TAGY_DATA_DIR, TAGY_AGY_BIN, TAGY_AGY_VERSION, and TAGY_BIN to panes.
 -- 3. On Windows, rewrites Command Palette `<tagy> --agent-block` launches to exec directly.
 tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
+	if spec.env["TAGY_DATA_DIR"] == nil or spec.env["TAGY_DATA_DIR"] == "" then
+		spec.env["TAGY_DATA_DIR"] = tern.plugin.data
+	end
 	if cachedTagyPath ~= nil and cachedTagyPath ~= "" and (spec.env["TAGY_BIN"] == nil or spec.env["TAGY_BIN"] == "") then
 		spec.env["TAGY_BIN"] = cachedTagyPath
 	end
@@ -733,6 +768,9 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 			local directArgs: { string } = { "--agent-block" }
 			if string.find(normArg, "%-%-continue") ~= nil then
 				table.insert(directArgs, "--continue")
+			end
+			if string.find(normArg, "%-%-open%-resume") ~= nil then
+				table.insert(directArgs, "--open-resume")
 			end
 			spec.program = cachedTagyPath
 			spec.args = directArgs

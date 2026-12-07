@@ -192,6 +192,99 @@ func TestBindKillOnCloseHandlesNilAndTerminatesChildWhenParentExits(t *testing.T
 	}
 }
 
+func TestProcessTreeTerminatesGrandchildrenOnCancel(t *testing.T) {
+	role := os.Getenv("TAGY_TEST_TREE_ROLE")
+	if role == "grandchild" {
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+	if role == "parent" {
+		self, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		grand := pathutil.BackgroundCommand(self, "-test.run=^TestProcessTreeTerminatesGrandchildrenOnCancel$")
+		var env []string
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "TAGY_TEST_TREE_ROLE=") {
+				env = append(env, kv)
+			}
+		}
+		grand.Env = append(env, "TAGY_TEST_TREE_ROLE=grandchild")
+		grand.Stdout = os.Stdout
+		grand.Stderr = os.Stderr
+		if err := grand.Start(); err != nil {
+			os.Exit(3)
+		}
+		fmt.Println(grand.Process.Pid)
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := pathutil.BackgroundCommandContext(ctx, self, "-test.run=^TestProcessTreeTerminatesGrandchildrenOnCancel$")
+	cmd.WaitDelay = 500 * time.Millisecond
+	var cleanEnv []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "TAGY_TEST_TREE_ROLE=") {
+			cleanEnv = append(cleanEnv, kv)
+		}
+	}
+	cmd.Env = append(cleanEnv, "TAGY_TEST_TREE_ROLE=parent")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+
+	tree := pathutil.NewProcessTree(cmd)
+	defer tree.Close()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := tree.Attach(cmd.Process); err != nil {
+		t.Fatalf("tree.Attach: %v", err)
+	}
+
+	buf := make([]byte, 64)
+	n, err := stdout.Read(buf)
+	if err != nil {
+		t.Fatalf("read grandchild pid: %v", err)
+	}
+	grandPid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil || grandPid <= 0 {
+		t.Fatalf("invalid grandchild pid %q: %v", string(buf[:n]), err)
+	}
+
+	hGrand, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, uint32(grandPid))
+	if err != nil {
+		t.Fatalf("OpenProcess(grandchild %d): %v", grandPid, err)
+	}
+	defer func() {
+		_ = windows.TerminateProcess(hGrand, 1)
+		_ = windows.CloseHandle(hGrand)
+	}()
+
+	cancelAt := time.Now()
+	cancel()
+
+	_ = cmd.Wait()
+	if elapsed := time.Since(cancelAt); elapsed > 2*time.Second {
+		t.Fatalf("cmd.Wait() took too long after cancel: %v", elapsed)
+	}
+	waitRes, err := windows.WaitForSingleObject(hGrand, 2000)
+	if err != nil || waitRes != windows.WAIT_OBJECT_0 {
+		t.Fatalf("expected grandchild pid %d to terminate via Job Object; waitRes=%d err=%v", grandPid, waitRes, err)
+	}
+}
+
 func TestZeroConsoleWindowFlashAcrossGrandchildrenAndLiveAgy(t *testing.T) {
 	role := os.Getenv("TAGY_TEST_FLASH_ROLE")
 	if role == "grandchild" {

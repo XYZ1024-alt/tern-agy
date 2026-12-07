@@ -40,8 +40,10 @@ type BackendStarter func(ctx context.Context, cfg acp.Config) (*acp.Client, erro
 type Options struct {
 	Cwd             string
 	HomeDir         string
+	StateDir        string
 	BrainRoots      []string
 	AddDirs         []string
+	Agent           string
 	Sandbox         bool
 	SkipPermissions bool
 	InitialModel    string
@@ -49,6 +51,7 @@ type Options struct {
 	InitialMode     string
 	ResumeID        string
 	ContinueLast    bool
+	OpenResume      bool
 	InitialPrompt   string
 	Version         string
 	AgyBinary       string
@@ -71,8 +74,10 @@ type App struct {
 	logger       *slog.Logger
 	startBackend BackendStarter
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx           context.Context
+	cancel        context.CancelFunc
+	backendCtx    context.Context
+	backendCancel context.CancelFunc
 
 	session *tern.Session
 	surface *tern.Surface
@@ -90,6 +95,15 @@ type App struct {
 
 	client          *acp.Client
 	canLoadSession  bool
+	canCloseSession bool
+	canAddDirs      bool
+	canLogout       bool
+	authMethods     []acp.AuthMethod
+	authRequired    bool
+	authErr         string
+	authInFlight    bool
+	reconnecting    bool
+	stateDir        string
 	logoBlobID      string
 	agentVer        string
 	welcomeModel    string
@@ -171,6 +185,7 @@ func (osDiscard) Write(p []byte) (int, error) { return len(p), nil }
 // and `~/.gemini/antigravity-cli/settings.json`.
 func NewApp(parent context.Context, opts Options) *App {
 	ctx, cancel := context.WithCancel(parent)
+	backendCtx, backendCancel := context.WithCancel(parent)
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(osDiscard{}, nil))
@@ -194,6 +209,8 @@ func NewApp(parent context.Context, opts Options) *App {
 		initialSkills = DiscoverLocalSkills(opts.Cwd, opts.Cwd)
 	}
 
+	stateDir := resolveAppStateDir(opts)
+
 	prefModel, prefEffort, prefMode := resolveInitialPreferences(opts, prefs)
 	baseLabel, _ := acp.SplitModelLabel(prefModel)
 	displayModel := firstNonEmptyStr(baseLabel, prefModel, "Auto")
@@ -210,8 +227,11 @@ func NewApp(parent context.Context, opts Options) *App {
 		readClipboard:   opts.ReadClipboard,
 		ctx:             ctx,
 		cancel:          cancel,
+		backendCtx:      backendCtx,
+		backendCancel:   backendCancel,
 		redraw:          make(chan struct{}, 1),
 		cwd:             opts.Cwd,
+		stateDir:        stateDir,
 		agentVer:        strings.TrimSpace(os.Getenv("TAGY_AGY_VERSION")),
 		welcomeModel:    welcomeModel,
 		connState:       "idle",
@@ -233,8 +253,82 @@ func NewApp(parent context.Context, opts Options) *App {
 		autoFold:        true,
 		lastAct:         Activity{State: "idle"},
 	}
+	if stateDir != "" && strings.TrimSpace(opts.Cwd) != "" {
+		if hist, err := acp.LoadPromptHistory(stateDir, opts.Cwd); err == nil {
+			for _, entry := range hist {
+				a.composer.Remember(entry)
+			}
+		}
+	}
 	go a.probeGitBranchAsync()
 	return a
+}
+
+func resolveAppStateDir(opts Options) string {
+	if explicit := strings.TrimSpace(opts.StateDir); explicit != "" {
+		return filepath.Clean(explicit)
+	}
+	if opts.StartBackend == nil {
+		if resolved, err := acp.ResolveStateDir("", opts.HomeDir); err == nil {
+			return resolved
+		}
+		return ""
+	}
+	// Under custom mock backends (unit tests), keep state isolated inside HomeDir
+	// unless StateDir was explicitly specified so host TAGY_DATA_DIR never leaks.
+	if home := strings.TrimSpace(opts.HomeDir); home != "" {
+		return filepath.Join(home, ".gemini", "antigravity-cli", "tagy")
+	}
+	return ""
+}
+
+// StateDir returns the resolved local state directory used for session titles
+// and per-cwd prompt history persistence (may be empty if disabled in tests).
+func (a *App) StateDir() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stateDir
+}
+
+// PersistPromptHistory appends prompt to the per-cwd persisted prompt history.
+func (a *App) PersistPromptHistory(prompt string) {
+	a.mu.Lock()
+	stateDir := a.stateDir
+	cwd := a.cwd
+	a.mu.Unlock()
+	if stateDir == "" || strings.TrimSpace(cwd) == "" || strings.TrimSpace(prompt) == "" {
+		return
+	}
+	if err := acp.AppendPromptHistory(stateDir, cwd, prompt); err != nil {
+		a.logger.Warn("persist prompt history failed", "err", err)
+	}
+}
+
+// SaveSessionCustomTitle persists a custom display title for sessionID and
+// updates the active window/session title when sessionID matches the open chat.
+func (a *App) SaveSessionCustomTitle(sessionID, title string) {
+	title = strings.TrimSpace(firstLineOnly(title))
+	a.mu.Lock()
+	stateDir := a.stateDir
+	if sessionID == "" {
+		sessionID = a.sessionID
+	}
+	var tty *TTYWriter
+	if sessionID != "" && sessionID == a.sessionID {
+		a.sessionName = title
+		tty = a.tty
+	}
+	a.mu.Unlock()
+
+	if stateDir != "" && sessionID != "" {
+		if err := acp.SaveSessionTitle(stateDir, sessionID, title); err != nil {
+			a.logger.Warn("save session custom title failed", "sessionId", sessionID, "err", err)
+		}
+	}
+	if tty != nil && title != "" {
+		tty.SetTitle("Antigravity · " + title)
+	}
+	a.requestRedraw()
 }
 
 func resolveInitialPreferences(opts Options, prefs acp.UserPreferences) (modelVal, effortVal, modeVal string) {
@@ -343,31 +437,36 @@ func (a *App) requestExitLocked() {
 }
 
 // Shutdown closes the TSP surface first (so in-flight replies are drained before
-// stdin reading stops), clears OSC 7501 status, cancels work, and stops `agy acp`.
+// stdin reading stops), clears OSC 7501 status, closes the active ACP session,
+// cancels work, and stops `agy acp`.
 func (a *App) Shutdown() {
 	a.mu.Lock()
+	a.exitRequested = true
 	sf := a.surface
 	tty := a.tty
-	a.mu.Unlock()
-	if sf != nil && !sf.Closed() {
-		_ = sf.Close()
-	}
-	if tty != nil {
-		tty.Clear()
-	}
-
-	a.cancel()
-	a.mu.Lock()
 	cl := a.client
+	activeSID := a.sessionID
 	a.client = nil
 	bangCancel := a.localCmdCancel
 	a.localCmdCancel = nil
 	a.drainBlockedRequestsLocked(true)
 	a.mu.Unlock()
 
+	if sf != nil && !sf.Closed() {
+		_ = sf.Close()
+	}
+	if tty != nil {
+		tty.Clear()
+	}
 	if bangCancel != nil {
 		bangCancel()
 	}
+	if cl != nil && activeSID != "" {
+		a.closeSessionBestEffort(cl, activeSID)
+	}
+
+	a.cancel()
+	a.backendCancel()
 	if cl != nil {
 		_ = cl.Close()
 	}

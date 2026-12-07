@@ -253,6 +253,13 @@ local COMMANDS: { { id: string, title: string, run: (cx: WindowCx) -> () } } = {
 		end,
 	},
 	{
+		id = "resume-chat",
+		title = "Antigravity: Resume Chat…",
+		run = function(cx: WindowCx)
+			launchInAgentBlock(cx, "tab", "--open-resume")
+		end,
+	},
+	{
 		id = "rebuild",
 		title = "Antigravity: Rebuild Binary",
 		run = function(cx: WindowCx)

@@ -8,8 +8,10 @@ import (
 func TestParseCLIArgsAndNativeMapping(t *testing.T) {
 	cli, err := ParseCLIArgs([]string{
 		"--agent-block",
+		"--open-resume",
 		"--cwd", "/tmp/proj",
 		"-r", "sess-abc",
+		"--agent", "reviewer",
 		"--model=gemini-4-carbon",
 		"--effort", "high",
 		"--mode", "auto",
@@ -22,13 +24,14 @@ func TestParseCLIArgsAndNativeMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseCLIArgs error: %v", err)
 	}
-	if !cli.AgentBlock || !cli.SkipPerms || cli.ResumeID != "sess-abc" || cli.Model != "gemini-4-carbon" || cli.Prompt != "Explain main.go" {
+	if !cli.AgentBlock || !cli.OpenResume || !cli.SkipPerms || cli.ResumeID != "sess-abc" || cli.Agent != "reviewer" || cli.Model != "gemini-4-carbon" || cli.Prompt != "Explain main.go" {
 		t.Fatalf("unexpected parsed CLIOptions: %+v", cli)
 	}
 
 	native := BuildNativeAgyArgs(cli)
 	want := []string{
 		"--resume", "sess-abc",
+		"--agent", "reviewer",
 		"--model", "gemini-4-carbon",
 		"--effort", "high",
 		"--mode", "auto",
@@ -59,11 +62,23 @@ func TestShouldPassthroughRawArgs(t *testing.T) {
 	if !ShouldPassthroughRawArgs(true, []string{"-p", "1+1"}) {
 		t.Fatal("expected `agy -p` print mode to passthrough")
 	}
+	if !ShouldPassthroughRawArgs(false, []string{"--settings", "/tmp/s.json"}) {
+		t.Fatal("expected `--settings` to passthrough to native agy instead of being dropped")
+	}
+	if !ShouldPassthroughRawArgs(true, []string{"--project", "demo"}) {
+		t.Fatal("expected `--project` to passthrough to native agy")
+	}
+	if !ShouldPassthroughRawArgs(true, []string{"--new-project"}) {
+		t.Fatal("expected `--new-project` to passthrough to native agy")
+	}
 	if ShouldPassthroughRawArgs(true, nil) {
 		t.Fatal("expected bare `agy` to open Tern TSP UI, not passthrough")
 	}
 	if ShouldPassthroughRawArgs(true, []string{"--continue"}) {
 		t.Fatal("expected `agy --continue` to open Tern TSP UI")
+	}
+	if ShouldPassthroughRawArgs(true, []string{"--agent", "reviewer"}) {
+		t.Fatal("expected `agy --agent reviewer` to open Tern TSP UI with ACP --agent forwarding")
 	}
 }
 
@@ -103,7 +118,10 @@ func TestParseCLIArgsPreservesNativeValueFlags(t *testing.T) {
 	if cli.Prompt != "" {
 		t.Fatalf("expected empty Prompt, got %q (value flag was misparsed as prompt)", cli.Prompt)
 	}
-	wantExtra := []string{"--agent", "reviewer", "--project", "demo", "--settings", "/tmp/s.json", "--print-timeout=30s"}
+	if cli.Agent != "reviewer" {
+		t.Fatalf("Agent = %q, want reviewer", cli.Agent)
+	}
+	wantExtra := []string{"--project", "demo", "--settings", "/tmp/s.json", "--print-timeout=30s"}
 	if !slices.Equal(cli.ExtraArgs, wantExtra) {
 		t.Fatalf("ExtraArgs = %v, want %v", cli.ExtraArgs, wantExtra)
 	}

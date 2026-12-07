@@ -57,6 +57,10 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 		dock = append(dock, a.buildElicitationDockNodeLocked(a.elicQueue[0]))
 	}
 
+	if authNode := a.buildAuthRecoveryNodeLocked(); authNode != nil {
+		dock = append(dock, authNode)
+	}
+
 	dock = append(dock, a.buildComposerNodeLocked())
 	return tern.Nodes{
 		ui.Col{
@@ -557,9 +561,15 @@ func (a *App) buildComposerExtrasLocked() tern.Element {
 			Children: ui.Nodes(ui.Spinner{Style: ui.SpinnerDots}),
 		})
 	case "error":
-		if a.connErr != "" {
+		if a.connErr != "" || a.authRequired {
+			tip := firstNonEmptyStr(a.connErr, a.authErr, "Disconnected") + " · Click to reconnect"
 			segs = append(segs, ui.Seg{
-				Common:   ui.Common{Key: "state", Tone: ui.ToneError, Title: a.connErr},
+				Common: ui.Common{
+					Key:     "state",
+					Tone:    ui.ToneError,
+					Title:   tip,
+					OnClick: func(*tern.Action) { go a.Reconnect() },
+				},
 				Icon:     "x-circle",
 				Text:     "disconnected",
 				Priority: 10,
@@ -672,6 +682,114 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 		return nil
 	}
 	return layer
+}
+
+func (a *App) buildAuthRecoveryNodeLocked() tern.Element {
+	if !a.authRequired {
+		return nil
+	}
+
+	var defaultMethodID string
+	var defaultMethodName string
+	for _, m := range a.authMethods {
+		if m.ID == "oauth-personal" {
+			defaultMethodID = m.ID
+			defaultMethodName = firstNonEmptyStr(m.Name, "Sign in")
+			break
+		}
+	}
+	if defaultMethodID == "" && len(a.authMethods) > 0 {
+		defaultMethodID = a.authMethods[0].ID
+		defaultMethodName = firstNonEmptyStr(a.authMethods[0].Name, "Sign in")
+	}
+
+	var authDisabled ui.Disabled
+	if a.authInFlight {
+		authDisabled = ui.Off
+	}
+
+	var actions []tern.Element
+	if defaultMethodID != "" {
+		mid := defaultMethodID
+		actions = append(actions, ui.Button{
+			Common: ui.Common{
+				Key:   "authenticate",
+				Title: "Authenticate via ACP (" + mid + ")",
+				OnClick: func(*tern.Action) {
+					go func() { _ = a.AuthenticateWithMethod(mid) }()
+				},
+			},
+			Text:     defaultMethodName,
+			Variant:  ui.ButtonPrimary,
+			Size:     ui.SizeSM,
+			Busy:     a.authInFlight,
+			Disabled: authDisabled,
+		})
+	}
+	actions = append(actions, ui.Button{
+		Common: ui.Common{
+			Key:   "login",
+			Title: "Run `agy acp --login` to sign in interactively",
+			OnClick: func(*tern.Action) {
+				go func() { _ = a.LaunchTerminalLogin() }()
+			},
+		},
+		Text:     "agy acp --login",
+		Variant:  ui.ButtonQuiet,
+		Size:     ui.SizeSM,
+		Busy:     a.authInFlight && defaultMethodID == "",
+		Disabled: authDisabled,
+	})
+	if len(a.authMethods) > 1 || a.canLogout {
+		actions = append(actions, ui.Button{
+			Common: ui.Common{
+				Key:   "methods",
+				Title: "Choose authentication method",
+				OnClick: func(*tern.Action) {
+					go a.OpenAuthPicker()
+				},
+			},
+			Text:    "Methods…",
+			Variant: ui.ButtonQuiet,
+			Size:    ui.SizeSM,
+		})
+	}
+	actions = append(actions, ui.Button{
+		Common: ui.Common{
+			Key:   "reconnect",
+			Title: "Retry connecting to Antigravity",
+			OnClick: func(*tern.Action) {
+				go func() { _ = a.Reconnect() }()
+			},
+		},
+		Text:    "Reconnect",
+		Variant: ui.ButtonQuiet,
+		Size:    ui.SizeSM,
+	})
+
+	detail := "Sign in to continue, or run `agy acp --login` and click Reconnect."
+	if msg := firstLineOnly(strings.TrimSpace(a.authErr)); msg != "" {
+		detail = msg + " — run `agy acp --login` or select a sign-in method below."
+	}
+
+	return ui.Card{
+		Common: ui.Common{Key: "auth_recovery", Role: "tagy.auth.recovery", Tone: ui.ToneWarning},
+		Head:   ui.Spans(ui.Span{T: "Authentication Required", S: "strong"}),
+		Children: ui.Nodes(
+			ui.Text{
+				Common: ui.Common{Key: "msg"},
+				Spans:  []ui.Span{{T: detail, S: "muted"}},
+				Wrap:   ui.WrapWord,
+			},
+			ui.Row{
+				Common:   ui.Common{Key: "actions"},
+				Gap:      ui.GapXS,
+				Wrap:     true,
+				Align:    ui.AlignCenter,
+				Children: actions,
+			},
+		),
+	}
 }
 
 func compactModelDisplayName(label string) string {

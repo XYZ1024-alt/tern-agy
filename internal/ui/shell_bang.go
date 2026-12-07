@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
@@ -71,21 +72,94 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 	go func() {
 		defer cmdCancel()
 		cmd := buildPlatformShellCommand(cmdCtx, cwd, cmdLine)
+		cmd.WaitDelay = 500 * time.Millisecond
+		tree := pathutil.NewProcessTree(cmd)
+		defer tree.Close()
+
 		pr, pw := io.Pipe()
 		cmd.Stdout = pw
 		cmd.Stderr = pw
 
-		const maxBangOutputBytes = 2 * 1024 * 1024 // 2 MiB output cap
-		var outBuf bytes.Buffer
-		truncated := false
+		const (
+			maxBangOutputBytes    = 2 * 1024 * 1024 // 2 MiB output cap
+			bangInitialFlushDelay = 60 * time.Millisecond
+			bangStreamFlushPeriod = 40 * time.Millisecond
+		)
+		var (
+			outMu     sync.Mutex
+			outBuf    bytes.Buffer
+			truncated bool
+		)
+		flushCh := make(chan struct{}, 1)
 		readDone := make(chan struct{})
+		flushDone := make(chan struct{})
+
+		go func() {
+			defer close(flushDone)
+			var timer *time.Timer
+			var timerC <-chan time.Time
+			dirty := false
+			flushedOnce := false
+
+			stopTimer := func() {
+				if timer != nil {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timerC = nil
+				}
+			}
+			defer stopTimer()
+
+			for {
+				select {
+				case <-readDone:
+					return
+				case <-flushCh:
+					dirty = true
+					if timerC == nil {
+						delay := bangStreamFlushPeriod
+						if !flushedOnce {
+							delay = bangInitialFlushDelay
+						}
+						if timer == nil {
+							timer = time.NewTimer(delay)
+						} else {
+							timer.Reset(delay)
+						}
+						timerC = timer.C
+					}
+				case <-timerC:
+					timerC = nil
+					if !dirty {
+						continue
+					}
+					dirty = false
+					flushedOnce = true
+					outMu.Lock()
+					snapshot := outBuf.String()
+					if truncated {
+						snapshot += "\n… [output truncated at 2 MiB]"
+					}
+					outMu.Unlock()
+					a.mu.Lock()
+					toolEntry.setOutput(snapshot)
+					a.mu.Unlock()
+					a.requestRedraw()
+				}
+			}
+		}()
+
 		go func() {
 			defer close(readDone)
 			chunk := make([]byte, 4096)
-			var lastFlush time.Time
 			for {
 				n, rErr := pr.Read(chunk)
 				if n > 0 {
+					outMu.Lock()
 					if outBuf.Len() < maxBangOutputBytes {
 						rem := maxBangOutputBytes - outBuf.Len()
 						if n > rem {
@@ -97,16 +171,10 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 					} else {
 						truncated = true
 					}
-					if time.Since(lastFlush) >= 24*time.Millisecond {
-						snapshot := outBuf.String()
-						if truncated {
-							snapshot += "\n… [output truncated at 2 MiB]"
-						}
-						a.mu.Lock()
-						toolEntry.setOutput(snapshot)
-						a.mu.Unlock()
-						a.requestRedraw()
-						lastFlush = time.Now()
+					outMu.Unlock()
+					select {
+					case flushCh <- struct{}{}:
+					default:
 					}
 				}
 				if rErr != nil {
@@ -117,36 +185,39 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 
 		err := cmd.Start()
 		if err == nil {
-			_ = pathutil.BindKillOnClose(cmd.Process)
+			_ = tree.Attach(cmd.Process)
 			err = cmd.Wait()
 		}
+		_ = tree.Close()
 		_ = pw.Close()
 		<-readDone
+		<-flushDone
 		_ = pr.Close()
 
 		ended := time.Now()
+		outMu.Lock()
 		finalOut := outBuf.String()
 		if truncated {
 			finalOut += "\n… [output truncated at 2 MiB]"
 		}
+		outMu.Unlock()
 
 		exitCode := 0
 		status := "completed"
 		aborted := false
-		if err != nil {
-			if errors.Is(cmdCtx.Err(), context.Canceled) {
-				status = "cancelled"
-				aborted = true
+		switch {
+		case errors.Is(cmdCtx.Err(), context.Canceled):
+			status = "cancelled"
+			aborted = true
+		case err != nil:
+			status = "failed"
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
 			} else {
-				status = "failed"
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) {
-					exitCode = exitErr.ExitCode()
-				} else {
-					exitCode = 1
-					if finalOut == "" {
-						finalOut = err.Error()
-					}
+				exitCode = 1
+				if finalOut == "" {
+					finalOut = err.Error()
 				}
 			}
 		}
@@ -170,17 +241,33 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 
 		var nextTurn *ConversationTurn
 		var nextItem *queuedPrompt
+		var nextBangCmd string
 		if !aborted {
-			nextTurn, nextItem = a.dequeueNextPromptLocked()
+			if len(a.queue) > 0 && len(a.queue[0].Images) == 0 && isBangShellPrompt(a.queue[0].Text) {
+				nextBangCmd = a.queue[0].Text
+				a.queue = a.queue[1:]
+				a.running = true
+				a.turnStart = time.Now()
+				a.lastAct = Activity{State: "working"}
+			} else {
+				nextTurn, nextItem = a.dequeueNextPromptLocked()
+			}
 		}
 		a.mu.Unlock()
 		a.requestRedraw()
 		go a.probeGitBranchAsync()
 
-		if nextTurn != nil && nextItem != nil {
+		if nextBangCmd != "" {
+			go a.RunBangShellCommand(nextBangCmd)
+		} else if nextTurn != nil && nextItem != nil {
 			go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
 		}
 	}()
+}
+
+func isBangShellPrompt(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return strings.HasPrefix(trimmed, "!") && len(strings.TrimSpace(trimmed[1:])) > 0
 }
 
 func buildPlatformShellCommand(ctx context.Context, cwd, cmdLine string) *exec.Cmd {
@@ -196,6 +283,5 @@ func buildPlatformShellCommand(ctx context.Context, cwd, cmdLine string) *exec.C
 		cmd = pathutil.BackgroundCommandContext(ctx, sh, "-c", cmdLine)
 	}
 	cmd.Dir = filepath.Clean(cwd)
-	pathutil.ConfigureProcessGroup(cmd)
 	return cmd
 }

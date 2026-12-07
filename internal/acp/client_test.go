@@ -1179,3 +1179,269 @@ func TestClientFSReadTextFileRejectsOversizedAndNonRegular(t *testing.T) {
 		t.Fatalf("expected non-regular file rejection (-32000), got %+v", respDir)
 	}
 }
+
+func TestBuildACPArgsSkipPermissionsAndExplicitAgent(t *testing.T) {
+	args := acp.BuildACPArgs(acp.Config{
+		AddDirs:         []string{"/extra"},
+		Sandbox:         true,
+		SkipPermissions: true,
+		Agent:           "reviewer",
+	})
+	want := []string{"acp", "--agent", "reviewer", "--add-dir", "/extra", "--sandbox", "--dangerously-skip-permissions"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("BuildACPArgs = %v, want %v", args, want)
+	}
+
+	// Whitespace-only Agent must never inject --agent.
+	noAgent := acp.BuildACPArgs(acp.Config{
+		Agent:           "   ",
+		SkipPermissions: true,
+	})
+	wantNoAgent := []string{"acp", "--dangerously-skip-permissions"}
+	if !slices.Equal(noAgent, wantNoAgent) {
+		t.Fatalf("BuildACPArgs(blank agent) = %v, want %v", noAgent, wantNoAgent)
+	}
+}
+
+func TestClientCapabilitiesCloseAddDirAuthAndLogout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsDir := t.TempDir()
+	extra1 := t.TempDir()
+	extra2 := t.TempDir()
+
+	clientInR, serverOutW := io.Pipe()
+	serverInR, clientOutW := io.Pipe()
+
+	type recordedCall struct {
+		Method string
+		Params map[string]any
+	}
+	var (
+		mu    sync.Mutex
+		calls []recordedCall
+	)
+
+	client := acp.NewClientOverIO(ctx, clientInR, clientOutW, acp.Config{
+		Cwd:     wsDir,
+		AddDirs: []string{extra1},
+	})
+	defer client.Close()
+
+	go func() {
+		defer serverOutW.Close()
+		rd := bufio.NewReader(serverInR)
+		send := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverOutW.Write(append(b, '\n'))
+		}
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(line, &msg) != nil {
+				continue
+			}
+			method, _ := msg["method"].(string)
+			id := msg["id"]
+			params, _ := msg["params"].(map[string]any)
+			mu.Lock()
+			calls = append(calls, recordedCall{Method: method, Params: params})
+			mu.Unlock()
+
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.25"},
+						"agentCapabilities": map[string]any{
+							"loadSession": true,
+							"promptCapabilities": map[string]any{
+								"image":           true,
+								"embeddedContext": true,
+							},
+							"sessionCapabilities": map[string]any{
+								"resume":                map[string]any{},
+								"close":                 map[string]any{},
+								"load":                  map[string]any{},
+								"list":                  map[string]any{},
+								"additionalDirectories": map[string]any{},
+								"fork":                  map[string]any{},
+							},
+							"auth": map[string]any{
+								"logout": map[string]any{},
+							},
+						},
+						"authMethods": []map[string]any{
+							{"id": "oauth-personal", "name": "Log in with Google", "description": "Google account"},
+						},
+					},
+				})
+			case "session/new":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{"sessionId": "sess-cap-1"},
+				})
+			case "session/resume":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{"sessionId": params["sessionId"]},
+				})
+			case "session/close", "authenticate", "logout":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{},
+				})
+			}
+		}
+	}()
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	caps := initRes.AgentCapabilities
+	if !caps.SupportsClose() || !caps.SupportsResume() || !caps.SupportsAdditionalDirectories() || !caps.SupportsLogout() {
+		t.Fatalf("expected all capabilities true, got %+v", caps)
+	}
+	if len(client.AuthMethods()) != 1 || client.AuthMethods()[0].ID != "oauth-personal" {
+		t.Fatalf("unexpected authMethods: %+v", client.AuthMethods())
+	}
+
+	sess, err := client.NewSession(ctx, wsDir)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if sess.SessionID != "sess-cap-1" {
+		t.Fatalf("unexpected sessionId: %q", sess.SessionID)
+	}
+
+	// Dynamic directory addition re-attaches via session/resume with both extra1 & extra2.
+	if _, err := client.AddSessionDirectory(ctx, sess.SessionID, wsDir, extra2); err != nil {
+		t.Fatalf("AddSessionDirectory: %v", err)
+	}
+	if err := client.CloseSession(ctx, sess.SessionID); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if err := client.Authenticate(ctx, "oauth-personal"); err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if err := client.Logout(ctx); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	var foundNewDirs, foundResumeDirs []string
+	var sawClose, sawAuth, sawLogout bool
+	for _, c := range calls {
+		switch c.Method {
+		case "session/new":
+			if raw, ok := c.Params["additionalDirectories"].([]any); ok {
+				for _, item := range raw {
+					foundNewDirs = append(foundNewDirs, fmt.Sprint(item))
+				}
+			}
+		case "session/resume":
+			if raw, ok := c.Params["additionalDirectories"].([]any); ok {
+				for _, item := range raw {
+					foundResumeDirs = append(foundResumeDirs, fmt.Sprint(item))
+				}
+			}
+		case "session/close":
+			if c.Params["sessionId"] == "sess-cap-1" {
+				sawClose = true
+			}
+		case "authenticate":
+			if c.Params["methodId"] == "oauth-personal" {
+				sawAuth = true
+			}
+		case "logout":
+			sawLogout = true
+		}
+	}
+	if len(foundNewDirs) != 1 || foundNewDirs[0] != extra1 {
+		t.Fatalf("session/new additionalDirectories = %v, want [%s]", foundNewDirs, extra1)
+	}
+	if len(foundResumeDirs) != 2 || !slices.Contains(foundResumeDirs, extra1) || !slices.Contains(foundResumeDirs, extra2) {
+		t.Fatalf("session/resume additionalDirectories = %v, want [%s %s]", foundResumeDirs, extra1, extra2)
+	}
+	if !sawClose || !sawAuth || !sawLogout {
+		t.Fatalf("expected close=%v auth=%v logout=%v all true", sawClose, sawAuth, sawLogout)
+	}
+}
+
+func TestIsAuthRequiredError(t *testing.T) {
+	if !acp.IsAuthRequiredError(&acp.RPCError{Code: -32000, Message: "Authentication required"}) {
+		t.Fatal("expected true for -32000 Authentication required")
+	}
+	if !acp.IsAuthRequiredError(fmt.Errorf("session/new: %w", &acp.RPCError{Code: -32000, Message: "Authentication required"})) {
+		t.Fatal("expected true for wrapped RPCError")
+	}
+	if acp.IsAuthRequiredError(&acp.RPCError{Code: -32601, Message: "Method not found"}) {
+		t.Fatal("expected false for -32601 Method not found")
+	}
+}
+
+func TestParseMultiImageMessageChunkAndToolCallUpdate(t *testing.T) {
+	chunkRaw := json.RawMessage(`{
+		"sessionId": "sess-img",
+		"update": {
+			"sessionUpdate": "agent_message_chunk",
+			"content": [
+				{"type": "text", "text": "Here are two charts: "},
+				{"type": "image", "data": "QUJD", "mimeType": "image/png"},
+				{"type": "text", "text": "done."},
+				{"type": "image", "data": "REVG", "mimeType": "image/jpeg"}
+			]
+		}
+	}`)
+	upd, err := acp.ParseSessionUpdate(chunkRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionUpdate(multi-image chunk): %v", err)
+	}
+	if upd.Text != "Here are two charts: done." {
+		t.Fatalf("Text = %q, want %q", upd.Text, "Here are two charts: done.")
+	}
+	if upd.ImageData != "QUJD" || upd.ImageMime != "image/png" {
+		t.Fatalf("backward-compat ImageData/ImageMime = %q/%q, want QUJD/image/png", upd.ImageData, upd.ImageMime)
+	}
+	if len(upd.Images) != 2 || upd.Images[0].Data != "QUJD" || upd.Images[1].Data != "REVG" || upd.Images[1].MimeType != "image/jpeg" {
+		t.Fatalf("unexpected Images slice: %+v", upd.Images)
+	}
+
+	toolRaw := json.RawMessage(`{
+		"sessionId": "sess-img",
+		"update": {
+			"sessionUpdate": "tool_call_update",
+			"toolCallId": "tc-img-1",
+			"status": "completed",
+			"content": [
+				{"type": "content", "content": {"type": "text", "text": "rendered"}},
+				{"type": "content", "content": {"type": "image", "data": "SU1HMQ==", "mimeType": "image/png"}},
+				{"type": "image", "data": "SU1HMg==", "mimeType": "image/webp"}
+			]
+		}
+	}`)
+	toolUpd, err := acp.ParseSessionUpdate(toolRaw)
+	if err != nil {
+		t.Fatalf("ParseSessionUpdate(multi-image tool): %v", err)
+	}
+	if toolUpd.ToolCall == nil {
+		t.Fatal("expected non-nil ToolCall")
+	}
+	imgs := toolUpd.ToolCall.ExtractImages()
+	if len(imgs) != 2 || imgs[0].Data != "SU1HMQ==" || imgs[0].MimeType != "image/png" || imgs[1].Data != "SU1HMg==" || imgs[1].MimeType != "image/webp" {
+		t.Fatalf("ExtractImages() = %+v, want 2 images", imgs)
+	}
+}

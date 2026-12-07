@@ -15,7 +15,8 @@ import (
 	"github.com/stencil-hq/tern-sdk/go/tern"
 )
 
-const version = "0.1.0"
+// version is overridable at build time via `-ldflags "-X main.version=..."`.
+var version = "0.1.0"
 
 // nativeAgySubcommands lists all non-chat subcommands of native `agy` so that
 // invoking `agy usage`, `agy mcp`, `agy acp`, `agy update`, etc. inside Tern
@@ -46,9 +47,11 @@ type CLIOptions struct {
 	AgentBlock   bool
 	Plain        bool
 	ContinueLast bool
+	OpenResume   bool
 	Sandbox      bool
 	SkipPerms    bool
 	ResumeID     string
+	Agent        string
 	Model        string
 	Effort       string
 	Mode         string
@@ -148,6 +151,7 @@ func main() {
 	app := ui.NewApp(ctx, ui.Options{
 		Cwd:             cwd,
 		AddDirs:         cli.AddDirs,
+		Agent:           cli.Agent,
 		Sandbox:         cli.Sandbox,
 		SkipPermissions: cli.SkipPerms,
 		InitialModel:    cli.Model,
@@ -155,6 +159,7 @@ func main() {
 		InitialMode:     cli.Mode,
 		ResumeID:        cli.ResumeID,
 		ContinueLast:    cli.ContinueLast,
+		OpenResume:      cli.OpenResume,
 		InitialPrompt:   cli.Prompt,
 		Version:         version,
 		Logger:          logger,
@@ -220,7 +225,7 @@ func ShouldPassthroughRawArgs(invokedAsAgy bool, args []string) bool {
 		}
 
 		switch name {
-		case "p", "print", "prompt", "input-format", "output-format", "json-schema", "remote-agent", "remote-control":
+		case "p", "print", "prompt", "input-format", "output-format", "json-schema", "remote-agent", "remote-control", "settings", "project", "new-project":
 			return true
 		case "h", "help", "v", "version":
 			if invokedAsAgy {
@@ -284,10 +289,18 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 			out.Plain = !hasEq || val != "false"
 		case "c", "continue":
 			out.ContinueLast = !hasEq || val != "false"
+		case "open-resume":
+			out.OpenResume = !hasEq || val != "false"
 		case "sandbox":
 			out.Sandbox = !hasEq || val != "false"
 		case "dangerously-skip-permissions":
 			out.SkipPerms = !hasEq || val != "false"
+		case "agent":
+			v, err := nextValue(&i, arg, val, hasEq)
+			if err != nil {
+				return out, err
+			}
+			out.Agent = v
 		case "r", "resume", "conversation":
 			v, err := nextValue(&i, arg, val, hasEq)
 			if err != nil {
@@ -336,7 +349,7 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 				return out, err
 			}
 			out.Prompt = v
-		case "agent", "project", "settings", "print-timeout":
+		case "project", "settings", "print-timeout":
 			// Preserve native agy value-taking flags as pairs so their values are
 			// never misparsed as positional initial prompts.
 			if hasEq {
@@ -364,6 +377,9 @@ func BuildNativeAgyArgs(cli CLIOptions) []string {
 	}
 	if cli.ResumeID != "" {
 		args = append(args, "--resume", cli.ResumeID)
+	}
+	if cli.Agent != "" {
+		args = append(args, "--agent", cli.Agent)
 	}
 	if cli.Model != "" {
 		args = append(args, "--model", cli.Model)
@@ -493,6 +509,8 @@ Usage:
 Flags:
   -c, --continue                      Continue the most recent conversation
   -r, --resume, --conversation ID     Resume a previous conversation by ID
+  --open-resume                       Open the saved conversations picker on startup
+  --agent AGENT                       Agent for the current CLI session
   --model MODEL                       Model for the current CLI session
   --effort LEVEL                      Reasoning effort (low|medium|high|xhigh|max)
   --mode MODE                         Agent execution mode (auto|accept-edits|plan|default)

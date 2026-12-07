@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,16 +39,22 @@ type Callbacks struct {
 }
 
 // Config configures how `agy acp` is spawned or driven over IO streams.
-// Guardrail 1: Never pass `--agent` overrides or custom system prompts.
+// Guardrail 1: Never inject default `--agent` overrides or custom system prompts;
+// `--agent <name>` is only forwarded when the user explicitly supplies Agent.
 type Config struct {
 	// Binary overrides automatic lookup of `agy` when non-empty.
 	Binary string
 	// Cwd sets the working directory of the child process and bounds FS callbacks.
 	Cwd string
-	// AddDirs grants additional workspace directories via `--add-dir`.
+	// AddDirs grants additional workspace directories via `--add-dir` and ACP
+	// `additionalDirectories` when advertised by the server.
 	AddDirs []string
 	// Sandbox passes `--sandbox` to `agy acp` when true.
 	Sandbox bool
+	// SkipPermissions passes `--dangerously-skip-permissions` to `agy acp` when true.
+	SkipPermissions bool
+	// Agent forwards `--agent <name>` to `agy acp` ONLY when explicitly non-empty.
+	Agent string
 	// ClientName and ClientVersion identify this client in `initialize`.
 	ClientName    string
 	ClientVersion string
@@ -63,7 +70,13 @@ type Client struct {
 	stdoutR *os.File
 	stderrR *os.File
 	roots   []string
+	addDirs []string
 	stderr  *ringBuffer
+
+	stateMu     sync.RWMutex
+	initialized bool
+	caps        AgentCapabilities
+	authMethods []AuthMethod
 
 	closing    atomic.Bool
 	closeOnce  sync.Once
@@ -226,9 +239,14 @@ func NewClientOverIO(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Con
 	return c
 }
 
-// BuildACPArgs constructs the exact CLI arguments for `agy acp`, enforcing Guardrail 1.
+// BuildACPArgs constructs the exact CLI arguments for `agy acp`, enforcing Guardrail 1
+// (never injecting default `--agent` overrides; only forwarding `--agent <name>` when
+// explicitly specified by the user).
 func BuildACPArgs(cfg Config) []string {
 	args := []string{"acp"}
+	if agent := strings.TrimSpace(cfg.Agent); agent != "" {
+		args = append(args, "--agent", agent)
+	}
 	for _, dir := range cfg.AddDirs {
 		if trimmed := strings.TrimSpace(dir); trimmed != "" {
 			args = append(args, "--add-dir", trimmed)
@@ -236,6 +254,9 @@ func BuildACPArgs(cfg Config) []string {
 	}
 	if cfg.Sandbox {
 		args = append(args, "--sandbox")
+	}
+	if cfg.SkipPermissions {
+		args = append(args, "--dangerously-skip-permissions")
 	}
 	return args
 }
@@ -248,19 +269,22 @@ func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, s
 		cfg.ClientVersion = defaultClientVersion
 	}
 	var roots []string
+	var addDirs []string
 	if cfg.Cwd != "" {
 		roots = append(roots, pathutil.NormalizeACPPath(cfg.Cwd))
 	}
 	for _, d := range cfg.AddDirs {
 		if norm := pathutil.NormalizeACPPath(d); norm != "" {
-			roots = append(roots, norm)
+			roots = appendUniqueDir(roots, norm)
+			addDirs = appendUniqueDir(addDirs, norm)
 		}
 	}
 	c := &Client{
-		cfg:    cfg,
-		roots:  roots,
-		stderr: stderr,
-		exited: make(chan struct{}),
+		cfg:     cfg,
+		roots:   roots,
+		addDirs: addDirs,
+		stderr:  stderr,
+		exited:  make(chan struct{}),
 	}
 	c.conn = NewConn(ctx, r, w, c.handleServerRequest, c.handleNotification)
 	if onEOF != nil {
@@ -368,15 +392,88 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	if err := c.conn.Call(ctx, "initialize", params, &res); err != nil {
 		return nil, err
 	}
+	c.stateMu.Lock()
+	c.initialized = true
+	c.caps = res.AgentCapabilities
+	c.authMethods = slices.Clone(res.AuthMethods)
+	c.stateMu.Unlock()
 	return &res, nil
+}
+
+// Capabilities returns the server capabilities captured during Initialize.
+func (c *Client) Capabilities() AgentCapabilities {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.caps
+}
+
+// AuthMethods returns the authentication methods advertised during Initialize.
+func (c *Client) AuthMethods() []AuthMethod {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return slices.Clone(c.authMethods)
+}
+
+// AddDirectory registers an additional workspace root for both client FS
+// callbacks and ACP `additionalDirectories` session payloads.
+func (c *Client) AddDirectory(dir string) {
+	norm := pathutil.NormalizeACPPath(dir)
+	if norm == "" {
+		return
+	}
+	c.AllowRoot(norm)
+	c.stateMu.Lock()
+	c.addDirs = appendUniqueDir(c.addDirs, norm)
+	c.stateMu.Unlock()
+}
+
+// SetAdditionalDirectories replaces the tracked additional workspace roots and
+// grants client FS access to every directory in dirs.
+func (c *Client) SetAdditionalDirectories(dirs []string) {
+	var next []string
+	for _, d := range dirs {
+		if norm := pathutil.NormalizeACPPath(d); norm != "" {
+			next = appendUniqueDir(next, norm)
+			c.AllowRoot(norm)
+		}
+	}
+	c.stateMu.Lock()
+	c.addDirs = next
+	c.stateMu.Unlock()
+}
+
+// AdditionalDirectories returns a copy of tracked additional workspace roots.
+func (c *Client) AdditionalDirectories() []string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return slices.Clone(c.addDirs)
+}
+
+func (c *Client) sessionAdditionalDirectories(cwd string) []string {
+	c.stateMu.RLock()
+	supported := c.caps.SupportsAdditionalDirectories()
+	dirs := slices.Clone(c.addDirs)
+	c.stateMu.RUnlock()
+	if !supported || len(dirs) == 0 {
+		return nil
+	}
+	var out []string
+	for _, d := range dirs {
+		if d == "" || !filepath.IsAbs(d) || pathutil.SameDir(d, cwd) {
+			continue
+		}
+		out = appendUniqueDir(out, d)
+	}
+	return out
 }
 
 // NewSession creates a fresh conversation in cwd without altering native prompts.
 func (c *Client) NewSession(ctx context.Context, cwd string) (*SessionState, error) {
 	c.AllowRoot(cwd)
 	params := SessionNewParams{
-		Cwd:        cwd,
-		MCPServers: []any{},
+		Cwd:                   cwd,
+		MCPServers:            []any{},
+		AdditionalDirectories: c.sessionAdditionalDirectories(cwd),
 	}
 	var res SessionState
 	if err := c.conn.Call(ctx, "session/new", params, &res); err != nil {
@@ -399,9 +496,10 @@ func (c *Client) ListSessions(ctx context.Context, cwd string) ([]SessionSummary
 func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*SessionState, error) {
 	c.AllowRoot(cwd)
 	params := SessionOpenParams{
-		SessionID:  sessionID,
-		Cwd:        cwd,
-		MCPServers: []any{},
+		SessionID:             sessionID,
+		Cwd:                   cwd,
+		MCPServers:            []any{},
+		AdditionalDirectories: c.sessionAdditionalDirectories(cwd),
 	}
 	var res SessionState
 	if err := c.conn.Call(ctx, "session/resume", params, &res); err != nil {
@@ -419,9 +517,10 @@ func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*Ses
 func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string) (*SessionState, error) {
 	c.AllowRoot(cwd)
 	params := SessionOpenParams{
-		SessionID:  sessionID,
-		Cwd:        cwd,
-		MCPServers: []any{},
+		SessionID:             sessionID,
+		Cwd:                   cwd,
+		MCPServers:            []any{},
+		AdditionalDirectories: c.sessionAdditionalDirectories(cwd),
 	}
 	var res SessionState
 	if err := c.conn.Call(ctx, "session/load", params, &res); err != nil {
@@ -438,9 +537,10 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string) (*Sessi
 func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string) (*SessionState, error) {
 	c.AllowRoot(cwd)
 	params := SessionOpenParams{
-		SessionID:  sessionID,
-		Cwd:        cwd,
-		MCPServers: []any{},
+		SessionID:             sessionID,
+		Cwd:                   cwd,
+		MCPServers:            []any{},
+		AdditionalDirectories: c.sessionAdditionalDirectories(cwd),
 	}
 	var res SessionState
 	if err := c.conn.Call(ctx, "session/fork", params, &res); err != nil {
@@ -448,6 +548,72 @@ func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string) (*Sessi
 	}
 	c.FlushNotifications(ctx)
 	return &res, nil
+}
+
+// CloseSession releases server-side resources for sessionID via `session/close`.
+// If Initialize completed and the server did not advertise `sessionCapabilities.close`
+// (or returns JSON-RPC -32601 Method not found), CloseSession treats it as a benign no-op.
+func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	c.stateMu.RLock()
+	initialized := c.initialized
+	caps := c.caps
+	c.stateMu.RUnlock()
+	if initialized && !caps.SupportsClose() {
+		return nil
+	}
+	err := c.conn.Call(ctx, "session/close", SessionCloseParams{SessionID: sessionID}, nil)
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+		return nil
+	}
+	return err
+}
+
+// AddSessionDirectory adds dir to the client's allowed roots and tracked
+// `additionalDirectories`. Because `agy acp` applies `additionalDirectories` on
+// session lifecycle requests rather than a standalone RPC, when sessionID is
+// non-empty and the server advertises both `additionalDirectories` and `resume`,
+// it re-attaches the active session via `session/resume` without replaying
+// history so the new directory takes effect immediately.
+func (c *Client) AddSessionDirectory(ctx context.Context, sessionID, cwd, dir string) (*SessionState, error) {
+	norm := pathutil.NormalizeACPPath(dir)
+	if norm == "" {
+		return nil, errors.New("acp: directory path cannot be empty")
+	}
+	if !filepath.IsAbs(norm) && strings.TrimSpace(cwd) != "" {
+		norm = filepath.Join(pathutil.NormalizeACPPath(cwd), norm)
+	}
+	if abs, err := filepath.Abs(norm); err == nil {
+		norm = abs
+	}
+	c.AddDirectory(norm)
+
+	c.stateMu.RLock()
+	canSync := strings.TrimSpace(sessionID) != "" && c.caps.SupportsAdditionalDirectories() && c.caps.SupportsResume()
+	c.stateMu.RUnlock()
+	if !canSync {
+		return nil, nil
+	}
+	return c.ResumeSession(ctx, sessionID, cwd)
+}
+
+// Authenticate invokes the ACP `authenticate` RPC with the chosen auth method ID.
+func (c *Client) Authenticate(ctx context.Context, methodID string) error {
+	methodID = strings.TrimSpace(methodID)
+	if methodID == "" {
+		return errors.New("acp: auth methodId cannot be empty")
+	}
+	return c.conn.Call(ctx, "authenticate", AuthenticateParams{MethodID: methodID}, nil)
+}
+
+// Logout signs out of the ACP server via the `logout` RPC advertised under
+// `agentCapabilities.auth.logout`.
+func (c *Client) Logout(ctx context.Context) error {
+	return c.conn.Call(ctx, "logout", struct{}{}, nil)
 }
 
 // Prompt sends a user turn and blocks until the turn finishes or is cancelled,
@@ -499,6 +665,15 @@ func (c *Client) FlushNotifications(ctx context.Context) {
 }
 
 // AllowRoot grants workspace filesystem access for an additional directory root.
+func appendUniqueDir(dirs []string, dir string) []string {
+	for _, existing := range dirs {
+		if pathutil.SameDir(existing, dir) {
+			return dirs
+		}
+	}
+	return append(dirs, dir)
+}
+
 func (c *Client) AllowRoot(cwd string) {
 	norm := pathutil.NormalizeACPPath(cwd)
 	if norm == "" {
@@ -506,12 +681,7 @@ func (c *Client) AllowRoot(cwd string) {
 	}
 	c.exitMu.Lock()
 	defer c.exitMu.Unlock()
-	for _, r := range c.roots {
-		if pathutil.SameDir(r, norm) {
-			return
-		}
-	}
-	c.roots = append(c.roots, norm)
+	c.roots = appendUniqueDir(c.roots, norm)
 }
 
 // resolveCanonicalPath resolves symlinks along p, walking up to the deepest

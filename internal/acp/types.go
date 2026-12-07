@@ -5,6 +5,7 @@ package acp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -83,10 +84,84 @@ type AgentInfo struct {
 	Version string `json:"version"`
 }
 
+// CapabilityFlag represents an advertised ACP empty-object capability (`{}`).
+type CapabilityFlag struct{}
+
+// SessionCapabilities advertises optional session lifecycle features reported by
+// `agy acp` in `initialize.result.agentCapabilities.sessionCapabilities`.
+type SessionCapabilities struct {
+	Resume                *CapabilityFlag `json:"resume,omitempty"`
+	Close                 *CapabilityFlag `json:"close,omitempty"`
+	Load                  *CapabilityFlag `json:"load,omitempty"`
+	List                  *CapabilityFlag `json:"list,omitempty"`
+	Fork                  *CapabilityFlag `json:"fork,omitempty"`
+	AdditionalDirectories *CapabilityFlag `json:"additionalDirectories,omitempty"`
+}
+
+// AuthCapabilities advertises optional authentication operations reported by
+// `agy acp` in `initialize.result.agentCapabilities.auth`.
+type AuthCapabilities struct {
+	Logout *CapabilityFlag `json:"logout,omitempty"`
+}
+
 // AgentCapabilities captures negotiated server capabilities.
 type AgentCapabilities struct {
-	LoadSession        bool               `json:"loadSession"`
-	PromptCapabilities PromptCapabilities `json:"promptCapabilities"`
+	LoadSession            bool                 `json:"loadSession"`
+	LoadSessionSnake       bool                 `json:"load_session,omitempty"`
+	PromptCapabilities     PromptCapabilities   `json:"promptCapabilities"`
+	SessionCapabilities    *SessionCapabilities `json:"sessionCapabilities,omitempty"`
+	SessionCapabilitiesAlt *SessionCapabilities `json:"session_capabilities,omitempty"`
+	Auth                   *AuthCapabilities    `json:"auth,omitempty"`
+}
+
+// EffectiveSessionCapabilities returns the parsed session capabilities block,
+// preferring camelCase `sessionCapabilities` with snake_case fallback.
+func (c AgentCapabilities) EffectiveSessionCapabilities() *SessionCapabilities {
+	if c.SessionCapabilities != nil {
+		return c.SessionCapabilities
+	}
+	return c.SessionCapabilitiesAlt
+}
+
+// SupportsLoadSession reports whether the server supports `session/load`.
+func (c AgentCapabilities) SupportsLoadSession() bool {
+	if c.LoadSession || c.LoadSessionSnake {
+		return true
+	}
+	if sc := c.EffectiveSessionCapabilities(); sc != nil && sc.Load != nil {
+		return true
+	}
+	return false
+}
+
+// SupportsClose reports whether the server advertises `session/close`.
+func (c AgentCapabilities) SupportsClose() bool {
+	sc := c.EffectiveSessionCapabilities()
+	return sc != nil && sc.Close != nil
+}
+
+// SupportsResume reports whether the server advertises `session/resume`.
+func (c AgentCapabilities) SupportsResume() bool {
+	sc := c.EffectiveSessionCapabilities()
+	return sc != nil && sc.Resume != nil
+}
+
+// SupportsFork reports whether the server advertises `session/fork`.
+func (c AgentCapabilities) SupportsFork() bool {
+	sc := c.EffectiveSessionCapabilities()
+	return sc != nil && sc.Fork != nil
+}
+
+// SupportsAdditionalDirectories reports whether the server advertises
+// `sessionCapabilities.additionalDirectories`.
+func (c AgentCapabilities) SupportsAdditionalDirectories() bool {
+	sc := c.EffectiveSessionCapabilities()
+	return sc != nil && sc.AdditionalDirectories != nil
+}
+
+// SupportsLogout reports whether the server advertises `auth.logout`.
+func (c AgentCapabilities) SupportsLogout() bool {
+	return c.Auth != nil && c.Auth.Logout != nil
 }
 
 // PromptCapabilities describes rich prompt blocks accepted by the agent.
@@ -103,18 +178,58 @@ type AuthMethod struct {
 	Description string `json:"description"`
 }
 
+// AuthenticateParams selects an advertised authentication method via `authenticate`.
+type AuthenticateParams struct {
+	MethodID string `json:"methodId"`
+}
+
+// IsAuthRequiredError reports whether err indicates that `agy acp` requires
+// user authentication or re-authentication (e.g. RPC -32000 "Authentication required").
+func IsAuthRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
+		if rpcErr.Code == -32002 {
+			return true
+		}
+		if rpcErr.Code == -32000 && (strings.Contains(msg, "authentication required") ||
+			strings.Contains(msg, "unauthenticated") ||
+			strings.Contains(msg, "not authenticated") ||
+			strings.Contains(msg, "sign in") ||
+			strings.Contains(msg, "login required")) {
+			return true
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "authentication required") ||
+		strings.Contains(lower, "please sign in") ||
+		strings.Contains(lower, "not authenticated") ||
+		strings.Contains(lower, "expired oauth") ||
+		strings.Contains(lower, "login required")
+}
+
 // SessionNewParams starts a fresh session in Cwd.
 // Guardrail 1: Never include _meta.antigravity.systemPrompt overrides here.
 type SessionNewParams struct {
-	Cwd        string `json:"cwd"`
-	MCPServers []any  `json:"mcpServers"`
+	Cwd                   string   `json:"cwd"`
+	MCPServers            []any    `json:"mcpServers"`
+	AdditionalDirectories []string `json:"additionalDirectories,omitempty"`
 }
 
-// SessionOpenParams loads or resumes an existing session ID in Cwd.
+// SessionOpenParams loads, resumes, or forks an existing session ID in Cwd.
 type SessionOpenParams struct {
-	SessionID  string `json:"sessionId"`
-	Cwd        string `json:"cwd"`
-	MCPServers []any  `json:"mcpServers"`
+	SessionID             string   `json:"sessionId"`
+	Cwd                   string   `json:"cwd"`
+	MCPServers            []any    `json:"mcpServers"`
+	AdditionalDirectories []string `json:"additionalDirectories,omitempty"`
+}
+
+// SessionCloseParams closes an active session on the ACP server via `session/close`.
+type SessionCloseParams struct {
+	SessionID string `json:"sessionId"`
 }
 
 // SessionListParams queries saved sessions.
@@ -129,10 +244,11 @@ type SessionListResult struct {
 
 // SessionSummary describes one saved conversation.
 type SessionSummary struct {
-	SessionID string `json:"sessionId"`
-	Cwd       string `json:"cwd"`
-	Title     string `json:"title"`
-	UpdatedAt string `json:"updatedAt"`
+	SessionID             string   `json:"sessionId"`
+	Cwd                   string   `json:"cwd"`
+	Title                 string   `json:"title"`
+	UpdatedAt             string   `json:"updatedAt"`
+	AdditionalDirectories []string `json:"additionalDirectories,omitempty"`
 }
 
 // SessionState is returned by `session/new`, `session/load`, and `session/resume`.
@@ -425,6 +541,59 @@ func (tc ToolCallPayload) ExtractOutputText() string {
 	return ""
 }
 
+// ImageBlock holds one base64-encoded image returned in a session chunk or tool result.
+type ImageBlock struct {
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
+// ExtractImages returns all image content blocks attached to this tool call payload.
+func (tc ToolCallPayload) ExtractImages() []ImageBlock {
+	var out []ImageBlock
+	for _, c := range tc.Content {
+		if c.Content != nil && strings.EqualFold(c.Content.Type, "image") && c.Content.Data != "" {
+			out = append(out, ImageBlock{
+				Data:     c.Content.Data,
+				MimeType: c.Content.MimeType,
+			})
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	trimmed := bytes.TrimSpace(tc.RawOutput)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	_, imgs := decodeMessageChunkContent(trimmed)
+	if len(imgs) > 0 {
+		return imgs
+	}
+	if trimmed[0] == '{' {
+		var wrapper struct {
+			Content json.RawMessage `json:"content"`
+			Images  []ImageBlock    `json:"images"`
+		}
+		if json.Unmarshal(trimmed, &wrapper) == nil {
+			for _, img := range wrapper.Images {
+				if img.Data != "" {
+					out = append(out, img)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+			if len(wrapper.Content) > 0 {
+				_, imgs = decodeMessageChunkContent(wrapper.Content)
+				if len(imgs) > 0 {
+					return imgs
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // SessionUpdate is a parsed `session/update` notification from `agy acp`.
 type SessionUpdate struct {
 	SessionID         string
@@ -432,6 +601,7 @@ type SessionUpdate struct {
 	Text              string
 	ImageData         string
 	ImageMime         string
+	Images            []ImageBlock
 	Title             string
 	CurrentModeID     string
 	UsedTokens        int64
@@ -507,7 +677,11 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	}
 	switch body.SessionUpdate {
 	case UpdateAgentMessageChunk, UpdateAgentThoughtChunk, UpdateUserMessageChunk:
-		u.Text, u.ImageData, u.ImageMime = decodeMessageChunkContent(body.Content)
+		u.Text, u.Images = decodeMessageChunkContent(body.Content)
+		if len(u.Images) > 0 {
+			u.ImageData = u.Images[0].Data
+			u.ImageMime = u.Images[0].MimeType
+		}
 	case UpdateToolCall, UpdateToolCallUpdate:
 		tc := ToolCallPayload{
 			SessionUpdate: string(body.SessionUpdate),
@@ -541,43 +715,47 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	return u, nil
 }
 
-func decodeMessageChunkContent(raw json.RawMessage) (text, imgData, imgMime string) {
+func decodeMessageChunkContent(raw json.RawMessage) (text string, images []ImageBlock) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return "", "", ""
+		return "", nil
 	}
 	switch trimmed[0] {
 	case '{':
-		var payload TextPayload
+		var payload struct {
+			Type     string          `json:"type"`
+			Text     string          `json:"text,omitempty"`
+			Data     string          `json:"data,omitempty"`
+			MimeType string          `json:"mimeType,omitempty"`
+			Content  json.RawMessage `json:"content,omitempty"`
+		}
 		if json.Unmarshal(trimmed, &payload) == nil {
 			if strings.EqualFold(payload.Type, "image") && payload.Data != "" {
-				return "", payload.Data, payload.MimeType
+				return "", []ImageBlock{{Data: payload.Data, MimeType: payload.MimeType}}
 			}
-			return payload.Text, "", ""
+			if strings.EqualFold(payload.Type, "content") && len(payload.Content) > 0 {
+				return decodeMessageChunkContent(payload.Content)
+			}
+			return payload.Text, nil
 		}
 	case '[':
-		var list []TextPayload
-		if json.Unmarshal(trimmed, &list) == nil {
+		var elems []json.RawMessage
+		if json.Unmarshal(trimmed, &elems) == nil {
 			var sb strings.Builder
-			for _, item := range list {
-				if strings.EqualFold(item.Type, "image") && item.Data != "" {
-					if imgData == "" {
-						imgData = item.Data
-						imgMime = item.MimeType
-					}
-					continue
-				}
-				sb.WriteString(item.Text)
+			for _, elem := range elems {
+				t, imgs := decodeMessageChunkContent(elem)
+				sb.WriteString(t)
+				images = append(images, imgs...)
 			}
-			return sb.String(), imgData, imgMime
+			return sb.String(), images
 		}
 	case '"':
 		var s string
 		if json.Unmarshal(trimmed, &s) == nil {
-			return s, "", ""
+			return s, nil
 		}
 	}
-	return "", "", ""
+	return "", nil
 }
 
 func decodeToolContentList(raw json.RawMessage) []ToolContent {
@@ -587,10 +765,6 @@ func decodeToolContentList(raw json.RawMessage) []ToolContent {
 	}
 	switch trimmed[0] {
 	case '[':
-		var list []ToolContent
-		if json.Unmarshal(trimmed, &list) == nil {
-			return list
-		}
 		var elems []json.RawMessage
 		if json.Unmarshal(trimmed, &elems) != nil {
 			return nil
@@ -619,9 +793,9 @@ func decodeSingleToolContent(raw json.RawMessage) (ToolContent, bool) {
 	case '{':
 		var tc ToolContent
 		if json.Unmarshal(trimmed, &tc) == nil {
-			if tc.Type == "text" && tc.Content == nil {
+			if (strings.EqualFold(tc.Type, "text") || strings.EqualFold(tc.Type, "image")) && tc.Content == nil {
 				var tp TextPayload
-				if json.Unmarshal(trimmed, &tp) == nil && tp.Text != "" {
+				if json.Unmarshal(trimmed, &tp) == nil && (tp.Text != "" || tp.Data != "") {
 					return ToolContent{Type: "content", Content: &tp}, true
 				}
 			}
