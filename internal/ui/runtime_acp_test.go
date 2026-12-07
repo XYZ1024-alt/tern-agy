@@ -395,7 +395,11 @@ func TestDisconnectedSegClickReconnectsAndAuthRecoveryFlow(t *testing.T) {
 	})
 	waitUntil(t, 2*time.Second, "authenticated and auth recovery card dismissed", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return app.SessionID() == "auth-sess-1" && findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") == nil
+		rawLayer, _ := json.Marshal(wv.Layer)
+		return app.SessionID() == "auth-sess-1" &&
+			findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") == nil &&
+			!harness.hasRenderedNode("dock.wrap.auth_recovery") &&
+			strings.Contains(string(rawLayer), "Signed in to Antigravity")
 	})
 	if got, _ := authMethodHit.Load().(string); got != "oauth-personal" {
 		t.Fatalf("authenticate methodId = %q, want oauth-personal", got)
@@ -423,7 +427,11 @@ func TestDisconnectedSegClickReconnectsAndAuthRecoveryFlow(t *testing.T) {
 	})
 	waitUntil(t, 2*time.Second, "terminal login reconnected session", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return loginCLICalls.Load() == 1 && app.SessionID() == "auth-sess-1" && findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") == nil
+		return loginCLICalls.Load() == 1 &&
+			app.SessionID() == "auth-sess-1" &&
+			findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") == nil &&
+			!harness.hasRenderedNode("dock.wrap.auth_recovery") &&
+			!harness.hasRenderedNode("dock.wrap.composer.bar.extras.state")
 	})
 
 	// 5. Logout again, flip authed externally, and click the `disconnected` Seg directly to reconnect!

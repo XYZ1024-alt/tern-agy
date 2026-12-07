@@ -337,6 +337,12 @@ func (h *tspHarness) handleTSPMessage(inner []byte, features []string) {
 				if len(op) >= 2 && op[0] == "del" {
 					if delID, _ := op[1].(string); delID != "" {
 						delete(h.liveNodes, delID)
+						prefix := delID + "."
+						for k := range h.liveNodes {
+							if strings.HasPrefix(k, prefix) {
+								delete(h.liveNodes, k)
+							}
+						}
 					}
 				}
 			}

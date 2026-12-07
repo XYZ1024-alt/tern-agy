@@ -1386,7 +1386,11 @@ func (a *App) AuthenticateWithMethod(methodID string) error {
 	a.authInFlight = true
 	a.mu.Unlock()
 	a.requestRedraw()
+	clearedAuthInFlight := false
 	defer func() {
+		if clearedAuthInFlight {
+			return
+		}
 		a.mu.Lock()
 		a.authInFlight = false
 		a.mu.Unlock()
@@ -1400,9 +1404,12 @@ func (a *App) AuthenticateWithMethod(methodID string) error {
 	}
 	if err := cl.Authenticate(a.ctx, methodID); err != nil {
 		a.mu.Lock()
+		a.authInFlight = false
+		clearedAuthInFlight = true
 		a.recordConnectionErrorLocked(err)
+		a.enqueueToastLocked(ui.ToneWarning, "Authentication failed; run `agy acp --login` in a terminal to sign in.")
 		a.mu.Unlock()
-		a.pushToast("warning", "Authentication failed; run `agy acp --login` in a terminal to sign in.")
+		a.requestRedraw()
 		return err
 	}
 
@@ -1413,12 +1420,20 @@ func (a *App) AuthenticateWithMethod(methodID string) error {
 
 	if _, _, sessErr := a.ensureSession(a.ctx); sessErr != nil {
 		a.mu.Lock()
+		a.authInFlight = false
+		clearedAuthInFlight = true
 		a.recordConnectionErrorLocked(sessErr)
+		a.enqueueToastLocked(ui.ToneError, "Signed in, but session start failed: "+truncateSingleLine(sessErr.Error(), 90))
 		a.mu.Unlock()
-		a.pushToast("error", "Signed in, but session start failed: "+truncateSingleLine(sessErr.Error(), 90))
+		a.requestRedraw()
 		return sessErr
 	}
-	a.pushToast("success", "Signed in to Antigravity")
+	a.mu.Lock()
+	a.authInFlight = false
+	clearedAuthInFlight = true
+	a.enqueueToastLocked(ui.ToneSuccess, "Signed in to Antigravity")
+	a.mu.Unlock()
+	a.requestRedraw()
 	return nil
 }
 
