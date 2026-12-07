@@ -24,6 +24,7 @@ const (
 	defaultClientName    = "tagy"
 	defaultClientVersion = "0.1.0"
 	maxStderrBytes       = 16 * 1024
+	maxReadTextFileBytes = 16 * 1024 * 1024 // 16 MiB cap for fs/read_text_file
 	pipeDrainGrace       = 150 * time.Millisecond
 	closeWaitTimeout     = 500 * time.Millisecond
 )
@@ -513,6 +514,34 @@ func (c *Client) AllowRoot(cwd string) {
 	c.roots = append(c.roots, norm)
 }
 
+// resolveCanonicalPath resolves symlinks along p, walking up to the deepest
+// existing ancestor when p (or intermediate directories) do not yet exist.
+// This ensures both symlink-escape rejection and macOS /tmp -> /private/tmp parity.
+func resolveCanonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
 func (c *Client) isAllowedPath(target string) (string, error) {
 	norm := pathutil.NormalizeACPPath(target)
 	if norm == "" || !filepath.IsAbs(norm) {
@@ -524,20 +553,22 @@ func (c *Client) isAllowedPath(target string) (string, error) {
 	if len(roots) == 0 {
 		return "", errors.New("no workspace root registered")
 	}
+	canonTarget := resolveCanonicalPath(norm)
 	for _, root := range roots {
-		if pathutil.SameDir(norm, root) {
-			return norm, nil
+		canonRoot := resolveCanonicalPath(root)
+		if pathutil.SameDir(canonTarget, canonRoot) {
+			return canonTarget, nil
 		}
-		prefix := root
+		prefix := canonRoot
 		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
 			prefix += string(filepath.Separator)
 		}
 		if runtime.GOOS == "windows" {
-			if len(norm) > len(prefix) && strings.EqualFold(norm[:len(prefix)], prefix) {
-				return norm, nil
+			if len(canonTarget) > len(prefix) && strings.EqualFold(canonTarget[:len(prefix)], prefix) {
+				return canonTarget, nil
 			}
-		} else if strings.HasPrefix(norm, prefix) {
-			return norm, nil
+		} else if strings.HasPrefix(canonTarget, prefix) {
+			return canonTarget, nil
 		}
 	}
 	return "", fmt.Errorf("path %q is outside workspace roots", target)
@@ -607,7 +638,7 @@ func (c *Client) handleServerRequest(ctx context.Context, reqID string, method s
 		if err != nil {
 			return nil, &RPCError{Code: -32001, Message: err.Error()}
 		}
-		data, err := os.ReadFile(safePath)
+		data, err := readFileBounded(safePath, maxReadTextFileBytes)
 		if err != nil {
 			return nil, &RPCError{Code: -32000, Message: err.Error()}
 		}
@@ -640,6 +671,32 @@ func (c *Client) handleServerRequest(ctx context.Context, reqID string, method s
 	default:
 		return nil, &RPCError{Code: -32601, Message: "unsupported client method: " + method}
 	}
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
+	}
+	if st.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds maximum read size (%d bytes): %s", maxBytes, path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds maximum read size (%d bytes): %s", maxBytes, path)
+	}
+	return data, nil
 }
 
 func sliceLines(text string, startLine, limit int) string {

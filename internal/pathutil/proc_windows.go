@@ -64,6 +64,9 @@ func HideBackgroundWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 
+// ConfigureProcessGroup is a no-op on Windows (process tree cancellation is handled separately).
+func ConfigureProcessGroup(_ *exec.Cmd) {}
+
 func bindKillOnClose(proc *os.Process) error {
 	if proc == nil || proc.Pid <= 0 {
 		return nil

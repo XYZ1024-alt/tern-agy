@@ -74,3 +74,54 @@ func TestFindAgySkipsPluginShimAndSelf(t *testing.T) {
 		t.Fatalf("FindAgyWithEnv returned %q, want %q", found, realBin)
 	}
 }
+
+func TestNormalizeACPPathUnescapesFileURI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		got := pathutil.NormalizeACPPath("file:///C:/Users/alice/Application%20Support/Tern/file%20name.go")
+		want := `C:\Users\alice\Application Support\Tern\file name.go`
+		if got != want {
+			t.Fatalf("NormalizeACPPath = %q, want %q", got, want)
+		}
+		return
+	}
+	got := pathutil.NormalizeACPPath("file:///Users/alice/Application%20Support/Tern/file%20name.go")
+	want := "/Users/alice/Application Support/Tern/file name.go"
+	if got != want {
+		t.Fatalf("NormalizeACPPath = %q, want %q", got, want)
+	}
+}
+
+func TestFindAgySkipsNonExecutableOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	root := t.TempDir()
+	badDir := filepath.Join(root, "bad")
+	goodDir := filepath.Join(root, "good")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(goodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonExec := filepath.Join(badDir, "agy")
+	realExec := filepath.Join(goodDir, "agy")
+	if err := os.WriteFile(nonExec, []byte("not-exec"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realExec, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	found, err := pathutil.FindAgyWithEnv(runtime.GOOS, "", func(k string) string {
+		if k == "PATH" {
+			return badDir + ":" + goodDir
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("FindAgyWithEnv failed: %v", err)
+	}
+	if !pathutil.SameDir(found, realExec) {
+		t.Fatalf("FindAgyWithEnv returned %q, want %q", found, realExec)
+	}
+}

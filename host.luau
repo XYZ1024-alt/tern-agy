@@ -47,12 +47,24 @@ local function nextBuildTag(): string
 	return ts .. "-" .. randHex
 end
 
+local function isInsidePluginData(p: string): boolean
+	local cleanP = string.gsub(p, "\\", "/")
+	local cleanData = string.gsub(tern.plugin.data, "\\", "/")
+	cleanData = string.gsub(cleanData, "/+$", "")
+	local normP = string.lower(cleanP)
+	local normData = string.lower(cleanData)
+	if normP == normData then
+		return true
+	end
+	return string.sub(normP, 1, #normData + 1) == (normData .. "/")
+end
+
 -- Restore last known `agy` executable path from `kv.json` (<0.1ms) so cold-start
 -- `spawn` hooks immediately populate `TAGY_AGY_BIN` without scanning PATH on disk.
 do
 	local okKv, savedState = pcall(tern.kv.get, "build_state")
 	if okKv and type(savedState) == "table" and type(savedState.agy) == "string" and savedState.agy ~= "" then
-		if fileExistsSafe(savedState.agy) then
+		if not isInsidePluginData(savedState.agy) and fileExistsSafe(savedState.agy) then
 			cachedAgyPath = savedState.agy
 		end
 	end
@@ -157,14 +169,6 @@ local function homeDir(): string
 	return tern.getenv("HOME") or tern.getenv("USERPROFILE") or ""
 end
 
-local function isInsidePluginData(p: string): boolean
-	local cleanP = string.gsub(p, "\\", "/")
-	local cleanData = string.gsub(tern.plugin.data, "\\", "/")
-	local normP = string.lower(cleanP)
-	local normData = string.lower(cleanData)
-	return string.sub(normP, 1, #normData) == normData
-end
-
 -- Explicitly probe $PATH plus standard GUI-fallback locations required by Guardrail 3:
 -- ~/.local/go/bin, /usr/local/go/bin, ~/go/bin, /opt/homebrew/bin, ~/.local/bin,
 -- and common Windows Go / Antigravity installation directories.
@@ -264,7 +268,7 @@ local function collectGoSources(relDir: string, acc: { string })
 	end
 	for _, entry in entries do
 		local relPath = relDir .. "/" .. entry
-		if string.sub(entry, -3) == ".go" then
+		if string.sub(entry, -3) == ".go" and string.sub(entry, -8) ~= "_test.go" then
 			table.insert(acc, relPath)
 		elseif string.find(entry, ".", 1, true) == nil then
 			collectGoSources(relPath, acc)
@@ -289,7 +293,7 @@ local function computeSourceStampAsync(onDone: (boolean, string) -> ())
 	end
 
 	local tracked = trackedOrErr
-	local parts: { string } = { tern.runtime.os }
+	local parts: { string } = { tern.runtime.os, tostring((tern.runtime :: any).arch or "") }
 	local idx = 1
 	local total = #tracked
 
@@ -391,24 +395,21 @@ local function startGoBuildAsync(currentStamp: string, agyPath: string?)
 	local buildTag = nextBuildTag()
 	local tmpBuildExe = BIN_DIR .. "/tagy.next." .. buildTag .. EXE_SUFFIX
 
-	local goDir = string.match(goBin, "^(.+)[/\\][^/\\]+$") or ""
-	local pathParts: { string } = {}
-	if goDir ~= "" then
-		table.insert(pathParts, goDir)
+	-- On macOS/Linux, Tern automatically provides the user's captured login-shell
+	-- PATH to tern.process.run when env.PATH is not overridden. Overriding PATH
+	-- with the daemon's launchd INHERITED_PATH would strip Homebrew/asdf/custom tools.
+	local envVars: { [string]: string } = {}
+	if IS_WINDOWS then
+		local goDir = string.match(goBin, "^(.+)[/\\][^/\\]+$") or ""
+		local pathParts: { string } = {}
+		if goDir ~= "" then
+			table.insert(pathParts, goDir)
+		end
+		if INHERITED_PATH ~= "" then
+			table.insert(pathParts, INHERITED_PATH)
+		end
+		envVars.PATH = table.concat(pathParts, PATH_SEP)
 	end
-	if INHERITED_PATH ~= "" then
-		table.insert(pathParts, INHERITED_PATH)
-	end
-	if not IS_WINDOWS then
-		table.insert(pathParts, "/opt/homebrew/bin")
-		table.insert(pathParts, "/usr/local/bin")
-		table.insert(pathParts, "/usr/bin")
-		table.insert(pathParts, "/bin")
-	end
-
-	local envVars: { [string]: string } = {
-		PATH = table.concat(pathParts, PATH_SEP),
-	}
 
 	local argv: { string } = { goBin, "build", "-trimpath", "-o", tmpBuildExe, "./cmd/tagy" }
 	local started, spawnErr = pcall(function(): boolean
@@ -492,7 +493,8 @@ local function startGoBuildAsync(currentStamp: string, agyPath: string?)
 					local okWriteScript, writeScriptErr = pcall(tern.fs.write, installCmdFile, batchBody)
 					if not okWriteScript then
 						finishBuildCycle()
-						setBuildState("error", cachedTagyPath, agyPath, "Failed to write installer script: " .. tostring(writeScriptErr))
+						local fallbackBin = if fileExistsSafe(TAGY_EXE) then TAGY_EXE else nil
+						setBuildState("error", fallbackBin, agyPath, "Failed to write installer script: " .. tostring(writeScriptErr))
 						return
 					end
 					installEnv = {
@@ -506,11 +508,14 @@ local function startGoBuildAsync(currentStamp: string, agyPath: string?)
 					}
 					installArgv = { "cmd.exe", "/d", "/c", winScript }
 				else
-					-- Atomic rename over destination inodes so running Unix panes never hit ETXTBSY.
+					-- Atomic POSIX/macOS install: mv(1) replaces bin/tagy on a fresh vnode so
+					-- running Apple Silicon binaries are never overwritten in place (which would
+					-- invalidate AMFI code-signature pages and trigger SIGKILL), and shims/agy
+					-- is atomically swapped via a symlink to ../bin/tagy.
 					installArgv = {
 						"/bin/sh",
 						"-c",
-						'cp -f "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2" && mv -f "$1" "$3"',
+						'mv -f "$1" "$2" && ln -sf ../bin/tagy "$3.next.$$" && mv -f "$3.next.$$" "$3"',
 						"sh",
 						tmpBuildExe,
 						TAGY_EXE,
@@ -527,30 +532,40 @@ local function startGoBuildAsync(currentStamp: string, agyPath: string?)
 							timeout_ms = 15000,
 						},
 						function(instRes: ProcessResult)
-							finishBuildCycle()
 							if unloaded then
+								building = false
 								return
 							end
-							if instRes.status ~= 0 or not fileExistsSafe(TAGY_EXE) or not fileExistsSafe(SHIM_AGY_EXE) then
+							local installFailed = instRes.status ~= 0 or not fileExistsSafe(TAGY_EXE)
+							if IS_WINDOWS then
+								installFailed = installFailed or not fileExistsSafe(SHIM_AGY_EXE)
+							else
+								installFailed = installFailed or fileExistsSafe(tmpBuildExe)
+							end
+							if installFailed then
+								finishBuildCycle()
 								local stderr = sanitizeUtf8(instRes.stderr)
 								local stdout = sanitizeUtf8(instRes.stdout)
 								local detail = if stderr ~= "" then stderr else stdout
 								tern.log.error("tagy install failed (exit " .. tostring(instRes.status) .. "):\n" .. detail)
-								setBuildState("error", cachedTagyPath, agyPath, "Failed to install rebuilt binary: " .. summarizeBuildFailure(detail))
+								local fallbackBin = if fileExistsSafe(TAGY_EXE) then TAGY_EXE else nil
+								setBuildState("error", fallbackBin, agyPath, "Failed to install rebuilt binary: " .. summarizeBuildFailure(detail))
 								return
 							end
-							cachedShimReady = true
+							cachedShimReady = fileExistsSafe(SHIM_AGY_EXE)
 							pcall(tern.fs.write, STAMP_FILE, currentStamp)
 							local freshAgy = resolveCachedAgyPath()
 							probeAgyVersionAsync(freshAgy)
 							setBuildState("ready", TAGY_EXE, freshAgy, "tagy ready")
+							finishBuildCycle()
 						end
 					)
 					return true
 				end)
 				if not okInstall then
 					finishBuildCycle()
-					setBuildState("error", cachedTagyPath, agyPath, "Failed to launch binary installer")
+					local fallbackBin = if fileExistsSafe(TAGY_EXE) then TAGY_EXE else nil
+					setBuildState("error", fallbackBin, agyPath, "Failed to launch binary installer")
 				end
 			end
 		)
@@ -639,55 +654,84 @@ tern.chrome.widget("status", {
 	end,
 })
 
+local function pathContainsEntry(pathStr: string, entry: string): boolean
+	local target = string.lower(entry)
+	local pattern = if IS_WINDOWS then "[^;]+" else "[^:]+"
+	for part in string.gmatch(pathStr, pattern) do
+		local cleaned = if IS_WINDOWS then string.gsub(part, '^"(.*)"$', "%1") else part
+		if string.lower(cleaned) == target then
+			return true
+		end
+	end
+	return false
+end
+
 -- Fast, zero-I/O spawn hook (<0.1ms):
 -- 1. Prepends Tern-only `shims` + `bin` directories to pane PATH so typing `agy`
 --    inside any Tern shell opens the native UI directly (just like `omp`), without
 --    touching external terminals, user shell profiles, or the real `agy` binary.
 -- 2. Passes resolved TAGY_AGY_BIN, TAGY_AGY_VERSION, and TAGY_BIN to panes.
--- 3. Rewrites Command Palette `<tagy> --agent-block` launches to exec directly.
+-- 3. On Windows, rewrites Command Palette `<tagy> --agent-block` launches to exec directly.
 tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
-	if cachedTagyPath ~= nil and cachedTagyPath ~= "" then
+	if cachedTagyPath ~= nil and cachedTagyPath ~= "" and (spec.env["TAGY_BIN"] == nil or spec.env["TAGY_BIN"] == "") then
 		spec.env["TAGY_BIN"] = cachedTagyPath
 	end
-	if cachedAgyPath ~= nil and cachedAgyPath ~= "" then
+	if cachedAgyPath ~= nil and cachedAgyPath ~= "" and (spec.env["TAGY_AGY_BIN"] == nil or spec.env["TAGY_AGY_BIN"] == "") then
 		spec.env["TAGY_AGY_BIN"] = cachedAgyPath
 	end
 	if cachedAgyVersion ~= nil and cachedAgyVersion ~= "" then
 		spec.env["TAGY_AGY_VERSION"] = cachedAgyVersion
 	end
-	if cachedShimReady and not INHERITED_NO_SHIM then
+	local noShim = INHERITED_NO_SHIM or spec.env["TAGY_NO_SHIM"] == "1"
+	if cachedShimReady and not noShim then
 		local shimEntry = if IS_WINDOWS then string.gsub(SHIM_DIR, "/", "\\") else SHIM_DIR
 		local binEntry = if IS_WINDOWS then string.gsub(BIN_DIR, "/", "\\") else BIN_DIR
 		local pathKey = if IS_WINDOWS then "Path" else "PATH"
 		local basePath = ""
+		local hadExplicitPath = false
 		for k, v in spec.env do
 			if string.lower(k) == "path" then
+				hadExplicitPath = true
 				if basePath == "" and v ~= "" then
 					basePath = v
 				end
 				spec.env[k] = nil
 			end
 		end
-		if basePath == "" then
-			basePath = INHERITED_PATH
-		end
-		local prefix = shimEntry .. PATH_SEP .. binEntry
-		if basePath ~= "" then
-			if string.sub(string.lower(basePath), 1, #prefix) == string.lower(prefix) then
-				spec.env[pathKey] = basePath
-			else
-				spec.env[pathKey] = prefix .. PATH_SEP .. basePath
+		-- On POSIX, only mutate PATH when Tern passed an explicit PATH (otherwise
+		-- let the login shell construct PATH instead of clobbering it with launchd's
+		-- minimal INHERITED_PATH).
+		if hadExplicitPath or IS_WINDOWS then
+			if basePath == "" then
+				basePath = INHERITED_PATH
 			end
-		else
-			spec.env[pathKey] = prefix
+			local additions: { string } = {}
+			if not pathContainsEntry(basePath, shimEntry) then
+				table.insert(additions, shimEntry)
+			end
+			if not pathContainsEntry(basePath, binEntry) then
+				table.insert(additions, binEntry)
+			end
+			if #additions > 0 then
+				local prefix = table.concat(additions, PATH_SEP)
+				spec.env[pathKey] = if basePath ~= "" then prefix .. PATH_SEP .. basePath else prefix
+			elseif basePath ~= "" then
+				spec.env[pathKey] = basePath
+			end
 		end
 	end
 
-	if cachedTagyPath ~= nil and cachedTagyPath ~= "" and #spec.args > 0 then
+	-- On Windows, bypass slow PowerShell/cmd startup for Command Palette launches
+	-- when the shell argument directly invokes our managed tagy binary.
+	if IS_WINDOWS and cachedTagyPath ~= nil and cachedTagyPath ~= "" and #spec.args >= 2 then
 		local lastArg = spec.args[#spec.args]
-		if string.find(lastArg, "%-%-agent%-block") ~= nil and string.find(lastArg, "tagy") ~= nil then
+		local normArg = string.lower(string.gsub(lastArg, "\\", "/"))
+		local normTagy = string.lower(string.gsub(cachedTagyPath, "\\", "/"))
+		local isExactPaletteLaunch = string.find(normArg, normTagy, 1, true) ~= nil
+			and string.find(normArg, "%-%-agent%-block") ~= nil
+		if isExactPaletteLaunch then
 			local directArgs: { string } = { "--agent-block" }
-			if string.find(lastArg, "%-%-continue") ~= nil then
+			if string.find(normArg, "%-%-continue") ~= nil then
 				table.insert(directArgs, "--continue")
 			end
 			spec.program = cachedTagyPath

@@ -140,6 +140,7 @@ func (es *elicitationSession) SummaryAnswers() []QuestionAnswer {
 func (a *App) onElicitationRequest(ctx context.Context, req acp.ElicitationRequest) (acp.ElicitationResponse, error) {
 	el := newElicitationSession(req)
 	a.mu.Lock()
+	a.closeTransientPanelsLocked()
 	a.elicQueue = append(a.elicQueue, el)
 	a.forceFocus = true
 	a.mu.Unlock()
@@ -517,10 +518,10 @@ func (es *elicitationSession) BuildAcceptContent() map[string]any {
 
 func applySingleLineKeyEdit(buf *Composer, k tern.Key, recentNativeEdit time.Time) (edited bool, inserted bool) {
 	switch {
-	case k.Is("ctrl+z"):
-		return buf.Undo(), false
-	case k.Is("ctrl+y"), k.Is("ctrl+shift+z"):
+	case k.Is("ctrl+y"), k.Is("ctrl+shift+z"), k.Is("shift+meta+z"):
 		return buf.Redo(), false
+	case k.Is("ctrl+z"), k.Is("meta+z"):
+		return buf.Undo(), false
 	case k.Is("backspace"):
 		if time.Since(recentNativeEdit) < 50*time.Millisecond {
 			return false, false
@@ -551,13 +552,16 @@ func applySingleLineKeyEdit(buf *Composer, k tern.Key, recentNativeEdit time.Tim
 	case k.Is("alt+right"), k.Is("ctrl+right"), k.Is("alt+f"):
 		buf.cursor = buf.NextWord()
 		return true, false
-	case k.Is("home"), k.Is("ctrl+a"):
+	case k.Is("home"), k.Is("ctrl+a"), k.Is("meta+left"):
 		buf.cursor = 0
 		return true, false
-	case k.Is("end"), k.Is("ctrl+e"):
+	case k.Is("end"), k.Is("ctrl+e"), k.Is("meta+right"):
 		buf.cursor = len(buf.text)
 		return true, false
-	case k.Name == "paste" || (k.Text != "" && !k.Ctrl && !k.Meta):
+	case k.Is("meta+backspace"):
+		buf.DeleteRange(0, buf.cursor)
+		return true, false
+	case k.Name == "paste" || (k.Text != "" && !k.Ctrl && !k.Alt && !k.Meta):
 		if time.Since(recentNativeEdit) < 60*time.Millisecond {
 			return false, false
 		}

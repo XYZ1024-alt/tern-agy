@@ -75,7 +75,9 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 		cmd.Stdout = pw
 		cmd.Stderr = pw
 
+		const maxBangOutputBytes = 2 * 1024 * 1024 // 2 MiB output cap
 		var outBuf bytes.Buffer
+		truncated := false
 		readDone := make(chan struct{})
 		go func() {
 			defer close(readDone)
@@ -84,9 +86,22 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 			for {
 				n, rErr := pr.Read(chunk)
 				if n > 0 {
-					outBuf.Write(chunk[:n])
+					if outBuf.Len() < maxBangOutputBytes {
+						rem := maxBangOutputBytes - outBuf.Len()
+						if n > rem {
+							outBuf.Write(chunk[:rem])
+							truncated = true
+						} else {
+							outBuf.Write(chunk[:n])
+						}
+					} else {
+						truncated = true
+					}
 					if time.Since(lastFlush) >= 24*time.Millisecond {
 						snapshot := outBuf.String()
+						if truncated {
+							snapshot += "\n… [output truncated at 2 MiB]"
+						}
 						a.mu.Lock()
 						toolEntry.setOutput(snapshot)
 						a.mu.Unlock()
@@ -111,6 +126,9 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 
 		ended := time.Now()
 		finalOut := outBuf.String()
+		if truncated {
+			finalOut += "\n… [output truncated at 2 MiB]"
+		}
 
 		exitCode := 0
 		status := "completed"
@@ -178,5 +196,6 @@ func buildPlatformShellCommand(ctx context.Context, cwd, cmdLine string) *exec.C
 		cmd = pathutil.BackgroundCommandContext(ctx, sh, "-c", cmdLine)
 	}
 	cmd.Dir = filepath.Clean(cwd)
+	pathutil.ConfigureProcessGroup(cmd)
 	return cmd
 }

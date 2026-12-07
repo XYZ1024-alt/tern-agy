@@ -1044,3 +1044,138 @@ func TestLiveAgyACPNonBillingHandshake(t *testing.T) {
 	}
 	_ = updates
 }
+
+func TestClientFSBlocksSymlinkEscapeAndAllowsCanonicalAlias(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "workspace")
+	outsideDir := filepath.Join(base, "outside")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	insideFile := filepath.Join(wsDir, "ok.txt")
+	if err := os.WriteFile(insideFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(wsDir, "escape.txt")
+	if err := os.Symlink(secretFile, escapeLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	aliasWs := filepath.Join(base, "ws-alias")
+	if err := os.Symlink(wsDir, aliasWs); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer c2sR.Close()
+	defer s2cW.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := acp.NewClientOverIO(ctx, s2cR, c2sW, acp.Config{Cwd: aliasWs})
+	defer client.Close()
+
+	// Drive reverse fs/read_text_file requests from the server side.
+	enc := json.NewEncoder(s2cW)
+	dec := json.NewDecoder(c2sR)
+
+	callFS := func(id int, path string) map[string]any {
+		if err := enc.Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "fs/read_text_file",
+			"params":  map[string]any{"path": path},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var resp map[string]any
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Symlink escape outside workspace must be rejected with -32001.
+	respEscape := callFS(1, escapeLink)
+	errObj, ok := respEscape["error"].(map[string]any)
+	if !ok || errObj["code"] != float64(-32001) {
+		t.Fatalf("expected symlink escape to be rejected with -32001, got %+v", respEscape)
+	}
+
+	// 2. Canonical path matching a symlinked workspace root (like macOS /tmp -> /private/tmp) must succeed.
+	respInside := callFS(2, insideFile)
+	resObj, ok := respInside["result"].(map[string]any)
+	if !ok || resObj["content"] != "hello" {
+		t.Fatalf("expected canonical workspace path to succeed, got %+v", respInside)
+	}
+}
+
+func TestClientFSReadTextFileRejectsOversizedAndNonRegular(t *testing.T) {
+	wsDir := t.TempDir()
+	subDir := filepath.Join(wsDir, "subdir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oversized := filepath.Join(wsDir, "huge.bin")
+	f, err := os.Create(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(16*1024*1024 + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer c2sR.Close()
+	defer s2cW.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := acp.NewClientOverIO(ctx, s2cR, c2sW, acp.Config{Cwd: wsDir})
+	defer client.Close()
+
+	enc := json.NewEncoder(s2cW)
+	dec := json.NewDecoder(c2sR)
+
+	callFS := func(id int, path string) map[string]any {
+		if err := enc.Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "fs/read_text_file",
+			"params":  map[string]any{"path": path},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var resp map[string]any
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	respBig := callFS(1, oversized)
+	errBig, ok := respBig["error"].(map[string]any)
+	if !ok || errBig["code"] != float64(-32000) || !strings.Contains(fmt.Sprint(errBig["message"]), "exceeds maximum read size") {
+		t.Fatalf("expected oversized file rejection (-32000), got %+v", respBig)
+	}
+
+	respDir := callFS(2, subDir)
+	errDir, ok := respDir["error"].(map[string]any)
+	if !ok || errDir["code"] != float64(-32000) || !strings.Contains(fmt.Sprint(errDir["message"]), "non-regular file") {
+		t.Fatalf("expected non-regular file rejection (-32000), got %+v", respDir)
+	}
+}
