@@ -187,8 +187,30 @@ func (a *App) SubmitPromptWithImages(raw string, extraImages []ImageAttachment) 
 // active turn enter the queue, and all other prompts (including `/plan`, `/compact`,
 // `/swarm`, `/teamwork`, `/grill-me`, `/boost`, `/goal`, and skills) pass straight
 // through to `agy acp`.
+func shouldPersistSubmittedPrompt(text string) bool {
+	if text == "" {
+		return false
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "/exit", "/quit":
+		return false
+	}
+	return true
+}
+
 func (a *App) SubmitPrompt(raw string) {
 	text := strings.TrimSpace(raw)
+	shouldPersistHistory := false
+	defer func() {
+		if shouldPersistHistory {
+			a.PersistPromptHistory(text)
+		}
+	}()
+
 	a.mu.Lock()
 	if text == "" && len(a.pendingImages) == 0 {
 		a.mu.Unlock()
@@ -197,6 +219,7 @@ func (a *App) SubmitPrompt(raw string) {
 	a.showShortcuts = false
 	if text != "" {
 		a.composer.Remember(text)
+		shouldPersistHistory = shouldPersistSubmittedPrompt(text)
 	}
 	if strings.HasPrefix(text, "/") && a.handleLocalSlashLocked(text) {
 		a.mu.Unlock()
@@ -481,8 +504,9 @@ func (a *App) dequeueNextEntryLocked() (*ConversationTurn, *queuedPrompt) {
 	for len(a.queue) > 0 {
 		item := a.queue[0]
 		a.queue = a.queue[1:]
-		if item.IsBang {
+		if item.IsBang || (len(item.Images) == 0 && isBangCommandText(item.Text)) {
 			if isBangCommandText(item.Text) {
+				item.IsBang = true
 				a.markBangStartingLocked()
 				return nil, &item
 			}
@@ -494,17 +518,6 @@ func (a *App) dequeueNextEntryLocked() (*ConversationTurn, *queuedPrompt) {
 		}
 	}
 	return nil, nil
-}
-
-// dequeueNextPromptLocked dequeues the next queued prompt or dispatches a
-// queued local `!cmd` (used by shell_bang.go on completion).
-func (a *App) dequeueNextPromptLocked() (*ConversationTurn, *queuedPrompt) {
-	turn, item := a.dequeueNextEntryLocked()
-	if item != nil && item.IsBang {
-		go a.RunBangShellCommand(item.Text)
-		return nil, nil
-	}
-	return turn, item
 }
 
 // Interrupt cancels the currently running turn or `!<cmd>` shell command.
@@ -741,6 +754,21 @@ func (a *App) finalizeReplayedTurnsLocked() {
 }
 
 func incomingImagesFromUpdate(upd acp.SessionUpdate) []incomingImagePayload {
+	if len(upd.Images) > 0 {
+		out := make([]incomingImagePayload, 0, len(upd.Images))
+		for _, img := range upd.Images {
+			if strings.TrimSpace(img.Data) == "" {
+				continue
+			}
+			out = append(out, incomingImagePayload{
+				Data:     img.Data,
+				MimeType: img.MimeType,
+			})
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
 	if strings.TrimSpace(upd.ImageData) == "" {
 		return nil
 	}
@@ -751,14 +779,19 @@ func incomingImagesFromUpdate(upd acp.SessionUpdate) []incomingImagePayload {
 }
 
 func incomingImagesFromToolCall(tc acp.ToolCallPayload) []incomingImagePayload {
-	var out []incomingImagePayload
-	for _, c := range tc.Content {
-		if c.Content != nil && strings.EqualFold(c.Content.Type, "image") && strings.TrimSpace(c.Content.Data) != "" {
-			out = append(out, incomingImagePayload{
-				Data:     c.Content.Data,
-				MimeType: c.Content.MimeType,
-			})
+	imgs := tc.ExtractImages()
+	if len(imgs) == 0 {
+		return nil
+	}
+	out := make([]incomingImagePayload, 0, len(imgs))
+	for _, img := range imgs {
+		if strings.TrimSpace(img.Data) == "" {
+			continue
 		}
+		out = append(out, incomingImagePayload{
+			Data:     img.Data,
+			MimeType: img.MimeType,
+		})
 	}
 	return out
 }
@@ -908,7 +941,7 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 	if strings.EqualFold(e.Name, "swarm") {
 		a.swarm.ObserveToolCall(tc.Args)
 		if effSID := a.swarm.EffectiveSessionID(a.sessionID); effSID != "" {
-			a.swarm.SyncFromDisk(effSID, a.opts.HomeDir, a.opts.BrainRoots)
+			a.swarm.SyncFromDiskWithWorkspace(effSID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 		}
 	}
 	if e.IsSubagent {

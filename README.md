@@ -21,17 +21,18 @@ Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and 
   - Single scoped `styles.css` (`data-surface='tagy.chat'`) with zero runtime CSS injection or `!important` layout overrides.
   - Seated glass composer (`omp.editor`), rainbow pixel-art `A` welcome lockup, top-edge context meter (`omp.composer.context`), native `ui.Trace` reasoning & exploration folds, `ui.Tool` cards with unified `ui.Diff` hunks and in-place `ToolAsk` approvals, `ui.Agent` subagent cards, `ui.Checklist` live plan HUD, unwrapped Dock `ui.Questions` interviews, and `OSC 7501` tab status / attention badges.
 - **Immediate Async Warmup & `agy acp` as Single Source of Truth**:
-  - Connects and warms up `agy acp` (`initialize` + `session/new`, `session/load`, or `session/resume`) asynchronously on startup while keeping the composer immediately focused and editable.
-  - Derives available models, per-model `thought_level` options, execution modes (`Shift+Tab`), and slash command completions directly from live ACP `SessionState` and losslessly syncs user preferences with `~/.gemini/antigravity-cli/settings.json`.
+  - Connects and warms up `agy acp` (`initialize` + `session/new`, `session/load`, or `session/resume`, closing superseded sessions cleanly via `session/close`) asynchronously on startup while keeping the composer immediately focused and editable.
+  - Derives available models, per-model `thought_level` options, execution modes (`Shift+Tab`), and slash command completions directly from live ACP `SessionState`, losslessly syncs user preferences with `~/.gemini/antigravity-cli/settings.json`, and persists per-workspace prompt history and custom `/rename` titles locally.
+  - Clickable `disconnected` status pill reconnects in place, and authentication-required errors surface inline sign-in / `agy acp --login` recovery controls alongside `/login` and `/logout`.
 - **Native `Ctrl+V` Image, File & `!shell` Productivity**:
-  - Paste screenshots (`Win+Shift+S`, Snipaste, browser *Copy image*), copied image files from Explorer/Finder/chat apps, workspace files (`@path`), or plain text directly with `Ctrl+V` (`Alt+V` forces image paste).
-  - Renders 68×68 rounded thumbnails inside the composer (`omp.composer.chips`) with full-screen Tern `zoom` on click, right-click `Annotate` canvas support, hover `×` or `Backspace` removal, and `omp.user.images` previews in sent and resumed turns.
-  - Anchored `/` command & `@file` autocomplete overlay above the composer plus `!<command>` local workspace shell execution (with Windows Job Object process-tree cleanup and `Esc` / `Ctrl+C` cancellation).
+  - Paste screenshots (`Win+Shift+S`, Snipaste, browser *Copy image*), copied image files from Explorer/Finder/chat apps, workspace files (`@path`), or plain text directly with `Ctrl+V` (`Alt+V` forces image paste); images exceeding 5 MiB are automatically compressed.
+  - Renders 68×68 rounded thumbnails inside the composer (`omp.composer.chips`) with full-screen Tern `zoom` on click, right-click `Annotate` canvas support, hover `×` or `Backspace` removal, multi-image previews across user, assistant, and tool transcript blocks, and one-click `Edit` refill on sent user turns.
+  - Anchored `/` command & `@file` autocomplete overlay above the composer (powered by `git ls-files` across `cwd` + `--add-dir` roots with quoted space-path support) plus `!<command>` local workspace shell execution (with dedicated per-command process-tree cleanup, queued execution while running, `Send to AI` output handoff, and `Esc` / `Ctrl+C` cancellation).
 - **Agy-Grade Live Swarm Workspace (`/swarm board`, `Alt+S`, `Alt+X`)**:
   - Compact collapsible Swarm Dock strip (`Alt+X` hides/restores) with live active worker count, stacked avatars, and latest board update preview.
-  - Full-screen Swarm Workspace (`Alt+S` or `/swarm board` / `/swarm overview` / `/swarm agents`) with three views: **Overview** (Goal Hero, completion ring, Workstream Thread cards, Needs Attention alerts, Screenshot Timeline & Lightbox), **Board** (collapsible agent sidebar, rich `ui.Message` live stream, category & keyword search, smart folding for verbose briefs, and inline Quick Reply), and **Agents** (real-time worker `transcript.jsonl` tool trace inspector and one-click session switching).
+  - Full-screen Swarm Workspace (`Alt+S` or `/swarm board` / `/swarm overview` / `/swarm agents`) with three views: **Overview** (Goal Hero, completion ring, Workstream Thread cards, Needs Attention alerts, Screenshot Timeline & Lightbox for both brain and workspace screenshots), **Board** (collapsible agent sidebar, rich `ui.Message` live stream, category & keyword search with full composer editing/undo, smart folding for verbose briefs, and inline Quick Reply with `@worker` autocomplete), and **Agents** (real-time worker `transcript.jsonl` tool trace inspector and one-click session switching).
 - **Zero-Interference Native `agy` Fidelity**:
-  - Handles native `agy` client-side commands (`/usage`, `/context`, `/diff`, `/skills`, `/mcp`, `/plugin`, `/agents`, `/model`, `/effort`, `/mode`, `/resume`, `/continue`, `/fork`, `/rename`, `/add-dir`, `/new`, `/clear`, `/copy`, `/paste`, `/exit`) using lightweight inline transcript cards and root `ui.Picker` menus (zero modal bloat, zero hidden console window flashes on Windows), while passing every agent workflow (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, `/teamwork`, `/grill-me`, `/learn`, etc.) and `SKILL.md` skill 100% unmodified to `agy acp`.
+  - Handles native `agy` client-side commands (`/usage`, `/context`, `/diff [args]`, `/skills`, `/mcp`, `/plugin`, `/agents`, `/model`, `/effort`, `/mode`, `/resume`, `/continue`, `/fork`, `/rename`, `/add-dir`, `/new`, `/clear`, `/copy`, `/paste`, `/export`, `/login`, `/logout`, `/exit`) using lightweight inline interactive transcript cards and root `ui.Picker` menus (zero modal bloat, zero hidden console window flashes on Windows), while passing every agent workflow (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, `/teamwork`, `/grill-me`, `/learn`, etc.) and `SKILL.md` skill 100% unmodified to `agy acp`.
   - Non-chat subcommands (`agy --version`, `agy usage`, `agy mcp`, `agy plugin`, `agy update`, `agy -p "..."`) and external terminals pass straight through to the real `agy` binary.
 
 ---
@@ -86,6 +87,7 @@ agy
   - `Antigravity: New Chat`
   - `Antigravity: Split Chat`
   - `Antigravity: Resume Last Chat`
+  - `Antigravity: Resume Chat…`
   - `Antigravity: Rebuild Binary`
 
 ### Keyboard Shortcuts
@@ -120,17 +122,19 @@ agy
 | `/resume [id]` | Browse and load saved `agy` conversations via root `ui.Picker` |
 | `/continue` | Load the most recently updated conversation for the active workspace |
 | `/fork` | Branch the active conversation into a new session ID |
-| `/rename <title>` | Rename the active conversation and terminal tab title |
-| `/add-dir <path>` | Grant the active session access to an additional workspace root directory |
-| `/diff` | Render uncommitted workspace `git diff` hunks inline via `ui.Diff` |
+| `/rename <title>` | Rename the active conversation (persisted across restarts & shown in `/resume`) and terminal tab title |
+| `/add-dir <path>` | Grant the active session access to an additional workspace root (syncs live ACP `additionalDirectories` & `@file` indexing) |
+| `/diff [args]` | Render workspace `git diff` hunks inline (`--staged`, `--unstaged`, refs/paths) with `All` / `Staged` / `Unstaged` tabs & `Refresh` |
 | `/swarm board` · `overview` · `agents` | Open the live Swarm Workspace (`Alt+S`) directly to Board, Overview, or Agents |
 | `/skills [reload]` | Browse loaded `SKILL.md` & session skills in root `ui.Picker` (or rescan disk on `reload`) |
-| `/mcp [subcmd]` | List or manage configured MCP servers (`agy mcp`) inline |
-| `/plugin [subcmd]` | List or manage installed plugins (`agy plugin`) as an inline `ui.Table` card |
+| `/mcp [subcmd]` | List or manage configured MCP servers (`agy mcp`) inline with per-server `Enable`/`Disable` & `Refresh` |
+| `/plugin [subcmd]` | List or manage installed plugins (`agy plugin`) inline with per-plugin `Enable`/`Disable` & `Refresh` |
 | `/agents` | List configured custom agents (`agy agents`) inline |
 | `/new` · `/clear` | Start a fresh session while preserving active model, effort, and mode preferences |
 | `/copy [n]` · `/paste` | Copy the latest (or *n*-th) assistant reply, or paste clipboard media/files/text |
-| `/exit` (`/quit`) | Close the chat surface and return to the shell |
+| `/export [file]` | Export the current conversation transcript to a Markdown file |
+| `/login` · `/logout` | Open the ACP authentication picker (`agy acp --login` / auth methods) or sign out via ACP `logout` |
+| `/exit` (`/quit`) | Close the chat surface cleanly (`session/close`) and return to the shell |
 
 #### Native `agy acp` Commands & Skills (100% passthrough)
 
@@ -148,15 +152,15 @@ tern-agy/
 ├── styles.css               # Scoped surface styles (`data-surface='tagy.chat'`)
 ├── cmd/tagy/                # CLI entrypoint, TSP detection, and transparent `agy` passthrough
 └── internal/
-    ├── acp/                 # Concurrent JSON-RPC 2.0 stdio client, lossless settings.json sync & diff engine
-    ├── pathutil/            # Cross-platform binary discovery, path normalization & Win32 Job Object binding
+    ├── acp/                 # Concurrent JSON-RPC 2.0 stdio client, local state persistence, lossless settings.json sync & diff engine
+    ├── pathutil/            # Cross-platform binary discovery, path normalization & per-command ProcessTree isolation
     └── ui/                  # Modular native TSP frontend:
         ├── app.go           #   App lifecycle, RunTSP loop, immediate async warmup & focus restoration
-        ├── session_sync.go  #   Live ACP SessionState catalog, dynamic thought_level sync & settings persistence
-        ├── turn.go          #   Prompt execution, queue, ACP stream updates & in-place ToolAsk permissions
+        ├── session_sync.go  #   Live ACP SessionState catalog, auth recovery, additionalDirectories & settings persistence
+        ├── turn.go          #   Prompt execution, queue, multi-image ACP stream updates & in-place ToolAsk permissions
         ├── input_router.go  #   Keyboard routing across ToolAsk, Questions, Picker, autocomplete & Composer
-        ├── commands.go      #   Client slash command router, /fork, /continue, /rename, /add-dir & /copy
-        ├── commands_agy.go  #   Inline transcript cards (/usage quota meters, /context, /diff, /mcp, /plugin, /skills)
+        ├── commands.go      #   Client slash command router, /fork, /continue, /rename, /add-dir, /copy & /export
+        ├── commands_agy.go  #   Interactive inline cards (/usage meters, /context, /diff [args], /mcp, /plugin, /skills)
         ├── shell_bang.go    #   Local `!<cmd>` workspace shell runner with process-tree cleanup
         ├── attachments.go   #   Clipboard paste, Session.Blob thumbnails, zoom/annotate & multimodal blocks
         ├── view_transcript.go # Main region renderer (ui.Trace, ui.Tool, ui.Diff, ui.Agent, welcome lockup)

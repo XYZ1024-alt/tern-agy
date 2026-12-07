@@ -18,11 +18,12 @@ const maxExportToolOutputBytes = 16 * 1024
 
 // handleLocalSlashLocked intercepts genuine client-side `agy` TUI slash commands
 // (session pickers, quota `/usage`, inline `/context`, `/diff`, `/mcp`, `/plugin`,
-// `/agents`, `/skills`, `/fork`, `/continue`, `/rename`, `/add-dir`, clipboard, and
-// lifecycle controls) while letting every agent workflow and `SKILL.md` prompt
-// (`/plan`, `/compact`, `/swarm`, `/teamwork`, `/grill-me`, `/boost`, `/goal`,
-// `/learn`, `/browser`, `/schedule`, custom skills, etc.) return false so
-// `SubmitPrompt` passes it 100% unmodified to `agy acp`.
+// `/agents`, `/skills`, `/fork`, `/continue`, `/rename`, `/add-dir`, `/export`,
+// `/login`, `/logout`, clipboard, and lifecycle controls) while letting every
+// agent workflow and `SKILL.md` prompt (`/plan`, `/compact`, `/swarm`,
+// `/teamwork`, `/grill-me`, `/boost`, `/goal`, `/learn`, `/browser`, `/schedule`,
+// custom skills, etc.) return false so `SubmitPrompt` passes it 100% unmodified
+// to `agy acp`.
 func (a *App) handleLocalSlashLocked(text string) bool {
 	fields := strings.Fields(text)
 	if len(fields) == 0 || !strings.HasPrefix(fields[0], "/") {
@@ -133,7 +134,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		return false
 
 	case "diff":
-		a.StartWorkspaceDiffLocked("")
+		a.StartWorkspaceDiffWithArgsLocked("", arg)
 		return true
 
 	case "new", "clear":
@@ -150,6 +151,16 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 
 	case "export":
 		go a.ExportTranscriptMarkdown(arg)
+		return true
+
+	case "login":
+		go a.OpenAuthPicker()
+		return true
+
+	case "logout":
+		go func() {
+			_ = a.LogoutAccount()
+		}()
 		return true
 
 	case "exit", "quit":
@@ -197,8 +208,8 @@ func (a *App) ForkCurrentConversation() {
 	a.pushToast("success", "Forked conversation to "+firstNonEmptyStr(newID, "new session"))
 }
 
-// RenameConversation updates the local display title and terminal tab title for
-// the active conversation.
+// RenameConversation updates and persists the display title and terminal tab
+// title for the active conversation.
 func (a *App) RenameConversation(rawTitle string) {
 	title := strings.TrimSpace(firstLineOnly(rawTitle))
 	if title == "" {
@@ -206,19 +217,25 @@ func (a *App) RenameConversation(rawTitle string) {
 		return
 	}
 	a.mu.Lock()
+	sid := a.sessionID
 	a.sessionName = title
 	tty := a.tty
 	a.mu.Unlock()
 
-	if tty != nil {
-		tty.SetTitle("Antigravity · " + title)
+	if sid != "" {
+		a.SaveSessionCustomTitle(sid, title)
+	} else {
+		if tty != nil {
+			tty.SetTitle("Antigravity · " + title)
+		}
+		a.requestRedraw()
 	}
-	a.requestRedraw()
 	a.pushToast("success", "Renamed conversation to "+title)
 }
 
-// AddWorkspaceDirectory grants the active ACP session file-system access to an
-// additional root directory (`cl.AllowRoot`).
+// AddWorkspaceDirectory grants the active ACP session file-system and `@file`
+// indexing access to an additional root directory and syncs live ACP
+// `additionalDirectories` when idle.
 func (a *App) AddWorkspaceDirectory(rawPath string) {
 	trimmed := strings.Trim(strings.TrimSpace(rawPath), `"'`)
 	if trimmed == "" {
@@ -246,21 +263,15 @@ func (a *App) AddWorkspaceDirectory(rawPath string) {
 	already := slices.ContainsFunc(a.opts.AddDirs, func(existing string) bool {
 		return pathutil.SameDir(existing, absDir)
 	}) || pathutil.SameDir(a.cwd, absDir)
-	if !already {
-		a.opts.AddDirs = append(a.opts.AddDirs, absDir)
-	}
-	cl := a.client
 	a.mu.Unlock()
 
-	if !already {
-		a.files.Invalidate()
-	}
-	if cl != nil {
-		cl.AllowRoot(absDir)
-	}
 	disp := pathutil.DisplayPath(absDir, cwd)
 	if already {
 		a.pushToast("info", "Workspace already includes "+disp)
+		return
+	}
+	if err := a.AddSessionDirectory(a.ctx, absDir); err != nil {
+		a.pushToast("warning", "Added workspace directory "+disp+" locally (live sync failed: "+truncateSingleLine(err.Error(), 80)+")")
 		return
 	}
 	a.pushToast("success", "Added workspace directory "+disp)

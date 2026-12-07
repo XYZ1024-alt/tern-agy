@@ -241,33 +241,19 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 
 		var nextTurn *ConversationTurn
 		var nextItem *queuedPrompt
-		var nextBangCmd string
 		if !aborted {
-			if len(a.queue) > 0 && len(a.queue[0].Images) == 0 && isBangShellPrompt(a.queue[0].Text) {
-				nextBangCmd = a.queue[0].Text
-				a.queue = a.queue[1:]
-				a.running = true
-				a.turnStart = time.Now()
-				a.lastAct = Activity{State: "working"}
-			} else {
-				nextTurn, nextItem = a.dequeueNextPromptLocked()
-			}
+			nextTurn, nextItem = a.dequeueNextEntryLocked()
 		}
 		a.mu.Unlock()
 		a.requestRedraw()
 		go a.probeGitBranchAsync()
 
-		if nextBangCmd != "" {
-			go a.RunBangShellCommand(nextBangCmd)
+		if nextItem != nil && nextItem.IsBang {
+			go a.RunBangShellCommand(nextItem.Text)
 		} else if nextTurn != nil && nextItem != nil {
 			go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
 		}
 	}()
-}
-
-func isBangShellPrompt(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	return strings.HasPrefix(trimmed, "!") && len(strings.TrimSpace(trimmed[1:])) > 0
 }
 
 func buildPlatformShellCommand(ctx context.Context, cwd, cmdLine string) *exec.Cmd {

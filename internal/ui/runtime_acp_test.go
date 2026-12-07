@@ -3,9 +3,13 @@ package ui_test
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/XYZ1024-alt/tern-agy/internal/ui"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 )
@@ -731,5 +736,356 @@ func TestLogoutConcurrencyGuardAndTerminalLoginHint(t *testing.T) {
 	close(releaseLogin)
 	if err := <-loginDone; err != nil {
 		t.Fatalf("LaunchTerminalLogin failed: %v", err)
+	}
+}
+
+func TestWave2IntegratedEndToEndFlows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	extraDir := t.TempDir()
+	home := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "tagy-state")
+
+	// Prepare an extra workspace directory for /add-dir + @file verification.
+	if err := os.WriteFile(filepath.Join(extraDir, "external_helper.go"), []byte("package extra\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare a real Git workspace with distinct staged vs unstaged changes for `/diff --staged`.
+	runGit := func(args ...string) {
+		t.Helper()
+		gctx, gcancel := context.WithTimeout(ctx, 5*time.Second)
+		defer gcancel()
+		full := append([]string{
+			"--no-optional-locks",
+			"-C", ws,
+			"-c", "commit.gpgsign=false",
+			"-c", "tag.gpgsign=false",
+			"-c", "core.fsmonitor=false",
+		}, args...)
+		if out, err := pathutil.RunHiddenCombinedOutput(gctx, "", "git", full...); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "e2e@example.com")
+	runGit("config", "user.name", "E2E")
+	stagedFile := filepath.Join(ws, "staged.txt")
+	unstagedFile := filepath.Join(ws, "unstaged.txt")
+	if err := os.WriteFile(stagedFile, []byte("staged-base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unstagedFile, []byte("unstaged-base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "staged.txt", "unstaged.txt")
+	runGit("commit", "--no-gpg-sign", "-m", "initial")
+	if err := os.WriteFile(stagedFile, []byte("staged-base\nstaged-delta-line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "staged.txt")
+	if err := os.WriteFile(unstagedFile, []byte("unstaged-base\nunstaged-only-line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4 distinct PNG images (2 for assistant message chunk, 2 for tool call update).
+	imgA1 := base64.StdEncoding.EncodeToString(samplePNGBytes(t, 16, 12, color.RGBA{R: 220, G: 40, B: 40, A: 255}))
+	imgA2 := base64.StdEncoding.EncodeToString(samplePNGBytes(t, 18, 12, color.RGBA{R: 40, G: 190, B: 60, A: 255}))
+	imgT1 := base64.StdEncoding.EncodeToString(samplePNGBytes(t, 20, 12, color.RGBA{R: 40, G: 90, B: 230, A: 255}))
+	imgT2 := base64.StdEncoding.EncodeToString(samplePNGBytes(t, 22, 12, color.RGBA{R: 210, G: 180, B: 30, A: 255}))
+
+	var (
+		mu          sync.Mutex
+		resumeDirs  [][]string
+		logoutCalls atomic.Int32
+	)
+
+	startMockBackend := func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+		clientInR, serverOutW := io.Pipe()
+		serverInR, clientOutW := io.Pipe()
+
+		go func() {
+			defer serverOutW.Close()
+			rd := bufio.NewReader(serverInR)
+			send := func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = serverOutW.Write(append(b, '\n'))
+			}
+			for {
+				line, err := rd.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var msg map[string]any
+				if json.Unmarshal(line, &msg) != nil {
+					continue
+				}
+				method, _ := msg["method"].(string)
+				id := msg["id"]
+				params, _ := msg["params"].(map[string]any)
+
+				switch method {
+				case "initialize":
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"protocolVersion": 1,
+							"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.25"},
+							"authMethods": []map[string]any{
+								{"id": "google-oauth", "name": "Google Account", "description": "Sign in with Google"},
+							},
+							"agentCapabilities": map[string]any{
+								"loadSession": true,
+								"sessionCapabilities": map[string]any{
+									"resume":                map[string]any{},
+									"close":                 map[string]any{},
+									"load":                  map[string]any{},
+									"list":                  map[string]any{},
+									"additionalDirectories": map[string]any{},
+								},
+								"auth": map[string]any{"logout": map[string]any{}},
+							},
+						},
+					})
+				case "session/new":
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result":  map[string]any{"sessionId": "sess-e2e-1"},
+					})
+				case "session/list":
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"sessions": []map[string]any{
+								{
+									"sessionId": "sess-e2e-1",
+									"cwd":       ws,
+									"title":     "Raw Server Title",
+									"updatedAt": "2026-12-08T00:00:00Z",
+								},
+							},
+						},
+					})
+				case "session/resume":
+					rawDirs, _ := params["additionalDirectories"].([]any)
+					dirs := make([]string, 0, len(rawDirs))
+					for _, d := range rawDirs {
+						dirs = append(dirs, fmt.Sprint(d))
+					}
+					mu.Lock()
+					resumeDirs = append(resumeDirs, dirs)
+					mu.Unlock()
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result":  map[string]any{"sessionId": params["sessionId"]},
+					})
+				case "session/prompt":
+					sid, _ := params["sessionId"].(string)
+					// Multi-image tool_call + tool_call_update (direct image entries in array).
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sid,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call",
+								"toolCallId":    "tc-multi-img",
+								"name":          "capture_screenshots",
+								"title":         "Capture two screenshots",
+								"kind":          "read",
+								"status":        "in_progress",
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sid,
+							"update": map[string]any{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc-multi-img",
+								"status":        "completed",
+								"content": []map[string]any{
+									{"type": "image", "data": imgT1, "mimeType": "image/png"},
+									{"type": "image", "data": imgT2, "mimeType": "image/png"},
+								},
+							},
+						},
+					})
+					// Multi-image agent_message_chunk in a single array payload.
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": sid,
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content": []map[string]any{
+									{"type": "text", "text": "Here are both comparison renders."},
+									{"type": "image", "data": imgA1, "mimeType": "image/png"},
+									{"type": "image", "data": imgA2, "mimeType": "image/png"},
+								},
+							},
+						},
+					})
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result":  map[string]any{"stopReason": "end_turn"},
+					})
+				case "logout":
+					logoutCalls.Add(1)
+					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+				case "session/close":
+					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+				}
+			}
+		}()
+		return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+	}
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:          ws,
+		HomeDir:      home,
+		StateDir:     stateDir,
+		StartBackend: startMockBackend,
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+
+	waitUntil(t, 3*time.Second, "sess-e2e-1 ready", func() bool {
+		return app.SessionID() == "sess-e2e-1"
+	})
+
+	// 1. `/rename` persists custom title and `/resume` picker renders it.
+	app.SubmitPrompt("/rename Wave 2 Ship Ready")
+	waitUntil(t, 2*time.Second, "custom title persisted on disk", func() bool {
+		titles, err := acp.LoadSessionTitles(stateDir)
+		return err == nil && titles["sess-e2e-1"] == "Wave 2 Ship Ready"
+	})
+	app.SubmitPrompt("/resume")
+	waitUntil(t, 2*time.Second, "/resume picker shows persisted custom title", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		picker := findWireNodeByID(wv.Layer, "layer.picker")
+		if picker == nil {
+			return false
+		}
+		raw, _ := json.Marshal(picker)
+		return strings.Contains(string(raw), "Wave 2 Ship Ready")
+	})
+	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. `/diff --staged` routes through SubmitPrompt and renders only staged changes.
+	app.SubmitPrompt("/diff --staged")
+	waitUntil(t, 3*time.Second, "/diff --staged card rendered", func() bool {
+		plain := tern.Plain(app.SnapshotView(), 120)
+		return strings.Contains(plain, "staged.txt") && strings.Contains(plain, "staged-delta-line")
+	})
+	if plain := tern.Plain(app.SnapshotView(), 120); strings.Contains(plain, "unstaged-only-line") {
+		t.Fatalf("/diff --staged must not include unstaged-only-line:\n%s", plain)
+	}
+
+	// 3. Multi-image agent_message_chunk & tool_call_update render all 4 images.
+	app.SubmitPrompt("inspect all visual outputs")
+	waitUntil(t, 3*time.Second, "all 4 images rendered in transcript", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		plain := tern.Plain(app.SnapshotView(), 120)
+		return strings.Contains(plain, "Here are both comparison renders.") &&
+			len(findWireNodesByKind(wv.Main, tern.KindImage)) >= 4
+	})
+
+	// 4. `/add-dir` updates both ACP additionalDirectories (via session/resume) and @file roots.
+	app.SubmitPrompt("/add-dir " + extraDir)
+	waitUntil(t, 3*time.Second, "ACP session/resume received extraDir", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(resumeDirs) > 0 && slices.Contains(resumeDirs[len(resumeDirs)-1], extraDir)
+	})
+	for _, r := range "@external_helper" {
+		if err := app.HandleKey(tern.Key{Name: string(r), Text: string(r)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, 3*time.Second, "@file completion indexes extraDir", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		raw, _ := json.Marshal(wv.Layer)
+		return strings.Contains(string(raw), "external_helper.go")
+	})
+	// Dismiss completion & clear composer before auth checks.
+	_ = app.HandleKey(tern.Key{Name: "escape"})
+	for range len("@external_helper") {
+		_ = app.HandleKey(tern.Key{Name: "backspace"})
+	}
+
+	// 5. `/login` opens Auth Picker and `/logout` invokes ACP logout RPC.
+	app.SubmitPrompt("/login")
+	waitUntil(t, 2*time.Second, "/login opened Auth Picker", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		picker := findWireNodeByID(wv.Layer, "layer.picker")
+		if picker == nil {
+			return false
+		}
+		raw, _ := json.Marshal(picker)
+		return strings.Contains(string(raw), "Antigravity Authentication") &&
+			strings.Contains(string(raw), "Google Account")
+	})
+	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
+		t.Fatal(err)
+	}
+	app.SubmitPrompt("/logout")
+	waitUntil(t, 2*time.Second, "/logout called ACP logout RPC", func() bool {
+		return logoutCalls.Load() == 1
+	})
+
+	// 6. Close app1 via `/exit` and verify persisted prompt history reloads in a fresh NewApp (excluding /exit).
+	app.SubmitPrompt("/exit")
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("app1 RunTSP exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for app1 exit")
+	}
+
+	savedHist, err := acp.LoadPromptHistory(stateDir, ws)
+	if err != nil {
+		t.Fatalf("LoadPromptHistory: %v", err)
+	}
+	if slices.Contains(savedHist, "/exit") {
+		t.Fatalf("expected /exit excluded from persisted prompt history, got %v", savedHist)
+	}
+	for _, want := range []string{"/rename Wave 2 Ship Ready", "/diff --staged", "inspect all visual outputs"} {
+		if !slices.Contains(savedHist, want) {
+			t.Fatalf("expected %q in persisted prompt history, got %v", want, savedHist)
+		}
+	}
+
+	app2 := ui.NewApp(ctx, ui.Options{
+		Cwd:          ws,
+		HomeDir:      home,
+		StateDir:     stateDir,
+		StartBackend: startMockBackend,
+	})
+	if err := app2.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	wv2 := inspectView(t, app2.SnapshotView())
+	ed2 := findWireNodeByID(wv2.Dock, "dock.wrap.composer.body.input")
+	if ed2 == nil || ed2.P["text"] != "/logout" {
+		t.Fatalf("expected fresh NewApp Up key to recall latest persisted prompt '/logout', got %+v", ed2)
 	}
 }

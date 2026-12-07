@@ -100,7 +100,7 @@ var LocalUICommands = []BuiltinCommandSpec{
 	{Name: "fork", Description: "Branch the current conversation into a new session"},
 	{Name: "rename", Hint: "<title>", Description: "Rename the current conversation title", TakesArg: true},
 	{Name: "add-dir", Hint: "<path>", Description: "Allow the active session to access an additional directory", TakesArg: true},
-	{Name: "diff", Description: "Show uncommitted workspace Git changes inline"},
+	{Name: "diff", Hint: "[args]", Description: "Show workspace Git changes inline (--staged, --unstaged, or refs)"},
 	{Name: "skills", Hint: "[reload]", Description: "Browse available SKILL.md skills or reload from disk"},
 	{Name: "swarm board", Hint: "Alt+S", Description: "Open the live Swarm Workspace (Overview, Board, and Agents)"},
 	{Name: "mcp", Hint: "[subcmd]", Description: "List or manage configured MCP servers via agy mcp"},
@@ -111,6 +111,8 @@ var LocalUICommands = []BuiltinCommandSpec{
 	{Name: "copy", Hint: "[n]", Description: "Copy the latest assistant response to the clipboard"},
 	{Name: "paste", Description: "Paste clipboard image, workspace file, or text into composer"},
 	{Name: "export", Hint: "[file]", Description: "Export the conversation transcript to a Markdown file"},
+	{Name: "login", Description: "Sign in or switch Antigravity authentication method"},
+	{Name: "logout", Description: "Sign out of the active Antigravity account"},
 	{Name: "exit", Description: "Close the chat session and return to the shell"},
 }
 

@@ -123,6 +123,8 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 		a.mu.Unlock()
 		return cl, nil
 	}
+	a.connEpoch++
+	connEpoch := a.connEpoch
 	addDirs := slices.Clone(a.opts.AddDirs)
 	a.connState = "starting"
 	a.connErr = ""
@@ -142,12 +144,16 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 			OnUpdate:      a.onSessionUpdate,
 			OnPermission:  a.onPermissionRequest,
 			OnElicitation: a.onElicitationRequest,
-			OnExit:        a.onBackendExit,
+			OnExit: func(exitErr error) {
+				a.onBackendExitForEpoch(connEpoch, exitErr)
+			},
 		},
 	})
 	if err != nil {
 		a.mu.Lock()
-		a.recordConnectionErrorLocked(err)
+		if a.connEpoch == connEpoch {
+			a.recordConnectionErrorLocked(err)
+		}
 		a.mu.Unlock()
 		a.requestRedraw()
 		return nil, err
@@ -157,13 +163,20 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 	if err != nil {
 		_ = cl.Close()
 		a.mu.Lock()
-		a.recordConnectionErrorLocked(err)
+		if a.connEpoch == connEpoch {
+			a.recordConnectionErrorLocked(err)
+		}
 		a.mu.Unlock()
 		a.requestRedraw()
 		return nil, err
 	}
 
 	a.mu.Lock()
+	if a.connEpoch != connEpoch || a.exitRequested {
+		a.mu.Unlock()
+		_ = cl.Close()
+		return nil, context.Canceled
+	}
 	a.client = cl
 	if initRes.AgentInfo.Version != "" {
 		a.agentVer = initRes.AgentInfo.Version
@@ -209,6 +222,8 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 		return cl, sid, nil
 	}
 	reconnectID := a.lastSessionID
+	a.sessionEpoch++
+	sessEpoch := a.sessionEpoch
 	a.creatingSession = true
 	a.mu.Unlock()
 
@@ -224,9 +239,11 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	}
 	if err != nil {
 		a.mu.Lock()
-		a.creatingSession = false
-		if acp.IsAuthRequiredError(err) {
-			a.recordConnectionErrorLocked(err)
+		if a.sessionEpoch == sessEpoch {
+			a.creatingSession = false
+			if acp.IsAuthRequiredError(err) {
+				a.recordConnectionErrorLocked(err)
+			}
 		}
 		a.mu.Unlock()
 		a.requestRedraw()
@@ -234,6 +251,11 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	}
 
 	a.mu.Lock()
+	if a.sessionEpoch != sessEpoch {
+		a.mu.Unlock()
+		a.closeSessionBestEffort(cl, st.SessionID)
+		return nil, "", context.Canceled
+	}
 	sid := st.SessionID
 	a.sessionID = sid
 	a.lastSessionID = ""
@@ -248,6 +270,11 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	cl.FlushNotifications(ctx)
 
 	a.mu.Lock()
+	if a.sessionEpoch != sessEpoch {
+		a.mu.Unlock()
+		a.closeSessionBestEffort(cl, sid)
+		return nil, "", context.Canceled
+	}
 	a.creatingSession = false
 	a.applySessionStateLocked(st)
 	a.mu.Unlock()
@@ -282,10 +309,12 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.sessionName = ""
 	a.replaying = true
 	a.creatingSession = true
+	a.sessionEpoch++
+	sessEpoch := a.sessionEpoch
 	a.sessionID = targetSessionID
 	a.lastSessionID = ""
 	a.swarm.Reset()
-	a.swarm.SyncFromDisk(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots)
+	a.swarm.SyncFromDiskWithWorkspace(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -302,9 +331,14 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	}
 	if err == nil && st != nil {
 		a.mu.Lock()
-		a.observeSessionCatalogLocked(st)
+		stale := a.sessionEpoch != sessEpoch
+		if !stale {
+			a.observeSessionCatalogLocked(st)
+		}
 		a.mu.Unlock()
-		a.syncSessionPreferencesOnState(ctx, cl, st, wantModel, wantEffort, wantMode)
+		if !stale {
+			a.syncSessionPreferencesOnState(ctx, cl, st, wantModel, wantEffort, wantMode)
+		}
 	}
 	cl.FlushNotifications(ctx)
 
@@ -317,6 +351,10 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 
 	var tty *TTYWriter
 	a.mu.Lock()
+	if a.sessionEpoch != sessEpoch {
+		a.mu.Unlock()
+		return nil
+	}
 	a.replaying = false
 	a.creatingSession = false
 	if err == nil {
@@ -454,11 +492,12 @@ func (a *App) applySessionStateLocked(st *acp.SessionState) {
 	if st == nil {
 		return
 	}
+	a.swarm.SetWorkspaceDir(a.cwd)
 	if st.SessionID != "" {
 		changedSID := a.sessionID != st.SessionID
 		a.sessionID = st.SessionID
 		if changedSID && a.swarm.InspectSessionID == "" {
-			a.swarm.SyncFromDisk(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots)
+			a.swarm.SyncFromDiskWithWorkspace(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 		}
 	}
 	a.observeSessionCatalogLocked(st)
@@ -1127,10 +1166,14 @@ func (a *App) ResetToNewSession() {
 	a.picker = nil
 	a.showShortcuts = false
 	a.completion.Close()
+	a.sessionEpoch++
+	a.replaying = false
+	a.creatingSession = false
 	a.sessionID = ""
 	a.lastSessionID = ""
 	a.sessionName = ""
 	a.swarm.Reset()
+	a.swarm.SetWorkspaceDir(a.cwd)
 	a.usedTokens = 0
 	a.contextWindow = 0
 	a.queue = nil
@@ -1268,6 +1311,9 @@ func (a *App) AddSessionDirectory(ctx context.Context, dir string) error {
 		a.opts.AddDirs = append(a.opts.AddDirs, norm)
 	}
 	a.mu.Unlock()
+	if !already {
+		a.files.Invalidate()
+	}
 	return a.SyncAdditionalDirectories(ctx)
 }
 
@@ -1286,6 +1332,8 @@ func (a *App) Reconnect() error {
 		a.lastSessionID = oldSID
 	}
 	a.client = nil
+	a.connEpoch++
+	a.sessionEpoch++
 	a.sessionID = ""
 	a.connState = "starting"
 	a.connErr = ""
@@ -1418,7 +1466,11 @@ func (a *App) LogoutAccount() error {
 	a.authInFlight = true
 	a.mu.Unlock()
 	a.requestRedraw()
+	clearedAuthInFlight := false
 	defer func() {
+		if clearedAuthInFlight {
+			return
+		}
 		a.mu.Lock()
 		a.authInFlight = false
 		a.mu.Unlock()
@@ -1442,8 +1494,11 @@ func (a *App) LogoutAccount() error {
 	}
 
 	a.mu.Lock()
+	a.sessionEpoch++
 	a.sessionID = ""
 	a.lastSessionID = ""
+	a.authInFlight = false
+	clearedAuthInFlight = true
 	a.authRequired = true
 	a.authErr = "Signed out of Antigravity"
 	a.connState = "error"
@@ -1512,6 +1567,17 @@ func (a *App) OpenAuthPicker() {
 
 func (a *App) onBackendExit(err error) {
 	a.mu.Lock()
+	epoch := a.connEpoch
+	a.mu.Unlock()
+	a.onBackendExitForEpoch(epoch, err)
+}
+
+func (a *App) onBackendExitForEpoch(epoch uint64, err error) {
+	a.mu.Lock()
+	if a.connEpoch != epoch {
+		a.mu.Unlock()
+		return
+	}
 	a.client = nil
 	if a.sessionID != "" {
 		a.lastSessionID = a.sessionID

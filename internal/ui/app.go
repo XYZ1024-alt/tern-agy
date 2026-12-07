@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,6 +95,8 @@ type App struct {
 	gitBranchChecked time.Time
 
 	client          *acp.Client
+	connEpoch       uint64
+	sessionEpoch    uint64
 	canLoadSession  bool
 	canCloseSession bool
 	canAddDirs      bool
@@ -253,11 +256,10 @@ func NewApp(parent context.Context, opts Options) *App {
 		autoFold:        true,
 		lastAct:         Activity{State: "idle"},
 	}
+	a.swarm.SetWorkspaceDir(a.cwd)
 	if stateDir != "" && strings.TrimSpace(opts.Cwd) != "" {
-		if hist, err := acp.LoadPromptHistory(stateDir, opts.Cwd); err == nil {
-			for _, entry := range hist {
-				a.composer.Remember(entry)
-			}
+		if hist, err := acp.LoadPromptHistory(stateDir, opts.Cwd); err == nil && len(hist) > 0 {
+			a.composer.SetHistory(hist)
 		}
 	}
 	go a.probeGitBranchAsync()
@@ -367,6 +369,7 @@ func (a *App) RunTSP(s *tern.Session, tty *TTYWriter) error {
 	a.session = s
 	a.tty = tty
 	cwd := a.cwd
+	addDirs := slices.Clone(a.opts.AddDirs)
 	a.mu.Unlock()
 
 	title := "Antigravity · " + filepath.Base(cwd)
@@ -399,7 +402,7 @@ func (a *App) RunTSP(s *tern.Session, tty *TTYWriter) error {
 	go a.renderLoop()
 	go a.syncAllImageBlobs()
 	go func() {
-		a.files.Match(a.cwd, "", nil)
+		a.files.MatchInRoots(cwd, addDirs, "", nil)
 	}()
 
 	// Render the initial frame immediately and focus the main composer editor.
@@ -447,6 +450,8 @@ func (a *App) Shutdown() {
 	cl := a.client
 	activeSID := a.sessionID
 	a.client = nil
+	a.connEpoch++
+	a.sessionEpoch++
 	bangCancel := a.localCmdCancel
 	a.localCmdCancel = nil
 	a.drainBlockedRequestsLocked(true)

@@ -507,7 +507,7 @@ func TestCompletionLocalCommandsLiveACPAndSkills(t *testing.T) {
 		"model", "effort", "mode", "usage", "context",
 		"resume", "continue", "fork", "rename", "add-dir",
 		"diff", "skills", "swarm board", "mcp", "plugin", "agents",
-		"new", "clear", "copy", "paste", "exit",
+		"new", "clear", "copy", "paste", "export", "login", "logout", "exit",
 	}
 	if len(ui.LocalUICommands) != len(wantLocal) {
 		t.Fatalf("LocalUICommands count = %d, want %d", len(ui.LocalUICommands), len(wantLocal))
