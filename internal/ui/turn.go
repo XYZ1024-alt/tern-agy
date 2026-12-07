@@ -2,7 +2,9 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -61,6 +63,8 @@ type ToolEntry struct {
 	diffSig          string
 	ExitCode         *int
 	Diffs            []DiffBlock
+	Images           []ImageAttachment
+	seenImageKeys    map[string]bool
 	QueuedAt         time.Time
 	StartedAt        time.Time
 	EndedAt          time.Time
@@ -144,6 +148,16 @@ type queuedPrompt struct {
 	ID     string
 	Text   string
 	Images []ImageAttachment
+	IsBang bool
+}
+
+type incomingImagePayload struct {
+	Data     string
+	MimeType string
+}
+
+func isBangCommandText(text string) bool {
+	return strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0
 }
 
 type pendingPermission struct {
@@ -183,7 +197,18 @@ func (a *App) SubmitPrompt(raw string) {
 		a.requestRedraw()
 		return
 	}
-	if strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0 && !a.running {
+	if isBangCommandText(text) {
+		if a.running {
+			a.seqCounter++
+			a.queue = append(a.queue, queuedPrompt{
+				ID:     fmt.Sprintf("q%d", a.seqCounter),
+				Text:   text,
+				IsBang: true,
+			})
+			a.mu.Unlock()
+			a.requestRedraw()
+			return
+		}
 		a.mu.Unlock()
 		go a.RunBangShellCommand(text)
 		return
@@ -211,24 +236,33 @@ func (a *App) SubmitPrompt(raw string) {
 func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *ConversationTurn {
 	a.seqCounter++
 	id := fmt.Sprintf("t%d", a.seqCounter)
-	mentions := ResolveAtMentions(a.cwd, text)
+	mentions := ResolveAtMentionsInRoots(a.cwd, a.opts.AddDirs, text)
 	var relFiles []string
 	userImgs := slices.Clone(extraImages)
 	var asyncBlobs []ImageAttachment
 
 	for _, abs := range mentions {
 		if mime := imageMimeTypeForExt(filepath.Ext(abs)); mime != "" {
-			if data, err := os.ReadFile(abs); err == nil && len(data) <= maxImageAttachBytes {
-				a.seqCounter++
-				att := newImageAttachment(fmt.Sprintf("uimg_%d", a.seqCounter), abs, pathutil.DisplayPath(abs, a.cwd), mime, data)
-				if a.blobCache != nil {
-					att.BlobID = a.blobCache[abs]
+			if data, err := os.ReadFile(abs); err == nil && len(data) > 0 {
+				imgData, finalMime, _, _, compressed, compErr := compressImageToLimit(data, mime, maxImageAttachBytes)
+				if compErr == nil {
+					imgPath := abs
+					if compressed {
+						if staged, _, sErr := stageClipboardFile("mention", extForImageMime(finalMime), imgData); sErr == nil {
+							imgPath = staged
+						}
+					}
+					a.seqCounter++
+					att := newImageAttachment(fmt.Sprintf("uimg_%d", a.seqCounter), imgPath, pathutil.DisplayPath(abs, a.cwd), finalMime, imgData)
+					if a.blobCache != nil {
+						att.BlobID = a.blobCache[imgPath]
+					}
+					userImgs = append(userImgs, att)
+					if att.BlobID == "" {
+						asyncBlobs = append(asyncBlobs, att)
+					}
+					continue
 				}
-				userImgs = append(userImgs, att)
-				if att.BlobID == "" {
-					asyncBlobs = append(asyncBlobs, att)
-				}
-				continue
 			}
 		}
 		relFiles = append(relFiles, pathutil.DisplayPath(abs, a.cwd))
@@ -265,11 +299,32 @@ func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []Ima
 		return
 	}
 
-	blocks := buildPromptBlocks(a.cwd, text, extraImages)
+	a.mu.Lock()
+	cwd := a.cwd
+	addDirs := slices.Clone(a.opts.AddDirs)
+	a.mu.Unlock()
+
+	blocks, skippedLarge := buildPromptBlocksWithRoots(cwd, addDirs, text, extraImages)
+	if len(skippedLarge) > 0 {
+		a.pushToast("info", formatSkippedLargeFilesToast(skippedLarge))
+	}
 	res, err := cl.Prompt(a.ctx, sid, blocks)
 	cl.FlushNotifications(a.ctx)
 	a.finishTurnLocked(turn, res, err, time.Since(startTime))
 	go a.probeGitBranchAsync()
+}
+
+func formatSkippedLargeFilesToast(paths []string) string {
+	if len(paths) == 1 {
+		return fmt.Sprintf("Referenced %s by path (>128 KB, skipped inline embed)", paths[0])
+	}
+	preview := paths
+	suffix := ""
+	if len(preview) > 2 {
+		preview = preview[:2]
+		suffix = ", …"
+	}
+	return fmt.Sprintf("Referenced %d large files by path (>128 KB, skipped inline embed): %s%s", len(paths), strings.Join(preview, ", "), suffix)
 }
 
 func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, err error, took time.Duration) {
@@ -324,26 +379,45 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 	var nextTurn *ConversationTurn
 	var nextItem *queuedPrompt
 	if !footer.Aborted && footer.ErrorText == "" {
-		nextTurn, nextItem = a.dequeueNextPromptLocked()
+		nextTurn, nextItem = a.dequeueNextEntryLocked()
 	}
 	a.mu.Unlock()
 	a.requestRedraw()
 
-	if nextTurn != nil && nextItem != nil {
+	if nextItem != nil && nextItem.IsBang {
+		go a.RunBangShellCommand(nextItem.Text)
+	} else if nextTurn != nil && nextItem != nil {
 		go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
 	}
 }
 
-func (a *App) dequeueNextPromptLocked() (*ConversationTurn, *queuedPrompt) {
+func (a *App) dequeueNextEntryLocked() (*ConversationTurn, *queuedPrompt) {
 	for len(a.queue) > 0 {
 		item := a.queue[0]
 		a.queue = a.queue[1:]
+		if item.IsBang {
+			if isBangCommandText(item.Text) {
+				return nil, &item
+			}
+			continue
+		}
 		if item.Text != "" || len(item.Images) > 0 {
 			turn := a.beginUserTurnLocked(item.Text, item.Images)
 			return turn, &item
 		}
 	}
 	return nil, nil
+}
+
+// dequeueNextPromptLocked dequeues the next queued prompt or dispatches a
+// queued local `!cmd` (used by shell_bang.go on completion).
+func (a *App) dequeueNextPromptLocked() (*ConversationTurn, *queuedPrompt) {
+	turn, item := a.dequeueNextEntryLocked()
+	if item != nil && item.IsBang {
+		go a.RunBangShellCommand(item.Text)
+		return nil, nil
+	}
+	return turn, item
 }
 
 // Interrupt cancels the currently running turn or `!<cmd>` shell command.
@@ -454,7 +528,8 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		a.plan = slices.Clone(upd.Plan)
 
 	case acp.UpdateUserMessageChunk:
-		if upd.Text == "" && upd.ImageData == "" {
+		imgs := incomingImagesFromUpdate(upd)
+		if upd.Text == "" && len(imgs) == 0 {
 			return
 		}
 		var targetUser *TurnItem
@@ -467,10 +542,14 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		if targetUser == nil {
 			a.seqCounter++
 			tid := fmt.Sprintf("t%d", a.seqCounter)
+			var started time.Time
+			if !a.replaying {
+				started = now
+			}
 			targetUser = &TurnItem{
 				ID:        tid + "_u",
 				Kind:      ItemUser,
-				StartedAt: now,
+				StartedAt: started,
 			}
 			a.turns = append(a.turns, &ConversationTurn{
 				ID:   tid,
@@ -480,25 +559,8 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		if upd.Text != "" {
 			targetUser.Text += upd.Text
 		}
-		if upd.ImageData != "" {
-			if decoded, err := base64.StdEncoding.DecodeString(upd.ImageData); err == nil && len(decoded) > 0 && len(decoded) <= maxImageAttachBytes {
-				mime := firstNonEmptyStr(upd.ImageMime, "image/png")
-				if staged, _, sErr := stageClipboardFile("history", extForImageMime(mime), decoded); sErr == nil {
-					a.seqCounter++
-					att := newImageAttachment(
-						fmt.Sprintf("himg_%d", a.seqCounter),
-						staged,
-						fmt.Sprintf("Image #%d", len(targetUser.Images)+1),
-						mime,
-						decoded,
-					)
-					if a.blobCache != nil {
-						att.BlobID = a.blobCache[staged]
-					}
-					targetUser.Images = append(targetUser.Images, att)
-					go a.ensureImageBlobAsync(staged, mime, decoded)
-				}
-			}
+		if len(imgs) > 0 {
+			a.attachIncomingImagesLocked(&targetUser.Images, "himg", imgs, nil)
 		}
 
 	case acp.UpdateAgentThoughtChunk:
@@ -525,23 +587,35 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		})
 
 	case acp.UpdateAgentMessageChunk:
-		if upd.Text == "" {
+		imgs := incomingImagesFromUpdate(upd)
+		if upd.Text == "" && len(imgs) == 0 {
 			return
 		}
 		turn := a.currentTurnLocked()
+		var msgItem *TurnItem
 		if n := len(turn.Items); n > 0 && turn.Items[n-1].Kind == ItemMessage && (turn.Items[n-1].Streaming || a.replaying) {
-			turn.Items[n-1].Text += upd.Text
-			return
+			msgItem = turn.Items[n-1]
+		} else {
+			a.closeStreamingItemsLocked(turn, now)
+			a.seqCounter++
+			var started time.Time
+			if !a.replaying {
+				started = now
+			}
+			msgItem = &TurnItem{
+				ID:        fmt.Sprintf("msg%d", a.seqCounter),
+				Kind:      ItemMessage,
+				Streaming: !a.replaying,
+				StartedAt: started,
+			}
+			turn.Items = append(turn.Items, msgItem)
 		}
-		a.closeStreamingItemsLocked(turn, now)
-		a.seqCounter++
-		turn.Items = append(turn.Items, &TurnItem{
-			ID:        fmt.Sprintf("msg%d", a.seqCounter),
-			Kind:      ItemMessage,
-			Text:      upd.Text,
-			Streaming: !a.replaying,
-			StartedAt: now,
-		})
+		if upd.Text != "" {
+			msgItem.Text += upd.Text
+		}
+		if len(imgs) > 0 {
+			a.attachIncomingImagesLocked(&msgItem.Images, "aimg", imgs, nil)
+		}
 
 	case acp.UpdateToolCall, acp.UpdateToolCallUpdate:
 		if upd.ToolCall == nil {
@@ -577,6 +651,89 @@ func (a *App) finalizeReplayedTurnsLocked() {
 	for _, t := range a.turns {
 		a.closeStreamingItemsLocked(t, now)
 	}
+}
+
+func incomingImagesFromUpdate(upd acp.SessionUpdate) []incomingImagePayload {
+	if strings.TrimSpace(upd.ImageData) == "" {
+		return nil
+	}
+	return []incomingImagePayload{{
+		Data:     upd.ImageData,
+		MimeType: upd.ImageMime,
+	}}
+}
+
+func incomingImagesFromToolCall(tc acp.ToolCallPayload) []incomingImagePayload {
+	var out []incomingImagePayload
+	for _, c := range tc.Content {
+		if c.Content != nil && strings.EqualFold(c.Content.Type, "image") && strings.TrimSpace(c.Content.Data) != "" {
+			out = append(out, incomingImagePayload{
+				Data:     c.Content.Data,
+				MimeType: c.Content.MimeType,
+			})
+		}
+	}
+	return out
+}
+
+// attachIncomingImagesLocked decodes, stages, deduplicates (when dedupe != nil),
+// and queues Tern blob uploads for incoming base64 image payloads. Caller must hold a.mu.
+func (a *App) attachIncomingImagesLocked(dst *[]ImageAttachment, prefix string, payloads []incomingImagePayload, dedupe map[string]bool) int {
+	if dst == nil || len(payloads) == 0 {
+		return 0
+	}
+	added := 0
+	for _, p := range payloads {
+		rawB64 := strings.TrimSpace(p.Data)
+		if rawB64 == "" {
+			continue
+		}
+		origMime := firstNonEmptyStr(strings.TrimSpace(p.MimeType), "image/png")
+		var key string
+		if dedupe != nil {
+			sum := sha256.Sum256([]byte(origMime + "\x00" + rawB64))
+			key = hex.EncodeToString(sum[:])
+			if dedupe[key] {
+				continue
+			}
+		}
+		decoded, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(rawB64)
+		}
+		if err != nil || len(decoded) == 0 {
+			continue
+		}
+		imgData, finalMime, _, _, _, compErr := compressImageToLimit(decoded, origMime, maxImageAttachBytes)
+		if compErr != nil {
+			continue
+		}
+		staged, _, sErr := stageClipboardFile(prefix, extForImageMime(finalMime), imgData)
+		if sErr != nil {
+			continue
+		}
+		a.seqCounter++
+		att := newImageAttachment(
+			fmt.Sprintf("%s_%d", prefix, a.seqCounter),
+			staged,
+			fmt.Sprintf("Image #%d", len(*dst)+1),
+			finalMime,
+			imgData,
+		)
+		if a.blobCache != nil {
+			att.BlobID = a.blobCache[staged]
+		}
+		*dst = append(*dst, att)
+		if dedupe != nil && key != "" {
+			dedupe[key] = true
+		}
+		go a.ensureImageBlobAsync(staged, finalMime, imgData)
+		added++
+	}
+	if added > 0 {
+		a.bumpViewCacheLocked()
+	}
+	return added
 }
 
 func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
@@ -655,6 +812,12 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 	}
 
 	populateToolPresentation(e, tc, a.cwd)
+	if toolImgs := incomingImagesFromToolCall(tc); len(toolImgs) > 0 {
+		if e.seenImageKeys == nil {
+			e.seenImageKeys = make(map[string]bool)
+		}
+		a.attachIncomingImagesLocked(&e.Images, "timg", toolImgs, e.seenImageKeys)
+	}
 	if strings.EqualFold(e.Name, "swarm") {
 		a.swarm.ObserveToolCall(tc.Args)
 		if effSID := a.swarm.EffectiveSessionID(a.sessionID); effSID != "" {

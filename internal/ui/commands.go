@@ -1,16 +1,20 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
+
+const maxExportToolOutputBytes = 16 * 1024
 
 // handleLocalSlashLocked intercepts genuine client-side `agy` TUI slash commands
 // (session pickers, quota `/usage`, inline `/context`, `/diff`, `/mcp`, `/plugin`,
@@ -144,6 +148,10 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		go a.HandleClipboardPaste(true)
 		return true
 
+	case "export":
+		go a.ExportTranscriptMarkdown(arg)
+		return true
+
 	case "exit", "quit":
 		a.requestExitLocked()
 		return true
@@ -223,23 +231,7 @@ func (a *App) AddWorkspaceDirectory(rawPath string) {
 	homeDir := a.opts.HomeDir
 	a.mu.Unlock()
 
-	if strings.HasPrefix(trimmed, "~") {
-		home := homeDir
-		if home == "" {
-			home, _ = os.UserHomeDir()
-		}
-		if home != "" {
-			if trimmed == "~" {
-				trimmed = home
-			} else if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
-				trimmed = filepath.Join(home, trimmed[2:])
-			}
-		}
-	}
-	if !filepath.IsAbs(trimmed) {
-		trimmed = filepath.Join(cwd, trimmed)
-	}
-	absDir, err := filepath.Abs(trimmed)
+	absDir, err := resolveUserPath(trimmed, cwd, homeDir)
 	if err != nil {
 		a.pushToast("error", "Invalid directory path: "+err.Error())
 		return
@@ -260,6 +252,9 @@ func (a *App) AddWorkspaceDirectory(rawPath string) {
 	cl := a.client
 	a.mu.Unlock()
 
+	if !already {
+		a.files.Invalidate()
+	}
 	if cl != nil {
 		cl.AllowRoot(absDir)
 	}
@@ -269,6 +264,326 @@ func (a *App) AddWorkspaceDirectory(rawPath string) {
 		return
 	}
 	a.pushToast("success", "Added workspace directory "+disp)
+}
+
+func resolveUserPath(rawPath, cwd, homeDir string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(rawPath), `"'`)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "~") {
+		home := homeDir
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
+			if trimmed == "~" {
+				trimmed = home
+			} else if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+				trimmed = filepath.Join(home, trimmed[2:])
+			}
+		}
+	}
+	if !filepath.IsAbs(trimmed) && cwd != "" {
+		trimmed = filepath.Join(cwd, trimmed)
+	}
+	return filepath.Abs(trimmed)
+}
+
+// ExportTranscriptMarkdown renders the current conversation turns to Markdown
+// and writes them to rawPath (defaulting to `<cwd>/antigravity-export-<ts>.md`).
+func (a *App) ExportTranscriptMarkdown(rawPath string) {
+	now := time.Now()
+	a.mu.Lock()
+	cwd := a.cwd
+	homeDir := a.opts.HomeDir
+	title := a.sessionName
+	turns := a.snapshotTurnsForExportLocked()
+	a.mu.Unlock()
+
+	if len(turns) == 0 {
+		a.pushToast("warning", "No conversation messages to export yet")
+		return
+	}
+
+	defaultName := fmt.Sprintf("antigravity-export-%s.md", now.Format("20060102-150405"))
+	trimmed := strings.Trim(strings.TrimSpace(rawPath), `"'`)
+	var target string
+	if trimmed == "" {
+		target = filepath.Join(cwd, defaultName)
+	} else {
+		resolved, err := resolveUserPath(trimmed, cwd, homeDir)
+		if err != nil {
+			a.pushToast("error", "Invalid export path: "+err.Error())
+			return
+		}
+		target = resolved
+		if st, err := os.Stat(target); err == nil && st.IsDir() {
+			target = filepath.Join(target, defaultName)
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		a.pushToast("error", "Export failed: "+err.Error())
+		return
+	}
+	md := FormatTranscriptMarkdown(title, cwd, turns, now)
+	if err := writeFileAtomic(target, []byte(md), 0o644); err != nil {
+		a.pushToast("error", "Export failed: "+err.Error())
+		return
+	}
+	a.pushToast("success", "Exported conversation to "+pathutil.DisplayPath(target, cwd))
+}
+
+func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".tagy-export-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (a *App) snapshotTurnsForExportLocked() []*ConversationTurn {
+	if len(a.turns) == 0 {
+		return nil
+	}
+	out := make([]*ConversationTurn, 0, len(a.turns))
+	for _, t := range a.turns {
+		cp := &ConversationTurn{ID: t.ID}
+		if t.User != nil {
+			u := *t.User
+			u.Files = slices.Clone(t.User.Files)
+			u.Images = slices.Clone(t.User.Images)
+			cp.User = &u
+		}
+		if len(t.Items) > 0 {
+			cp.Items = make([]*TurnItem, 0, len(t.Items))
+			for _, it := range t.Items {
+				if it == nil || it.Kind == ItemNotice {
+					continue
+				}
+				ic := *it
+				ic.Files = slices.Clone(it.Files)
+				ic.Images = slices.Clone(it.Images)
+				if it.Tool != nil {
+					tc := *it.Tool
+					tc.Diffs = slices.Clone(it.Tool.Diffs)
+					tc.Images = slices.Clone(it.Tool.Images)
+					tc.QuestionPrompts = slices.Clone(it.Tool.QuestionPrompts)
+					tc.QuestionSummary = slices.Clone(it.Tool.QuestionSummary)
+					if it.Tool.ExitCode != nil {
+						code := *it.Tool.ExitCode
+						tc.ExitCode = &code
+					}
+					ic.Tool = &tc
+				}
+				cp.Items = append(cp.Items, &ic)
+			}
+		}
+		if t.Footer != nil {
+			f := *t.Footer
+			cp.Footer = &f
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+// FormatTranscriptMarkdown renders conversation turns into clean Markdown.
+func FormatTranscriptMarkdown(title, cwd string, turns []*ConversationTurn, exportedAt time.Time) string {
+	var b strings.Builder
+	heading := firstNonEmptyStr(strings.TrimSpace(title), "Antigravity Conversation")
+	fmt.Fprintf(&b, "# %s\n\n", heading)
+	if !exportedAt.IsZero() {
+		fmt.Fprintf(&b, "- Exported: %s\n", exportedAt.Local().Format("2006-01-02 15:04:05"))
+	}
+	if strings.TrimSpace(cwd) != "" {
+		fmt.Fprintf(&b, "- Workspace: `%s`\n", filepath.ToSlash(filepath.Clean(cwd)))
+	}
+	b.WriteByte('\n')
+
+	for i, turn := range turns {
+		if i > 0 {
+			b.WriteString("---\n\n")
+		}
+		fmt.Fprintf(&b, "## Turn %d\n\n", i+1)
+
+		if turn.User != nil {
+			u := turn.User
+			if !u.StartedAt.IsZero() {
+				fmt.Fprintf(&b, "### User (%s)\n\n", u.StartedAt.Local().Format("15:04:05"))
+			} else {
+				b.WriteString("### User\n\n")
+			}
+			if len(u.Files) > 0 {
+				var refs []string
+				for _, f := range u.Files {
+					refs = append(refs, "`"+formatAtMentionToken(f)+"`")
+				}
+				fmt.Fprintf(&b, "Files: %s\n\n", strings.Join(refs, ", "))
+			}
+			if len(u.Images) > 0 {
+				writeExportImages(&b, u.Images, cwd)
+			}
+			if txt := strings.TrimSpace(u.Text); txt != "" {
+				b.WriteString(txt)
+				b.WriteString("\n\n")
+			}
+		}
+
+		if len(turn.Items) > 0 {
+			b.WriteString("### Assistant\n\n")
+			for _, it := range turn.Items {
+				if it == nil {
+					continue
+				}
+				switch it.Kind {
+				case ItemThought:
+					if txt := strings.TrimSpace(it.Text); txt != "" {
+						b.WriteString("<details>\n<summary>Reasoning</summary>\n\n")
+						b.WriteString(txt)
+						b.WriteString("\n\n</details>\n\n")
+					}
+				case ItemMessage:
+					if txt := strings.TrimSpace(it.Text); txt != "" {
+						b.WriteString(txt)
+						b.WriteString("\n\n")
+					}
+					if len(it.Images) > 0 {
+						writeExportImages(&b, it.Images, cwd)
+					}
+				case ItemTool, ItemSubagent:
+					if it.Tool != nil {
+						writeExportTool(&b, it.Tool, cwd)
+					}
+				}
+			}
+		}
+
+		if f := turn.Footer; f != nil {
+			switch {
+			case f.ErrorText != "":
+				fmt.Fprintf(&b, "> **Error:** %s\n\n", strings.TrimSpace(f.ErrorText))
+			case f.Aborted:
+				b.WriteString("> *Interrupted*\n\n")
+			default:
+				var meta []string
+				if f.Duration > 0 {
+					meta = append(meta, formatDuration(f.Duration))
+				}
+				if f.Usage.TotalTokens > 0 {
+					meta = append(meta, formatWithCommas(f.Usage.TotalTokens)+" tokens")
+				}
+				if len(meta) > 0 {
+					fmt.Fprintf(&b, "*%s*\n\n", strings.Join(meta, " · "))
+				}
+			}
+		}
+	}
+	return b.String()
+}
+
+func writeExportImages(b *strings.Builder, imgs []ImageAttachment, cwd string) {
+	for i, img := range imgs {
+		name := firstNonEmptyStr(img.Name, fmt.Sprintf("Image #%d", i+1))
+		dims := ""
+		if img.Width > 0 && img.Height > 0 {
+			dims = fmt.Sprintf(" (%d×%d)", img.Width, img.Height)
+		}
+		if img.Path != "" {
+			fmt.Fprintf(b, "- Image: %s%s — `%s`\n", name, dims, pathutil.DisplayPath(img.Path, cwd))
+		} else {
+			fmt.Fprintf(b, "- Image: %s%s\n", name, dims)
+		}
+	}
+	b.WriteByte('\n')
+}
+
+func writeExportTool(b *strings.Builder, t *ToolEntry, cwd string) {
+	_, verb := classifyToolVerb(t)
+	target := firstNonEmptyStr(firstLineOnly(t.Target), t.Title)
+	header := verb
+	if t.IsSubagent {
+		header = firstNonEmptyStr(t.SubagentRole, "Subagent")
+		target = firstNonEmptyStr(t.SubagentTask, target)
+	}
+	if target != "" {
+		fmt.Fprintf(b, "#### %s: `%s`", header, target)
+	} else {
+		fmt.Fprintf(b, "#### %s", header)
+	}
+	var statusParts []string
+	if t.Status != "" {
+		statusParts = append(statusParts, t.Status)
+	}
+	if t.ExitCode != nil && *t.ExitCode != 0 {
+		statusParts = append(statusParts, fmt.Sprintf("exit %d", *t.ExitCode))
+	}
+	if len(statusParts) > 0 {
+		fmt.Fprintf(b, " (%s)", strings.Join(statusParts, ", "))
+	}
+	b.WriteString("\n\n")
+
+	if t.IsQuestion && len(t.QuestionSummary) > 0 {
+		for _, qa := range t.QuestionSummary {
+			ans := qa.Answer
+			if qa.Skipped {
+				ans = firstNonEmptyStr(ans, "Skipped")
+			}
+			fmt.Fprintf(b, "- **Q:** %s\n  - **A:** %s\n", qa.Prompt, ans)
+		}
+		b.WriteByte('\n')
+	}
+
+	if cmd := strings.TrimSpace(t.Command); cmd != "" {
+		fence := markdownFenceFor(cmd)
+		fmt.Fprintf(b, "%sbash\n%s\n%s\n\n", fence, cmd, fence)
+	}
+
+	for _, d := range t.Diffs {
+		if d.Path != "" {
+			fmt.Fprintf(b, "Diff `%s` (+%d / -%d):\n\n", d.Path, d.Added, d.Deleted)
+		}
+		if unified := strings.TrimRight(d.Unified, "\r\n"); unified != "" {
+			fence := markdownFenceFor(unified)
+			fmt.Fprintf(b, "%sdiff\n%s\n%s\n\n", fence, unified, fence)
+		}
+	}
+
+	if cleanOut := t.cleanOutputText(); cleanOut != "" {
+		if len(cleanOut) > maxExportToolOutputBytes {
+			cleanOut = cleanOut[:maxExportToolOutputBytes] + "\n… [truncated]"
+		}
+		fence := markdownFenceFor(cleanOut)
+		fmt.Fprintf(b, "%s\n%s\n%s\n\n", fence, cleanOut, fence)
+	}
+
+	if len(t.Images) > 0 {
+		writeExportImages(b, t.Images, cwd)
+	}
 }
 
 // CopyAssistantResponse copies the nth most recent assistant response (1-based, default 1)

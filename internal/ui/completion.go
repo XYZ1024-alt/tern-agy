@@ -1,23 +1,30 @@
 package ui
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 const (
 	maxIndexedFiles        = 4000
+	maxAddDirIndexedFiles  = 1500
 	maxFileCompletionItems = 24
 	fileIndexTTL           = 10 * time.Second
 	maxSkillFrontmatterLen = 8192
@@ -103,6 +110,7 @@ var LocalUICommands = []BuiltinCommandSpec{
 	{Name: "clear", Description: "Clear transcript and start a fresh conversation"},
 	{Name: "copy", Hint: "[n]", Description: "Copy the latest assistant response to the clipboard"},
 	{Name: "paste", Description: "Paste clipboard image, workspace file, or text into composer"},
+	{Name: "export", Hint: "[file]", Description: "Export the conversation transcript to a Markdown file"},
 	{Name: "exit", Description: "Close the chat session and return to the shell"},
 }
 
@@ -259,7 +267,7 @@ func (a *App) refreshCompletionLocked(force bool) {
 		a.completion.Items = items
 
 	case strings.HasPrefix(tok, "@") && (len(tok) >= 1 || force):
-		q := strings.ToLower(strings.TrimPrefix(tok, "@"))
+		q := strings.ToLower(stripAtQueryPrefix(tok))
 		var memberItems []CompletionItem
 		if a.swarm.Active && len(a.swarm.Members) > 0 {
 			for _, m := range a.swarm.Members {
@@ -277,7 +285,8 @@ func (a *App) refreshCompletionLocked(force bool) {
 				})
 			}
 		}
-		fileItems := a.files.Match(a.cwd, tok, func() {
+		addDirs := slices.Clone(a.opts.AddDirs)
+		fileItems := a.files.MatchInRoots(a.cwd, addDirs, tok, func() {
 			a.mu.Lock()
 			a.refreshCompletionLocked(false)
 			a.mu.Unlock()
@@ -314,7 +323,7 @@ func (a *App) acceptCompletionLocked() {
 func (a *App) buildCompletionOverlayLocked() tern.Element {
 	queryPrefix := a.completion.Query
 	if a.completion.Kind == "file" {
-		queryPrefix = strings.TrimPrefix(queryPrefix, "@")
+		queryPrefix = stripAtQueryPrefix(queryPrefix)
 	}
 	lowerPrefix := strings.ToLower(queryPrefix)
 
@@ -647,37 +656,70 @@ func firstParagraphSummary(md string) string {
 	return strings.Join(parts, " ")
 }
 
-// WorkspaceFiles caches relative file paths in a workspace directory for fast `@` completion.
+type indexedWorkspaceFile struct {
+	Display string
+	Hint    string
+}
+
+type addDirAlias struct {
+	Alias string
+	Dir   string
+}
+
+// WorkspaceFiles caches relative file paths across the primary workspace and
+// any configured AddDirs for fast `@` completion.
 type WorkspaceFiles struct {
-	mu      sync.Mutex
-	root    string
-	files   []string
-	updated time.Time
-	loading bool
+	mu       sync.Mutex
+	root     string
+	rootsKey string
+	files    []indexedWorkspaceFile
+	updated  time.Time
+	loading  bool
+}
+
+// Invalidate marks the file index stale so the next Match/MatchInRoots rescans.
+func (wf *WorkspaceFiles) Invalidate() {
+	wf.mu.Lock()
+	wf.rootsKey = ""
+	wf.updated = time.Time{}
+	wf.mu.Unlock()
 }
 
 // Match returns workspace files matching `@query`. If the cache is cold or stale,
 // it refreshes asynchronously and triggers onReady once populated.
 func (wf *WorkspaceFiles) Match(cwd, query string, onReady func()) []CompletionItem {
+	return wf.MatchInRoots(cwd, nil, query, onReady)
+}
+
+// MatchInRoots returns matching workspace files across cwd and addDirs.
+func (wf *WorkspaceFiles) MatchInRoots(cwd string, addDirs []string, query string, onReady func()) []CompletionItem {
+	cleanExtras := normalizeUniqueAddDirs(cwd, addDirs)
+	rootsKey := buildWorkspaceRootsKey(cwd, cleanExtras)
+
 	wf.mu.Lock()
-	needScan := (wf.root != cwd || time.Since(wf.updated) > fileIndexTTL) && !wf.loading
+	needScan := (wf.rootsKey != rootsKey || time.Since(wf.updated) > fileIndexTTL) && !wf.loading
 	if needScan {
 		wf.loading = true
-		go wf.scan(cwd, onReady)
+		go wf.scanRoots(cwd, cleanExtras, rootsKey, onReady)
 	}
-	snapshot := wf.files
+	var snapshot []indexedWorkspaceFile
+	if wf.root == cwd {
+		snapshot = wf.files
+	}
 	wf.mu.Unlock()
 
-	q := strings.ToLower(strings.TrimPrefix(query, "@"))
+	q := strings.ToLower(stripAtQueryPrefix(query))
 	q = strings.ReplaceAll(q, "\\", "/")
 
 	var prefixHits, baseHits, subHits []CompletionItem
-	for _, rel := range snapshot {
+	for _, entry := range snapshot {
+		rel := entry.Display
 		lower := strings.ToLower(rel)
 		base := strings.ToLower(filepath.Base(rel))
 		item := CompletionItem{
 			Label:       rel,
-			Replacement: "@" + rel + " ",
+			Hint:        entry.Hint,
+			Replacement: formatAtMentionToken(rel) + " ",
 		}
 		switch {
 		case q == "":
@@ -700,31 +742,26 @@ func (wf *WorkspaceFiles) Match(cwd, query string, onReady func()) []CompletionI
 	return out
 }
 
-func (wf *WorkspaceFiles) scan(cwd string, onReady func()) {
-	var collected []string
-	_ = filepath.WalkDir(cwd, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+func (wf *WorkspaceFiles) scanRoots(cwd string, addDirs []string, rootsKey string, onReady func()) {
+	primary := scanDirFiles(cwd, maxIndexedFiles)
+	collected := make([]indexedWorkspaceFile, 0, len(primary))
+	for _, rel := range primary {
+		collected = append(collected, indexedWorkspaceFile{Display: rel})
+	}
+
+	for _, extra := range buildAddDirAliases(cwd, addDirs) {
+		extraFiles := scanDirFiles(extra.Dir, maxAddDirIndexedFiles)
+		for _, rel := range extraFiles {
+			collected = append(collected, indexedWorkspaceFile{
+				Display: extra.Alias + "/" + rel,
+				Hint:    "add-dir",
+			})
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if path != cwd && (ignoredDirs[name] || strings.HasPrefix(name, ".git")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if len(collected) >= maxIndexedFiles {
-			return fs.SkipAll
-		}
-		if rel, relErr := filepath.Rel(cwd, path); relErr == nil {
-			collected = append(collected, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	sort.Strings(collected)
+	}
 
 	wf.mu.Lock()
 	wf.root = cwd
+	wf.rootsKey = rootsKey
 	wf.files = collected
 	wf.updated = time.Now()
 	wf.loading = false
@@ -735,39 +772,350 @@ func (wf *WorkspaceFiles) scan(cwd string, onReady func()) {
 	}
 }
 
-// ResolveAtMentions inspects prompt text for `@relative/path` tokens that exist
-// strictly inside cwd (after resolving symlinks) and returns their canonical
-// paths so small text files or images can be attached safely without allowing
-// `../` or symlink escapes outside the workspace.
-func ResolveAtMentions(cwd, text string) []string {
-	canonRoot, err := filepath.EvalSymlinks(filepath.Clean(cwd))
+func scanDirFiles(root string, limit int) []string {
+	if strings.TrimSpace(root) == "" || limit <= 0 {
+		return nil
+	}
+	if files, ok := scanGitFiles(root, limit); ok {
+		return files
+	}
+	return scanWalkDirFiles(root, limit)
+}
+
+func scanGitFiles(root string, limit int) ([]string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := pathutil.RunHiddenOutput(
+		ctx,
+		"",
+		"git",
+		"--no-optional-locks",
+		"-C", root,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.quotepath=false",
+		"ls-files",
+		"--cached",
+		"--others",
+		"--exclude-standard",
+		"-z",
+	)
 	if err != nil {
-		canonRoot = filepath.Clean(cwd)
+		return nil, false
+	}
+
+	var collected []string
+	seen := make(map[string]bool)
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		rel := filepath.ToSlash(strings.TrimSpace(string(raw)))
+		if rel == "" || strings.HasPrefix(rel, "../") || rel == ".." || filepath.IsAbs(rel) {
+			continue
+		}
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		collected = append(collected, rel)
+		if len(collected) >= limit {
+			break
+		}
+	}
+	sort.Strings(collected)
+	return collected, true
+}
+
+func scanWalkDirFiles(root string, limit int) []string {
+	var collected []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (ignoredDirs[name] || strings.HasPrefix(name, ".git")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if len(collected) >= limit {
+			return fs.SkipAll
+		}
+		if rel, relErr := filepath.Rel(root, path); relErr == nil {
+			collected = append(collected, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	sort.Strings(collected)
+	return collected
+}
+
+func normalizeUniqueAddDirs(cwd string, addDirs []string) []string {
+	if len(addDirs) == 0 {
+		return nil
 	}
 	var out []string
+	for _, raw := range addDirs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if cwd != "" && pathutil.SameDir(cwd, clean) {
+			continue
+		}
+		if slices.ContainsFunc(out, func(existing string) bool {
+			return pathutil.SameDir(existing, clean)
+		}) {
+			continue
+		}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func buildWorkspaceRootsKey(cwd string, addDirs []string) string {
+	if len(addDirs) == 0 {
+		return filepath.Clean(cwd)
+	}
+	parts := make([]string, 0, 1+len(addDirs))
+	parts = append(parts, filepath.Clean(cwd))
+	parts = append(parts, addDirs...)
+	return strings.Join(parts, "\x00")
+}
+
+func buildAddDirAliases(cwd string, addDirs []string) []addDirAlias {
+	unique := normalizeUniqueAddDirs(cwd, addDirs)
+	if len(unique) == 0 {
+		return nil
+	}
+	baseCounts := make(map[string]int, len(unique))
+	for _, dir := range unique {
+		base := cleanDirBaseName(dir)
+		baseCounts[strings.ToLower(base)]++
+	}
+	used := make(map[string]int, len(unique))
+	out := make([]addDirAlias, 0, len(unique))
+	for i, dir := range unique {
+		base := cleanDirBaseName(dir)
+		if base == "" {
+			base = fmt.Sprintf("dir-%d", i+1)
+		}
+		alias := base
+		if baseCounts[strings.ToLower(base)] > 1 {
+			parent := cleanDirBaseName(filepath.Dir(dir))
+			if parent != "" && !strings.EqualFold(parent, base) {
+				alias = parent + "/" + base
+			}
+		}
+		key := strings.ToLower(alias)
+		used[key]++
+		if used[key] > 1 {
+			alias = fmt.Sprintf("%s#%d", alias, used[key])
+		}
+		out = append(out, addDirAlias{Alias: alias, Dir: dir})
+	}
+	return out
+}
+
+func cleanDirBaseName(dir string) string {
+	base := filepath.Base(filepath.Clean(dir))
+	if base == "" || base == "." || base == string(filepath.Separator) || base == "/" {
+		return ""
+	}
+	return filepath.ToSlash(base)
+}
+
+func stripAtQueryPrefix(raw string) string {
+	s := strings.TrimPrefix(raw, "@")
+	if len(s) > 0 && (s[0] == '"' || s[0] == '\'') {
+		quote := s[0]
+		s = s[1:]
+		if len(s) > 0 && s[len(s)-1] == quote {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
+}
+
+func formatAtMentionToken(rel string) string {
+	if strings.ContainsAny(rel, " \t") {
+		if strings.ContainsRune(rel, '"') && !strings.ContainsRune(rel, '\'') {
+			return "@'" + rel + "'"
+		}
+		return `@"` + rel + `"`
+	}
+	return "@" + rel
+}
+
+// ResolveAtMentions inspects prompt text for `@relative/path` (or quoted
+// `@"path with spaces"`) tokens that exist strictly inside cwd (after resolving
+// symlinks) and returns their canonical paths without allowing `../`, absolute,
+// or symlink escapes outside the workspace.
+func ResolveAtMentions(cwd, text string) []string {
+	return ResolveAtMentionsInRoots(cwd, nil, text)
+}
+
+// ResolveAtMentionsInRoots resolves `@path`, `@"path with spaces"`, and
+// `@'path with spaces'` tokens against cwd and any configured addDirs while
+// strictly blocking traversal, absolute paths, and symlink escapes outside
+// their respective root directories.
+func ResolveAtMentionsInRoots(cwd string, addDirs []string, text string) []string {
+	canonCwd := canonicalizeRootDir(cwd)
+
+	type resolvedRoot struct {
+		alias     string
+		canonRoot string
+	}
+	aliases := buildAddDirAliases(cwd, addDirs)
+	extraRoots := make([]resolvedRoot, 0, len(aliases))
+	for _, a := range aliases {
+		extraRoots = append(extraRoots, resolvedRoot{
+			alias:     a.Alias,
+			canonRoot: canonicalizeRootDir(a.Dir),
+		})
+	}
+
+	var out []string
 	seen := make(map[string]bool)
-	for _, word := range strings.Fields(text) {
-		if !strings.HasPrefix(word, "@") || len(word) < 2 {
-			continue
+	record := func(resolved string) {
+		key := resolved
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
 		}
-		rel := strings.TrimRight(word[1:], ",.;:!?)'\"")
-		if rel == "" || filepath.IsAbs(rel) {
-			continue
-		}
-		cand := filepath.Join(canonRoot, filepath.FromSlash(rel))
-		resolved, err := filepath.EvalSymlinks(cand)
-		if err != nil {
-			continue
-		}
-		resolved = filepath.Clean(resolved)
-		if !isPathWithinRoot(resolved, canonRoot) {
-			continue
-		}
-		st, err := os.Stat(resolved)
-		if err == nil && !st.IsDir() && !seen[resolved] {
-			seen[resolved] = true
+		if !seen[key] {
+			seen[key] = true
 			out = append(out, resolved)
 		}
+	}
+
+	for _, rel := range extractAtMentionCandidates(text) {
+		if rel == "" || isAbsoluteOrDrivePath(rel) {
+			continue
+		}
+		if resolved, ok := tryResolveFileInRoot(canonCwd, rel); ok {
+			record(resolved)
+			continue
+		}
+
+		slashRel := filepath.ToSlash(rel)
+		matched := false
+		for _, er := range extraRoots {
+			if subRel, ok := trimAliasPrefix(slashRel, er.alias); ok {
+				if resolved, ok := tryResolveFileInRoot(er.canonRoot, subRel); ok {
+					record(resolved)
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			continue
+		}
+		for _, er := range extraRoots {
+			if resolved, ok := tryResolveFileInRoot(er.canonRoot, rel); ok {
+				record(resolved)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func canonicalizeRootDir(dir string) string {
+	cleaned := filepath.Clean(dir)
+	if canon, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(canon)
+	}
+	return cleaned
+}
+
+func isAbsoluteOrDrivePath(rel string) bool {
+	if filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
+		return true
+	}
+	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
+		return true
+	}
+	return len(rel) >= 2 && ((rel[0] >= 'a' && rel[0] <= 'z') || (rel[0] >= 'A' && rel[0] <= 'Z')) && rel[1] == ':'
+}
+
+func trimAliasPrefix(slashRel, alias string) (string, bool) {
+	prefix := alias + "/"
+	if len(slashRel) <= len(prefix) {
+		return "", false
+	}
+	if strings.HasPrefix(slashRel, prefix) {
+		return slashRel[len(prefix):], true
+	}
+	if runtime.GOOS == "windows" && strings.EqualFold(slashRel[:len(prefix)], prefix) {
+		return slashRel[len(prefix):], true
+	}
+	return "", false
+}
+
+func tryResolveFileInRoot(canonRoot, rel string) (string, bool) {
+	if canonRoot == "" || rel == "" || isAbsoluteOrDrivePath(rel) {
+		return "", false
+	}
+	cand := filepath.Join(canonRoot, filepath.FromSlash(rel))
+	resolved, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return "", false
+	}
+	resolved = filepath.Clean(resolved)
+	if !isPathWithinRoot(resolved, canonRoot) {
+		return "", false
+	}
+	st, err := os.Stat(resolved)
+	if err != nil || st.IsDir() {
+		return "", false
+	}
+	return resolved, true
+}
+
+func extractAtMentionCandidates(text string) []string {
+	runes := []rune(text)
+	n := len(runes)
+	var out []string
+	for i := 0; i < n; i++ {
+		if runes[i] != '@' {
+			continue
+		}
+		if i > 0 && !unicode.IsSpace(runes[i-1]) {
+			continue
+		}
+		if i+1 >= n {
+			continue
+		}
+		if runes[i+1] == '"' || runes[i+1] == '\'' {
+			quote := runes[i+1]
+			closeIdx := -1
+			for j := i + 2; j < n && runes[j] != '\n' && runes[j] != '\r'; j++ {
+				if runes[j] == quote {
+					closeIdx = j
+					break
+				}
+			}
+			if closeIdx > i+2 {
+				cand := string(runes[i+2 : closeIdx])
+				if cand != "" {
+					out = append(out, cand)
+				}
+				i = closeIdx
+				continue
+			}
+		}
+		end := i + 1
+		for end < n && !unicode.IsSpace(runes[end]) {
+			end++
+		}
+		rel := strings.TrimRight(string(runes[i+1:end]), ",.;:!?)'\"")
+		if rel != "" {
+			out = append(out, rel)
+		}
+		i = end - 1
 	}
 	return out
 }

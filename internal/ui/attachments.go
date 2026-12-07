@@ -4,20 +4,38 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	_ "image/png"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
+	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
+)
+
+const (
+	defaultClipMaxAge      = 24 * time.Hour
+	defaultClipMaxFiles    = 200
+	clipCleanupMinInterval = time.Hour
+	minCompressedImageDim  = 64
+)
+
+var (
+	clipFileSeq         atomic.Uint64
+	lastClipCleanupNano atomic.Int64
 )
 
 // ClipboardPayload represents the structured contents extracted from the OS clipboard.
@@ -166,16 +184,35 @@ func (a *App) applyBlobIDLocked(filePath, blobID string) {
 			}
 		}
 	}
+	viewDirty := false
 	for _, t := range a.turns {
-		if t.User == nil {
-			continue
-		}
-		for ii := range t.User.Images {
-			if t.User.Images[ii].Path == filePath {
-				t.User.Images[ii].BlobID = blobID
-				a.bumpViewCacheLocked()
+		if t.User != nil {
+			for ii := range t.User.Images {
+				if t.User.Images[ii].Path == filePath {
+					t.User.Images[ii].BlobID = blobID
+					viewDirty = true
+				}
 			}
 		}
+		for _, it := range t.Items {
+			for ii := range it.Images {
+				if it.Images[ii].Path == filePath {
+					it.Images[ii].BlobID = blobID
+					viewDirty = true
+				}
+			}
+			if it.Tool != nil {
+				for ii := range it.Tool.Images {
+					if it.Tool.Images[ii].Path == filePath {
+						it.Tool.Images[ii].BlobID = blobID
+						viewDirty = true
+					}
+				}
+			}
+		}
+	}
+	if viewDirty {
+		a.bumpViewCacheLocked()
 	}
 }
 
@@ -183,18 +220,22 @@ func (a *App) applyBlobIDLocked(filePath, blobID string) {
 func (a *App) syncAllImageBlobs() {
 	a.mu.Lock()
 	var pending []ImageAttachment
-	for _, img := range a.pendingImages {
-		if img.BlobID == "" && img.Path != "" {
-			pending = append(pending, img)
-		}
-	}
-	for _, t := range a.turns {
-		if t.User == nil {
-			continue
-		}
-		for _, img := range t.User.Images {
+	collectMissing := func(imgs []ImageAttachment) {
+		for _, img := range imgs {
 			if img.BlobID == "" && img.Path != "" {
 				pending = append(pending, img)
+			}
+		}
+	}
+	collectMissing(a.pendingImages)
+	for _, t := range a.turns {
+		if t.User != nil {
+			collectMissing(t.User.Images)
+		}
+		for _, it := range t.Items {
+			collectMissing(it.Images)
+			if it.Tool != nil {
+				collectMissing(it.Tool.Images)
 			}
 		}
 	}
@@ -266,16 +307,21 @@ func (a *App) HandleClipboardPaste(preferImage bool) {
 
 	// 3. Bitmap / screenshot PNG bytes.
 	if len(payload.ImagePNG) > 0 {
-		if len(payload.ImagePNG) > maxImageAttachBytes {
-			a.pushToast("warning", "Clipboard image exceeds 5 MB limit")
+		imgData, mime, w, h, compressed, compErr := compressImageToLimit(payload.ImagePNG, "image/png", maxImageAttachBytes)
+		if compErr != nil {
+			a.pushToast("warning", "Clipboard image exceeds 5 MB limit and could not be compressed")
 			return
 		}
-		outPath, _, saveErr := stageClipboardFile("clipboard", ".png", payload.ImagePNG)
+		ext := extForImageMime(mime)
+		outPath, _, saveErr := stageClipboardFile("clipboard", ext, imgData)
 		if saveErr != nil {
 			a.pushToast("error", "Cannot save clipboard image: "+saveErr.Error())
 			return
 		}
-		a.attachImageBytes(outPath, "", "image/png", payload.ImagePNG)
+		a.attachImageBytes(outPath, "", mime, imgData)
+		if compressed {
+			a.pushToast("info", fmt.Sprintf("Compressed clipboard image to %d×%d (%s)", w, h, formatByteSize(len(imgData))))
+		}
 		return
 	}
 
@@ -310,6 +356,7 @@ func (a *App) applyPastedFiles(paths []string, imagesOnly bool) {
 	var textTokens []string
 	var attached int
 	var oversized int
+	var compressedNotes []string
 
 	a.mu.Lock()
 	cwd := a.cwd
@@ -325,18 +372,27 @@ func (a *App) applyPastedFiles(paths []string, imagesOnly bool) {
 			if err != nil || len(data) == 0 {
 				continue
 			}
-			if len(data) > maxImageAttachBytes {
+			origExt := strings.ToLower(filepath.Ext(clean))
+			origMime := imageMimeTypeForExt(origExt)
+			imgData, mime, w, h, compressed, compErr := compressImageToLimit(data, origMime, maxImageAttachBytes)
+			if compErr != nil {
 				oversized++
 				continue
 			}
-			ext := strings.ToLower(filepath.Ext(clean))
+			ext := origExt
+			if compressed {
+				ext = extForImageMime(mime)
+			}
 			stem := strings.TrimSuffix(filepath.Base(clean), filepath.Ext(clean))
-			stagedPath, _, err := stageClipboardFile(stem, ext, data)
+			stagedPath, _, err := stageClipboardFile(stem, ext, imgData)
 			if err != nil {
 				continue
 			}
-			a.attachImageBytes(stagedPath, filepath.Base(clean), imageMimeTypeForExt(ext), data)
+			a.attachImageBytes(stagedPath, filepath.Base(clean), mime, imgData)
 			attached++
+			if compressed {
+				compressedNotes = append(compressedNotes, fmt.Sprintf("%s → %d×%d (%s)", filepath.Base(clean), w, h, formatByteSize(len(imgData))))
+			}
 			continue
 		}
 		if !imagesOnly {
@@ -357,8 +413,14 @@ func (a *App) applyPastedFiles(paths []string, imagesOnly bool) {
 		a.requestRedraw()
 	}
 
+	if len(compressedNotes) == 1 {
+		a.pushToast("info", "Compressed "+compressedNotes[0])
+	} else if len(compressedNotes) > 1 {
+		a.pushToast("info", fmt.Sprintf("Compressed %d images to fit 5 MB limit", len(compressedNotes)))
+	}
+
 	if oversized > 0 {
-		a.pushToast("warning", "Copied image exceeds 5 MB limit")
+		a.pushToast("warning", "Copied image exceeds 5 MB limit and could not be compressed")
 	} else if imagesOnly && attached == 0 {
 		a.pushToast("info", "No supported image file found in clipboard")
 	}
@@ -368,9 +430,7 @@ func formatPastedFileToken(cwd, targetPath string) string {
 	if cwd != "" {
 		if rel, err := filepath.Rel(cwd, targetPath); err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
 			slashRel := filepath.ToSlash(rel)
-			if !strings.ContainsAny(slashRel, " \t") {
-				return "@" + slashRel
-			}
+			return formatAtMentionToken(slashRel)
 		}
 	}
 	if strings.ContainsAny(targetPath, " \t") {
@@ -379,8 +439,79 @@ func formatPastedFileToken(cwd, targetPath string) string {
 	return targetPath
 }
 
+func clipTempDir() string {
+	return filepath.Join(os.TempDir(), "tern-agy-clips")
+}
+
+// CleanupExpiredClipFiles removes staged clipboard images under
+// `os.TempDir()/tern-agy-clips` that are older than maxAge or exceed the
+// maxFiles newest entries.
+func CleanupExpiredClipFiles(maxAge time.Duration, maxFiles int) int {
+	return cleanupExpiredClipFilesInDir(clipTempDir(), time.Now(), maxAge, maxFiles)
+}
+
+func cleanupExpiredClipFilesInDir(dir string, now time.Time, maxAge time.Duration, maxFiles int) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	type clipFileInfo struct {
+		name    string
+		path    string
+		modTime time.Time
+	}
+	var kept []clipFileInfo
+	removed := 0
+	for _, ent := range entries {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || info.IsDir() {
+			continue
+		}
+		fullPath := filepath.Join(dir, ent.Name())
+		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
+			if os.Remove(fullPath) == nil {
+				removed++
+			}
+			continue
+		}
+		kept = append(kept, clipFileInfo{
+			name:    ent.Name(),
+			path:    fullPath,
+			modTime: info.ModTime(),
+		})
+	}
+	if maxFiles >= 0 && len(kept) > maxFiles {
+		sort.Slice(kept, func(i, j int) bool {
+			if !kept[i].modTime.Equal(kept[j].modTime) {
+				return kept[i].modTime.After(kept[j].modTime)
+			}
+			return kept[i].name > kept[j].name
+		})
+		for _, victim := range kept[maxFiles:] {
+			if os.Remove(victim.path) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+func maybeTriggerClipCleanupAsync() {
+	nowNano := time.Now().UnixNano()
+	prev := lastClipCleanupNano.Load()
+	if prev != 0 && nowNano-prev < clipCleanupMinInterval.Nanoseconds() {
+		return
+	}
+	if lastClipCleanupNano.CompareAndSwap(prev, nowNano) {
+		go CleanupExpiredClipFiles(defaultClipMaxAge, defaultClipMaxFiles)
+	}
+}
+
 func stageClipboardFile(stem, ext string, data []byte) (outPath, fileName string, err error) {
-	tmpDir := filepath.Join(os.TempDir(), "tern-agy-clips")
+	tmpDir := clipTempDir()
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return "", "", err
 	}
@@ -391,12 +522,173 @@ func stageClipboardFile(stem, ext string, data []byte) (outPath, fileName string
 	if ext == "" {
 		ext = ".png"
 	}
-	fileName = fmt.Sprintf("%s-%s%s", safeStem, time.Now().Format("150405.000"), ext)
+	seq := clipFileSeq.Add(1)
+	fileName = fmt.Sprintf("%s-%s-%d%s", safeStem, time.Now().Format("150405.000"), seq, ext)
 	outPath = filepath.Join(tmpDir, fileName)
 	if err := os.WriteFile(outPath, data, 0o600); err != nil {
 		return "", "", err
 	}
+	maybeTriggerClipCleanupAsync()
 	return outPath, fileName, nil
+}
+
+// compressImageToLimit ensures an image fits within maxBytes by progressively
+// stepping down JPEG quality and proportionally downscaling when needed.
+func compressImageToLimit(data []byte, origMime string, maxBytes int) (out []byte, mime string, width, height int, compressed bool, err error) {
+	if len(data) == 0 {
+		return nil, "", 0, 0, false, errors.New("empty image payload")
+	}
+	if origMime == "" {
+		origMime = "image/png"
+	}
+	if len(data) <= maxBytes {
+		w, h := sniffImageDimensions(data)
+		return data, origMime, w, h, false, nil
+	}
+
+	src, _, decErr := image.Decode(bytes.NewReader(data))
+	if decErr != nil {
+		return nil, "", 0, 0, false, fmt.Errorf("decode image: %w", decErr)
+	}
+	cur := flattenImageOpaque(src)
+
+	encodeJPEG := func(img image.Image, quality int) ([]byte, error) {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+
+	b := cur.Bounds()
+	for idx, q := range []int{85, 75, 65, 55} {
+		encoded, encErr := encodeJPEG(cur, q)
+		if encErr == nil && len(encoded) <= maxBytes {
+			return encoded, "image/jpeg", b.Dx(), b.Dy(), true, nil
+		}
+		// If high-quality full-res JPEG is still >2x over budget, jump straight to downscaling.
+		if idx == 0 && encErr == nil && len(encoded) > maxBytes*2 {
+			break
+		}
+	}
+
+	for range 6 {
+		curBounds := cur.Bounds()
+		curW, curH := curBounds.Dx(), curBounds.Dy()
+		if curW <= minCompressedImageDim && curH <= minCompressedImageDim {
+			break
+		}
+		nextW := max(minCompressedImageDim, (curW*3)/4)
+		nextH := max(minCompressedImageDim, (curH*3)/4)
+		if nextW == curW && nextH == curH {
+			break
+		}
+		cur = downscaleImageBilinear(cur, nextW, nextH)
+		for _, q := range []int{75, 60, 45} {
+			encoded, encErr := encodeJPEG(cur, q)
+			if encErr == nil && len(encoded) <= maxBytes {
+				return encoded, "image/jpeg", nextW, nextH, true, nil
+			}
+		}
+	}
+
+	return nil, "", 0, 0, false, errors.New("image remains above size limit after compression")
+}
+
+func flattenImageOpaque(src image.Image) image.Image {
+	type opaquer interface {
+		Opaque() bool
+	}
+	if op, ok := src.(opaquer); ok && op.Opaque() {
+		return src
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Over)
+	return dst
+}
+
+func downscaleImageBilinear(src image.Image, newW, newH int) *image.RGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	if srcW <= 0 || srcH <= 0 || newW <= 0 || newH <= 0 {
+		return dst
+	}
+
+	scaleX := float64(srcW) / float64(newW)
+	scaleY := float64(srcH) / float64(newH)
+
+	// Fast path for *image.RGBA sources.
+	rgbaSrc, isRGBA := src.(*image.RGBA)
+	for y := range newH {
+		sy := (float64(y)+0.5)*scaleY - 0.5
+		if sy < 0 {
+			sy = 0
+		}
+		y0 := int(sy)
+		y1 := min(y0+1, srcH-1)
+		fy := sy - float64(y0)
+		iy0 := sb.Min.Y + y0
+		iy1 := sb.Min.Y + y1
+
+		for x := range newW {
+			sx := (float64(x)+0.5)*scaleX - 0.5
+			if sx < 0 {
+				sx = 0
+			}
+			x0 := int(sx)
+			x1 := min(x0+1, srcW-1)
+			fx := sx - float64(x0)
+			ix0 := sb.Min.X + x0
+			ix1 := sb.Min.X + x1
+
+			var r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11 float64
+			if isRGBA {
+				o00 := rgbaSrc.PixOffset(ix0, iy0)
+				o10 := rgbaSrc.PixOffset(ix1, iy0)
+				o01 := rgbaSrc.PixOffset(ix0, iy1)
+				o11 := rgbaSrc.PixOffset(ix1, iy1)
+				r00, g00, b00 = float64(rgbaSrc.Pix[o00]), float64(rgbaSrc.Pix[o00+1]), float64(rgbaSrc.Pix[o00+2])
+				r10, g10, b10 = float64(rgbaSrc.Pix[o10]), float64(rgbaSrc.Pix[o10+1]), float64(rgbaSrc.Pix[o10+2])
+				r01, g01, b01 = float64(rgbaSrc.Pix[o01]), float64(rgbaSrc.Pix[o01+1]), float64(rgbaSrc.Pix[o01+2])
+				r11, g11, b11 = float64(rgbaSrc.Pix[o11]), float64(rgbaSrc.Pix[o11+1]), float64(rgbaSrc.Pix[o11+2])
+			} else {
+				c00 := color.RGBAModel.Convert(src.At(ix0, iy0)).(color.RGBA)
+				c10 := color.RGBAModel.Convert(src.At(ix1, iy0)).(color.RGBA)
+				c01 := color.RGBAModel.Convert(src.At(ix0, iy1)).(color.RGBA)
+				c11 := color.RGBAModel.Convert(src.At(ix1, iy1)).(color.RGBA)
+				r00, g00, b00 = float64(c00.R), float64(c00.G), float64(c00.B)
+				r10, g10, b10 = float64(c10.R), float64(c10.G), float64(c10.B)
+				r01, g01, b01 = float64(c01.R), float64(c01.G), float64(c01.B)
+				r11, g11, b11 = float64(c11.R), float64(c11.G), float64(c11.B)
+			}
+
+			w00 := (1 - fx) * (1 - fy)
+			w10 := fx * (1 - fy)
+			w01 := (1 - fx) * fy
+			w11 := fx * fy
+
+			off := dst.PixOffset(x, y)
+			dst.Pix[off] = uint8(r00*w00 + r10*w10 + r01*w01 + r11*w11 + 0.5)
+			dst.Pix[off+1] = uint8(g00*w00 + g10*w10 + g01*w01 + g11*w11 + 0.5)
+			dst.Pix[off+2] = uint8(b00*w00 + b10*w10 + b01*w01 + b11*w11 + 0.5)
+			dst.Pix[off+3] = 0xFF
+		}
+	}
+	return dst
+}
+
+func formatByteSize(n int) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.2f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }
 
 func sanitizeClipStem(s string) string {
@@ -511,27 +803,31 @@ func (a *App) applyAnnotatedImage(attID string, rawVal any) {
 		return
 	}
 	decoded, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil || len(decoded) == 0 || len(decoded) > maxImageAttachBytes {
+	if err != nil || len(decoded) == 0 {
 		return
 	}
 	mime, _ := m["mime"].(string)
 	if mime == "" {
 		mime = "image/png"
 	}
-	ext := extForImageMime(mime)
-	stagedPath, _, err := stageClipboardFile("annotated", ext, decoded)
+	imgData, finalMime, w, h, _, compErr := compressImageToLimit(decoded, mime, maxImageAttachBytes)
+	if compErr != nil {
+		a.pushToast("warning", "Annotated image exceeds 5 MB limit and could not be compressed")
+		return
+	}
+	ext := extForImageMime(finalMime)
+	stagedPath, _, err := stageClipboardFile("annotated", ext, imgData)
 	if err != nil {
 		return
 	}
-	w, h := sniffImageDimensions(decoded)
 
 	a.mu.Lock()
 	replaced := false
 	for i := range a.pendingImages {
 		if a.pendingImages[i].ID == attID {
 			a.pendingImages[i].Path = stagedPath
-			a.pendingImages[i].MimeType = mime
-			a.pendingImages[i].Size = int64(len(decoded))
+			a.pendingImages[i].MimeType = finalMime
+			a.pendingImages[i].Size = int64(len(imgData))
 			a.pendingImages[i].BlobID = ""
 			if w > 0 && h > 0 {
 				a.pendingImages[i].Width = w
@@ -544,12 +840,16 @@ func (a *App) applyAnnotatedImage(attID string, rawVal any) {
 	a.mu.Unlock()
 	if replaced {
 		a.requestRedraw()
-		a.ensureImageBlobAsync(stagedPath, mime, decoded)
+		a.ensureImageBlobAsync(stagedPath, finalMime, imgData)
 	}
 }
 
 func buildPromptBlocks(cwd, text string, extraImages []ImageAttachment) []acp.PromptBlock {
-	var blocks []acp.PromptBlock
+	blocks, _ := buildPromptBlocksWithRoots(cwd, nil, text, extraImages)
+	return blocks
+}
+
+func buildPromptBlocksWithRoots(cwd string, addDirs []string, text string, extraImages []ImageAttachment) (blocks []acp.PromptBlock, skippedLarge []string) {
 	for _, att := range extraImages {
 		if data, err := os.ReadFile(att.Path); err == nil && len(data) <= maxImageAttachBytes {
 			mime := firstNonEmptyStr(att.MimeType, imageMimeTypeForExt(filepath.Ext(att.Path)), "image/png")
@@ -560,18 +860,25 @@ func buildPromptBlocks(cwd, text string, extraImages []ImageAttachment) []acp.Pr
 			})
 		}
 	}
-	for _, abs := range ResolveAtMentions(cwd, text) {
+	for _, abs := range ResolveAtMentionsInRoots(cwd, addDirs, text) {
 		if mime := imageMimeTypeForExt(filepath.Ext(abs)); mime != "" {
-			if data, err := os.ReadFile(abs); err == nil && len(data) <= maxImageAttachBytes {
-				blocks = append(blocks, acp.PromptBlock{
-					Type:     "image",
-					Data:     base64.StdEncoding.EncodeToString(data),
-					MimeType: mime,
-				})
+			if data, err := os.ReadFile(abs); err == nil && len(data) > 0 {
+				imgData, finalMime, _, _, _, compErr := compressImageToLimit(data, mime, maxImageAttachBytes)
+				if compErr == nil {
+					blocks = append(blocks, acp.PromptBlock{
+						Type:     "image",
+						Data:     base64.StdEncoding.EncodeToString(imgData),
+						MimeType: finalMime,
+					})
+				}
 			}
 			continue
 		}
-		if st, err := os.Stat(abs); err == nil && st.Size() <= maxEmbeddedFileBytes {
+		if st, err := os.Stat(abs); err == nil {
+			if st.Size() > maxEmbeddedFileBytes {
+				skippedLarge = append(skippedLarge, pathutil.DisplayPath(abs, cwd))
+				continue
+			}
 			if data, err := os.ReadFile(abs); err == nil {
 				blocks = append(blocks, acp.PromptBlock{
 					Type: "resource",
@@ -586,5 +893,5 @@ func buildPromptBlocks(cwd, text string, extraImages []ImageAttachment) []acp.Pr
 	if strings.TrimSpace(text) != "" || len(blocks) == 0 {
 		blocks = append(blocks, acp.TextBlock(text))
 	}
-	return blocks
+	return blocks, skippedLarge
 }

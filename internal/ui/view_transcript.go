@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,8 @@ import (
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
+
+const maxBangSendToAIBytes = 32 * 1024
 
 // BuildViewLocked constructs the complete 3-region TSP `tern.View` (`Main`,
 // `Dock`, `Layer`). Caller must hold `a.mu`.
@@ -212,7 +215,7 @@ func (a *App) isExplorationStepLocked(it *TurnItem) bool {
 		return false
 	}
 	t := it.Tool
-	if t.IsQuestion || t.IsSubagent || len(t.Diffs) > 0 {
+	if t.IsQuestion || t.IsSubagent || len(t.Diffs) > 0 || len(t.Images) > 0 {
 		return false
 	}
 	if _, isFrontPerm := a.effectiveToolRunStateLocked(t); isFrontPerm {
@@ -609,9 +612,134 @@ func conciseModeSummary(mode string) string {
 	}
 }
 
+func (a *App) buildImageStripLocked(key, rowRole, imgRole string, imgs []ImageAttachment) tern.Element {
+	if len(imgs) == 0 {
+		return nil
+	}
+	imgNodes := make([]tern.Element, 0, len(imgs))
+	for i, img := range imgs {
+		blobID := img.BlobID
+		if blobID == "" && a.blobCache != nil {
+			blobID = a.blobCache[img.Path]
+		}
+		alt := img.Name
+		if alt == "" {
+			alt = fmt.Sprintf("Image #%d", i+1)
+		}
+		tip := alt + " · click to zoom"
+		if img.Width > 0 && img.Height > 0 {
+			tip = fmt.Sprintf("%s (%d×%d) · click to zoom", alt, img.Width, img.Height)
+		}
+		imgNodes = append(imgNodes, ui.Image{
+			Common: ui.Common{
+				Key:   firstNonEmptyStr(img.ID, fmt.Sprintf("img_%d", i)),
+				Role:  imgRole,
+				Title: tip,
+			},
+			Blob: blobID,
+			Alt:  alt,
+			Path: img.Path,
+			W:    float64(img.Width),
+			H:    float64(img.Height),
+		})
+	}
+	return ui.Row{
+		Common:   ui.Common{Key: key, Role: rowRole},
+		Gap:      ui.GapSM,
+		Align:    ui.AlignStart,
+		Wrap:     true,
+		Children: imgNodes,
+	}
+}
+
+func (a *App) loadMessageIntoComposer(text string, imgs []ImageAttachment) {
+	var validImgs []ImageAttachment
+	for _, img := range imgs {
+		if img.Path == "" {
+			continue
+		}
+		st, err := os.Stat(img.Path)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		validImgs = append(validImgs, img)
+	}
+
+	var missingBlobs []ImageAttachment
+	a.mu.Lock()
+	a.composer.Set(text)
+	restored := make([]ImageAttachment, 0, len(validImgs))
+	for _, img := range validImgs {
+		a.seqCounter++
+		img.ID = fmt.Sprintf("att_%d", a.seqCounter)
+		if img.BlobID == "" && a.blobCache != nil {
+			img.BlobID = a.blobCache[img.Path]
+		}
+		if img.BlobID == "" {
+			missingBlobs = append(missingBlobs, img)
+		}
+		restored = append(restored, img)
+	}
+	a.pendingImages = restored
+	a.completion.Close()
+	a.showShortcuts = false
+	a.forceFocus = true
+	a.enqueueToastLocked(ui.ToneInfo, "Loaded message into composer")
+	a.mu.Unlock()
+
+	a.requestRedraw()
+	a.focusComposer()
+	for _, img := range missingBlobs {
+		a.ensureImageBlobAsync(img.Path, img.MimeType, nil)
+	}
+}
+
+func (a *App) prefillBangOutputToComposer(cmd, output string, exitCode *int) {
+	block := formatBangOutputForAI(cmd, output, exitCode)
+	a.mu.Lock()
+	if a.composer.Empty() {
+		a.composer.Set(block)
+	} else {
+		a.composer.Insert("\n\n" + block)
+	}
+	a.completion.Close()
+	a.showShortcuts = false
+	a.forceFocus = true
+	a.enqueueToastLocked(ui.ToneInfo, "Command output loaded into composer — add your question and press Enter")
+	a.mu.Unlock()
+	a.requestRedraw()
+	a.focusComposer()
+}
+
+func formatBangOutputForAI(cmd, output string, exitCode *int) string {
+	cleanCmd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cmd), "!"))
+	cleanOut := strings.TrimRight(output, "\r\n")
+	if len(cleanOut) > maxBangSendToAIBytes {
+		cleanOut = cleanOut[:maxBangSendToAIBytes] + "\n… [truncated]"
+	}
+	if cleanOut == "" {
+		if exitCode != nil && *exitCode != 0 {
+			cleanOut = fmt.Sprintf("(no output; exit code %d)", *exitCode)
+		} else {
+			cleanOut = "(no output)"
+		}
+	}
+	fence := markdownFenceFor(cleanOut)
+	return fmt.Sprintf("Output of `!%s`:\n%s\n%s\n%s\n\n", cleanCmd, fence, cleanOut, fence)
+}
+
+func markdownFenceFor(body string) string {
+	fence := "```"
+	for strings.Contains(body, fence) {
+		fence += "`"
+	}
+	return fence
+}
+
 func (a *App) buildUserPromptNodeLocked(u *TurnItem) tern.Element {
 	var kids []tern.Element
 	rawPrompt := u.Text
+	rawImages := slices.Clone(u.Images)
 	var toolKids []tern.Element
 	if strings.TrimSpace(rawPrompt) != "" {
 		toolKids = append(toolKids, ui.Icon{
@@ -631,6 +759,20 @@ func (a *App) buildUserPromptNodeLocked(u *TurnItem) tern.Element {
 			Name: ui.IconCopy,
 		})
 	}
+	if strings.TrimSpace(rawPrompt) != "" || len(rawImages) > 0 {
+		toolKids = append(toolKids, ui.Icon{
+			Common: ui.Common{
+				Key:   "edit",
+				Role:  "omp.user.tool",
+				Title: "Load into composer to edit & resend",
+				Aria:  "Load into composer to edit & resend",
+				OnClick: func(*tern.Action) {
+					a.loadMessageIntoComposer(rawPrompt, rawImages)
+				},
+			},
+			Name: ui.IconPen,
+		})
+	}
 	if !u.StartedAt.IsZero() {
 		if len(toolKids) > 0 {
 			toolKids = append(toolKids, ui.Text{Common: ui.Common{Key: "dot"}, Text: "·"})
@@ -648,37 +790,8 @@ func (a *App) buildUserPromptNodeLocked(u *TurnItem) tern.Element {
 			Children: toolKids,
 		})
 	}
-	if len(u.Images) > 0 {
-		var imgNodes []tern.Element
-		for i, img := range u.Images {
-			blobID := img.BlobID
-			if blobID == "" && a.blobCache != nil {
-				blobID = a.blobCache[img.Path]
-			}
-			alt := img.Name
-			if alt == "" {
-				alt = fmt.Sprintf("Image #%d", i+1)
-			}
-			imgNodes = append(imgNodes, ui.Image{
-				Common: ui.Common{
-					Key:   firstNonEmptyStr(img.ID, fmt.Sprintf("img_%d", i)),
-					Role:  "omp.user.image",
-					Title: alt,
-				},
-				Blob: blobID,
-				Alt:  alt,
-				Path: img.Path,
-				W:    float64(img.Width),
-				H:    float64(img.Height),
-			})
-		}
-		kids = append(kids, ui.Row{
-			Common:   ui.Common{Key: "images", Role: "omp.user.images"},
-			Gap:      ui.GapSM,
-			Align:    ui.AlignStart,
-			Wrap:     true,
-			Children: imgNodes,
-		})
+	if imgRow := a.buildImageStripLocked("images", "omp.user.images", "omp.user.image", u.Images); imgRow != nil {
+		kids = append(kids, imgRow)
 	}
 	if len(u.Files) > 0 {
 		var spans []ui.Span
@@ -686,7 +799,7 @@ func (a *App) buildUserPromptNodeLocked(u *TurnItem) tern.Element {
 			if i > 0 {
 				spans = append(spans, ui.Span{T: "  "})
 			}
-			spans = append(spans, ui.Span{T: "@" + f, S: "path accent"})
+			spans = append(spans, ui.Span{T: formatAtMentionToken(f), S: "path accent"})
 		}
 		kids = append(kids, ui.Text{Common: ui.Common{Key: "files"}, Spans: spans})
 	}
@@ -733,17 +846,41 @@ func (a *App) buildTurnItemNodeLocked(it *TurnItem) tern.Element {
 		return a.buildSubagentNodeLocked(it.ID, it.Tool)
 
 	case ItemMessage:
-		if strings.TrimSpace(it.Text) == "" {
+		hasText := strings.TrimSpace(it.Text) != ""
+		hasImgs := len(it.Images) > 0
+		if !hasText && !hasImgs {
 			return nil
 		}
-		return ui.Md{
-			Common: ui.Common{
-				Key:     it.ID,
-				Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
-			},
-			Text:   it.Text,
-			Stream: it.Streaming,
-			Cwd:    a.cwd,
+		if !hasImgs {
+			return ui.Md{
+				Common: ui.Common{
+					Key:     it.ID,
+					Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
+				},
+				Text:   it.Text,
+				Stream: it.Streaming,
+				Cwd:    a.cwd,
+			}
+		}
+		var kids []tern.Element
+		if hasText {
+			kids = append(kids, ui.Md{
+				Common: ui.Common{
+					Key:     "text",
+					Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
+				},
+				Text:   it.Text,
+				Stream: it.Streaming,
+				Cwd:    a.cwd,
+			})
+		}
+		if imgRow := a.buildImageStripLocked("images", "omp.user.images", "omp.user.image", it.Images); imgRow != nil {
+			kids = append(kids, imgRow)
+		}
+		return ui.Col{
+			Common:   ui.Common{Key: it.ID, Role: "tagy.assistant.media"},
+			Gap:      ui.GapSM,
+			Children: kids,
 		}
 
 	case ItemNotice:
@@ -872,8 +1009,9 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 	}
 
 	hasDiff := len(t.Diffs) > 0
+	hasImages := len(t.Images) > 0
 	hasError := runState == ui.Errored || (t.ExitCode != nil && *t.ExitCode != 0)
-	collapsed := !a.expandAll && !hasDiff && !hasError && runState == ui.Done
+	collapsed := !a.expandAll && !hasDiff && !hasImages && !hasError && runState == ui.Done
 	if isFrontPerm {
 		collapsed = false
 	} else if hasExplicitOverride {
@@ -900,10 +1038,13 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		}
 		body = append(body, ansiNode)
 	}
+	if imgRow := a.buildImageStripLocked("images", "omp.user.images", "omp.user.image", t.Images); imgRow != nil {
+		body = append(body, imgRow)
+	}
 
 	isReadOrSearch := iconName == "read" || iconName == "search"
 	var frame ui.ToolFrame
-	if isReadOrSearch && !hasDiff && !isFrontPerm && !hasError {
+	if isReadOrSearch && !hasDiff && !hasImages && !isFrontPerm && !hasError {
 		frame = ui.FrameInline
 	}
 
@@ -916,19 +1057,36 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 			copyParts = append(copyParts, d.Unified)
 		}
 	}
-	if cleanOut := t.cleanOutputText(); cleanOut != "" {
+	cleanOut := t.cleanOutputText()
+	if cleanOut != "" {
 		copyParts = append(copyParts, cleanOut)
 	}
 	copyPayload := strings.Join(copyParts, "\n\n")
 
 	toolActions := make(map[string]func(*tern.Action))
+	var pickerTools []ui.PickerAction
 	if copyPayload != "" {
+		pickerTools = append(pickerTools, ui.PickerAction{ID: "copy", Label: "Copy"})
 		toolActions["copy"] = func(*tern.Action) {
 			if err := writeSystemClipboard(copyPayload); err != nil {
 				a.pushToast("error", "Clipboard copy failed: "+err.Error())
 			} else {
 				a.pushToast("success", "Copied to clipboard")
 			}
+		}
+	}
+	isBangCompleted := strings.HasSuffix(t.ID, "_bang") && (runState == ui.Done || runState == ui.Errored || (runState == ui.Cancelled && cleanOut != ""))
+	if isBangCompleted {
+		bangCmd := firstNonEmptyStr(t.Command, t.Target)
+		bangOut := cleanOut
+		var bangExit *int
+		if t.ExitCode != nil {
+			code := *t.ExitCode
+			bangExit = &code
+		}
+		pickerTools = append(pickerTools, ui.PickerAction{ID: "send_to_ai", Label: "Send to AI"})
+		toolActions["send_to_ai"] = func(*tern.Action) {
+			a.prefillBangOutputToComposer(bangCmd, bangOut, bangExit)
 		}
 	}
 
@@ -1010,8 +1168,8 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		took := float64(t.EndedAt.Sub(t.StartedAt).Milliseconds())
 		node.Took = &took
 	}
-	if copyPayload != "" {
-		node.Tools = []ui.PickerAction{{ID: "copy", Label: "Copy"}}
+	if len(pickerTools) > 0 {
+		node.Tools = pickerTools
 	}
 	return node
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -163,6 +164,30 @@ func (c *Composer) Decor() []ui.Decor {
 		if i > 0 && !unicode.IsSpace(c.text[i-1]) {
 			continue
 		}
+		if i+1 < n && (c.text[i+1] == '"' || c.text[i+1] == '\'') {
+			quote := c.text[i+1]
+			closeIdx := -1
+			for j := i + 2; j < n && c.text[j] != '\n'; j++ {
+				if c.text[j] == quote {
+					closeIdx = j
+					break
+				}
+			}
+			if closeIdx > i+2 {
+				tokenBody := string(c.text[i+2 : closeIdx])
+				style := "info strong"
+				if strings.ContainsAny(tokenBody, "/\\. \t") {
+					style = "path accent"
+				}
+				out = append(out, ui.Decor{
+					From: offsets[i],
+					To:   offsets[closeIdx+1],
+					S:    style,
+				})
+				i = closeIdx
+				continue
+			}
+		}
 		end := i + 1
 		for end < n && !unicode.IsSpace(c.text[end]) {
 			end++
@@ -307,6 +332,39 @@ func (c *Composer) MoveLine(dir int) bool {
 	return true
 }
 
+// SetHistory replaces the prompt history with cleanly deduplicated entries
+// capped at composerHistoryLimit (keeping the most recent occurrence order).
+func (c *Composer) SetHistory(entries []string) {
+	if len(entries) == 0 {
+		c.history = nil
+		c.histIdx = 0
+		c.stash = ""
+		return
+	}
+	seen := make(map[string]bool, len(entries))
+	rev := make([]string, 0, min(len(entries), composerHistoryLimit))
+	for i := len(entries) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(filterIncomingText(entries[i]))
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		rev = append(rev, trimmed)
+		if len(rev) >= composerHistoryLimit {
+			break
+		}
+	}
+	slices.Reverse(rev)
+	c.history = rev
+	c.histIdx = len(c.history)
+	c.stash = ""
+}
+
+// History returns a copy of the recorded sent-prompt history (oldest first).
+func (c *Composer) History() []string {
+	return slices.Clone(c.history)
+}
+
 // Remember records a submitted prompt into history.
 func (c *Composer) Remember(text string) {
 	text = strings.TrimSpace(text)
@@ -344,10 +402,14 @@ func (c *Composer) BrowseHistory(dir int) bool {
 	return true
 }
 
-// ActiveToken returns the non-whitespace token preceding the caret and its
-// starting rune offset, used by `/` command and `@` file completions.
+// ActiveToken returns the active `/` command or `@` mention token preceding the
+// caret and its starting rune offset, including unclosed quoted `@"..."` or
+// `@'...'` path tokens containing spaces.
 func (c *Composer) ActiveToken() (token string, startRune int) {
 	clamped := max(0, min(c.cursor, len(c.text)))
+	if qStart, _ := activeQuotedAtToken(c.text, clamped); qStart >= 0 {
+		return string(c.text[qStart:clamped]), qStart
+	}
 	start := clamped
 	for start > 0 && !unicode.IsSpace(c.text[start-1]) {
 		start--
@@ -357,15 +419,62 @@ func (c *Composer) ActiveToken() (token string, startRune int) {
 
 // ReplaceActiveToken substitutes the token around the caret with replacement.
 func (c *Composer) ReplaceActiveToken(replacement string) {
-	_, start := c.ActiveToken()
-	end := max(0, min(c.cursor, len(c.text)))
-	for end < len(c.text) && !unicode.IsSpace(c.text[end]) {
-		end++
+	clamped := max(0, min(c.cursor, len(c.text)))
+	qStart, quote := activeQuotedAtToken(c.text, clamped)
+	var start, end int
+	if qStart >= 0 {
+		start = qStart
+		end = clamped
+		for end < len(c.text) && c.text[end] != '\n' {
+			if c.text[end] == quote {
+				end++
+				break
+			}
+			end++
+		}
+	} else {
+		_, start = c.ActiveToken()
+		end = clamped
+		for end < len(c.text) && !unicode.IsSpace(c.text[end]) {
+			end++
+		}
 	}
 	c.pushUndo()
 	rep := []rune(filterIncomingText(replacement))
 	c.text = append(c.text[:start], append(rep, c.text[end:]...)...)
 	c.cursor = start + len(rep)
+}
+
+// activeQuotedAtToken reports the starting rune index and quote delimiter if
+// cursor sits inside an unclosed `@"..."` or `@'...'` token on the current line.
+func activeQuotedAtToken(text []rune, cursor int) (start int, quote rune) {
+	lineStart := cursor
+	for lineStart > 0 && text[lineStart-1] != '\n' {
+		lineStart--
+	}
+	i := lineStart
+	for i < cursor {
+		if text[i] == '@' && (i == lineStart || unicode.IsSpace(text[i-1])) && i+1 < cursor && (text[i+1] == '"' || text[i+1] == '\'') {
+			q := text[i+1]
+			j := i + 2
+			closed := false
+			for j < cursor {
+				if text[j] == q {
+					closed = true
+					j++
+					break
+				}
+				j++
+			}
+			if !closed {
+				return i, q
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return -1, 0
 }
 
 func (c *Composer) pushUndo() {
