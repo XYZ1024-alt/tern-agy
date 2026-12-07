@@ -213,10 +213,10 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.refreshCompletionLocked(true)
 		return nil
 
-	case k.Is("ctrl+z"):
-		a.composer.Undo()
-	case k.Is("ctrl+y"), k.Is("ctrl+shift+z"):
+	case k.Is("ctrl+y"), k.Is("ctrl+shift+z"), k.Is("shift+meta+z"):
 		a.composer.Redo()
+	case k.Is("ctrl+z"), k.Is("meta+z"):
+		a.composer.Undo()
 
 	case k.Is("backspace"):
 		if time.Since(a.lastNativeEdit) < 50*time.Millisecond {
@@ -240,7 +240,7 @@ func (a *App) HandleKey(k tern.Key) error {
 	case k.Is("alt+delete"), k.Is("ctrl+delete"), k.Is("alt+d"):
 		a.composer.DeleteRange(a.composer.cursor, a.composer.NextWord())
 
-	case k.Is("ctrl+u"):
+	case k.Is("ctrl+u"), k.Is("meta+backspace"):
 		a.composer.DeleteRange(a.composer.LineStart(), a.composer.cursor)
 
 	case k.Is("ctrl+k"):
@@ -258,9 +258,9 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.composer.cursor = a.composer.PrevWord()
 	case k.Is("alt+right"), k.Is("ctrl+right"), k.Is("alt+f"):
 		a.composer.cursor = a.composer.NextWord()
-	case k.Is("home"), k.Is("ctrl+a"):
+	case k.Is("home"), k.Is("ctrl+a"), k.Is("meta+left"):
 		a.composer.cursor = a.composer.LineStart()
-	case k.Is("end"), k.Is("ctrl+e"):
+	case k.Is("end"), k.Is("ctrl+e"), k.Is("meta+right"):
 		a.composer.cursor = a.composer.LineEnd()
 
 	case k.Is("up"):
@@ -283,7 +283,7 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.showShortcuts = false
 		a.composer.Insert(k.Text)
 
-	case k.Text != "" && !k.Ctrl && !k.Meta:
+	case k.Text != "" && !k.Ctrl && !k.Alt && !k.Meta:
 		if time.Since(a.lastNativeEdit) < 60*time.Millisecond {
 			return nil
 		}

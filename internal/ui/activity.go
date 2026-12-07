@@ -143,10 +143,10 @@ func MakeRawTerminal() (func() error, error) {
 	}, nil
 }
 
-// CloseOnSignal invokes cleanup when the process receives an interrupt or termination signal.
+// CloseOnSignal invokes cleanup when the process receives an interrupt, hangup, or termination signal.
 func CloseOnSignal(cleanup func()) func() {
 	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	done := make(chan struct{})
 	go func() {
 		select {

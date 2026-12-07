@@ -270,13 +270,18 @@ func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 				a.requestRedraw()
 			},
 			OnActivate: func(ev *tern.Activate) {
-				if m.Loading {
-					return
+				a.mu.Lock()
+				var targetID string
+				if a.picker == m && !m.Loading {
+					targetID = ev.Item
+					if targetID == "" {
+						v := m.VisibleIndices()
+						if m.Sel >= 0 && m.Sel < len(v) {
+							targetID = m.Items[v[m.Sel]].ID
+						}
+					}
 				}
-				targetID := ev.Item
-				if targetID == "" && len(vis) > 0 && m.Sel >= 0 && m.Sel < len(vis) {
-					targetID = m.Items[vis[m.Sel]].ID
-				}
+				a.mu.Unlock()
 				if targetID != "" {
 					activateByID(targetID)
 				}

@@ -223,8 +223,12 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 					OnClick: func(*tern.Action) {
 						a.mu.Lock()
 						a.removeQueuedByIDLocked(qid)
-						if a.composer.Empty() && qtext != "" {
-							a.composer.Set(qtext)
+						if qtext != "" {
+							if a.composer.Empty() {
+								a.composer.Set(qtext)
+							} else {
+								a.composer.Insert("\n" + qtext)
+							}
 						}
 						if len(qimgs) > 0 {
 							a.pendingImages = append(a.pendingImages, qimgs...)

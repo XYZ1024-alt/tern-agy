@@ -55,7 +55,7 @@ func (a *App) buildMainRegionLocked() tern.Nodes {
 	lastIdx := len(a.turns) - 1
 	for idx, turn := range a.turns {
 		isLast := idx == lastIdx
-		canCache := !isLast && turn.Footer != nil && !a.turnHasPendingPermLocked(turn) && !turnHasNoticeItem(turn)
+		canCache := !isLast && !a.turnHasPendingPermLocked(turn) && !turnHasNoticeItem(turn)
 		if canCache && turn.cachedEpoch == a.viewCacheEpoch && len(turn.cachedNodes) > 0 {
 			nodes = append(nodes, turn.cachedNodes...)
 			continue
@@ -1077,8 +1077,10 @@ func (a *App) buildTurnFooterNodeLocked(turn *ConversationTurn, f *TurnFooter) t
 	}
 	if f.ErrorText != "" {
 		promptText := ""
+		var promptImages []ImageAttachment
 		if turn.User != nil {
 			promptText = turn.User.Text
+			promptImages = slices.Clone(turn.User.Images)
 		}
 		errMsg := f.ErrorText
 		mkErrAction := func(key, label, tip string, fn func(*tern.Action)) tern.Element {
@@ -1095,9 +1097,9 @@ func (a *App) buildTurnFooterNodeLocked(turn *ConversationTurn, f *TurnFooter) t
 			}
 		}
 		var actions []tern.Element
-		if promptText != "" {
+		if promptText != "" || len(promptImages) > 0 {
 			actions = append(actions, mkErrAction("retry", "Retry", "Retry the failed turn", func(*tern.Action) {
-				go a.SubmitPrompt(promptText)
+				go a.SubmitPromptWithImages(promptText, promptImages)
 			}))
 		}
 		actions = append(actions,

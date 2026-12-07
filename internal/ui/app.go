@@ -94,6 +94,7 @@ type App struct {
 	welcomeModel    string
 	tierName        string
 	sessionID       string
+	lastSessionID   string // retained across unexpected backend exits to reconnect via session/resume
 	sessionName     string
 	connState       string // "idle", "starting", "ready", "error"
 	connErr         string
@@ -272,9 +273,6 @@ func (a *App) RunTSP(s *tern.Session, tty *TTYWriter) error {
 	a.mu.Unlock()
 
 	title := "Antigravity · " + filepath.Base(cwd)
-	if tty != nil {
-		tty.SetTitle(title)
-	}
 	if blobID, blobErr := s.Blob(AgyRainbowLogoSVG(), "image/svg+xml"); blobErr == nil {
 		a.mu.Lock()
 		a.logoBlobID = blobID
@@ -296,6 +294,10 @@ func (a *App) RunTSP(s *tern.Session, tty *TTYWriter) error {
 	a.mu.Lock()
 	a.surface = sf
 	a.mu.Unlock()
+	// Emit OSC 2 after s.Open so Tern does not discard a pre-open pane title.
+	if tty != nil {
+		tty.SetTitle(title)
+	}
 
 	go a.renderLoop()
 	go a.syncAllImageBlobs()
@@ -337,8 +339,20 @@ func (a *App) requestExitLocked() {
 	a.cancel()
 }
 
-// Shutdown cancels running work, clears OSC 7501 status, and terminates `agy acp`.
+// Shutdown closes the TSP surface first (so in-flight replies are drained before
+// stdin reading stops), clears OSC 7501 status, cancels work, and stops `agy acp`.
 func (a *App) Shutdown() {
+	a.mu.Lock()
+	sf := a.surface
+	tty := a.tty
+	a.mu.Unlock()
+	if sf != nil && !sf.Closed() {
+		_ = sf.Close()
+	}
+	if tty != nil {
+		tty.Clear()
+	}
+
 	a.cancel()
 	a.mu.Lock()
 	cl := a.client
@@ -353,16 +367,6 @@ func (a *App) Shutdown() {
 	}
 	if cl != nil {
 		_ = cl.Close()
-	}
-	a.mu.Lock()
-	tty := a.tty
-	sf := a.surface
-	a.mu.Unlock()
-	if tty != nil {
-		tty.Clear()
-	}
-	if sf != nil && !sf.Closed() {
-		_ = sf.Close()
 	}
 }
 

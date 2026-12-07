@@ -3,6 +3,7 @@
 package pathutil
 
 import (
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,6 +105,7 @@ func agyFallbackPaths(goos string, getenv func(string) string) []string {
 			filepath.Join(home, ".local", "bin", "agy"),
 			filepath.Join(home, ".antigravity", "bin", "agy"),
 			filepath.Join(home, "bin", "agy"),
+			filepath.Join(home, "go", "bin", "agy"),
 		)
 	}
 	out = append(out,
@@ -124,6 +126,9 @@ func NormalizeACPPath(p string) string {
 	}
 	if strings.HasPrefix(p, "file://") {
 		p = strings.TrimPrefix(p, "file://")
+		if unescaped, err := url.PathUnescape(p); err == nil {
+			p = unescaped
+		}
 	}
 	if len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' {
 		p = p[1:]
@@ -180,7 +185,13 @@ func DisplayPath(p, cwd string) string {
 
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
-	return err == nil && !st.IsDir()
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS != "windows" {
+		return st.Mode()&0o111 != 0
+	}
+	return true
 }
 
 func isASCIIAlpha(b byte) bool {

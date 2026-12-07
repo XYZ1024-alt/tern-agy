@@ -685,9 +685,14 @@ func (wf *WorkspaceFiles) scan(cwd string, onReady func()) {
 }
 
 // ResolveAtMentions inspects prompt text for `@relative/path` tokens that exist
-// inside cwd and returns their absolute paths so small text files or images can
-// be attached cleanly.
+// strictly inside cwd (after resolving symlinks) and returns their canonical
+// paths so small text files or images can be attached safely without allowing
+// `../` or symlink escapes outside the workspace.
 func ResolveAtMentions(cwd, text string) []string {
+	canonRoot, err := filepath.EvalSymlinks(filepath.Clean(cwd))
+	if err != nil {
+		canonRoot = filepath.Clean(cwd)
+	}
 	var out []string
 	seen := make(map[string]bool)
 	for _, word := range strings.Fields(text) {
@@ -695,17 +700,36 @@ func ResolveAtMentions(cwd, text string) []string {
 			continue
 		}
 		rel := strings.TrimRight(word[1:], ",.;:!?)'\"")
-		if rel == "" {
+		if rel == "" || filepath.IsAbs(rel) {
 			continue
 		}
-		cand := filepath.Join(cwd, filepath.FromSlash(rel))
-		st, err := os.Stat(cand)
-		if err == nil && !st.IsDir() && !seen[cand] {
-			seen[cand] = true
-			out = append(out, cand)
+		cand := filepath.Join(canonRoot, filepath.FromSlash(rel))
+		resolved, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			continue
+		}
+		resolved = filepath.Clean(resolved)
+		if !isPathWithinRoot(resolved, canonRoot) {
+			continue
+		}
+		st, err := os.Stat(resolved)
+		if err == nil && !st.IsDir() && !seen[resolved] {
+			seen[resolved] = true
+			out = append(out, resolved)
 		}
 	}
 	return out
+}
+
+func isPathWithinRoot(target, root string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func truncateSingleLine(s string, limit int) string {

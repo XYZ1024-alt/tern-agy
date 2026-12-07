@@ -168,10 +168,20 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 		a.mu.Unlock()
 		return cl, sid, nil
 	}
+	reconnectID := a.lastSessionID
 	a.creatingSession = true
 	a.mu.Unlock()
 
-	st, err := cl.NewSession(ctx, a.cwd)
+	var st *acp.SessionState
+	if reconnectID != "" {
+		st, err = cl.ResumeSession(ctx, reconnectID, a.cwd)
+		if err != nil {
+			// Fall back to a fresh session if the previous conversation is no longer resumable.
+			st, err = cl.NewSession(ctx, a.cwd)
+		}
+	} else {
+		st, err = cl.NewSession(ctx, a.cwd)
+	}
 	if err != nil {
 		a.mu.Lock()
 		a.creatingSession = false
@@ -182,6 +192,7 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	a.mu.Lock()
 	sid := st.SessionID
 	a.sessionID = sid
+	a.lastSessionID = ""
 	wantModel := a.preferredModel
 	wantEffort := a.preferredEffort
 	wantMode := a.preferredMode
@@ -219,9 +230,12 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.usageReports = nil
 	a.liveTimers = nil
 	a.plan = nil
+	a.usedTokens = 0
+	a.contextWindow = 0
 	a.replaying = true
 	a.creatingSession = true
 	a.sessionID = targetSessionID
+	a.lastSessionID = ""
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -1019,6 +1033,7 @@ func (a *App) ResetToNewSession() {
 	a.showShortcuts = false
 	a.completion.Close()
 	a.sessionID = ""
+	a.lastSessionID = ""
 	a.sessionName = ""
 	a.usedTokens = 0
 	a.contextWindow = 0
@@ -1093,6 +1108,9 @@ func (a *App) ResetToNewSession() {
 func (a *App) onBackendExit(err error) {
 	a.mu.Lock()
 	a.client = nil
+	if a.sessionID != "" {
+		a.lastSessionID = a.sessionID
+	}
 	a.sessionID = ""
 	a.drainBlockedRequestsLocked(true)
 	if err != nil && !errors.Is(err, acp.ErrClosed) && !errors.Is(err, context.Canceled) && !a.exitRequested {

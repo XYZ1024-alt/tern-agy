@@ -94,3 +94,17 @@ func TestShouldAttemptTSPGuardrail2(t *testing.T) {
 		t.Fatal("expected false inside zellij")
 	}
 }
+
+func TestParseCLIArgsPreservesNativeValueFlags(t *testing.T) {
+	cli, err := ParseCLIArgs([]string{"--agent", "reviewer", "--project", "demo", "--settings", "/tmp/s.json", "--print-timeout=30s"})
+	if err != nil {
+		t.Fatalf("ParseCLIArgs error: %v", err)
+	}
+	if cli.Prompt != "" {
+		t.Fatalf("expected empty Prompt, got %q (value flag was misparsed as prompt)", cli.Prompt)
+	}
+	wantExtra := []string{"--agent", "reviewer", "--project", "demo", "--settings", "/tmp/s.json", "--print-timeout=30s"}
+	if !slices.Equal(cli.ExtraArgs, wantExtra) {
+		t.Fatalf("ExtraArgs = %v, want %v", cli.ExtraArgs, wantExtra)
+	}
+}

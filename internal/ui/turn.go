@@ -151,6 +151,17 @@ type pendingPermission struct {
 	ReplyCh chan acp.PermissionOutcome
 }
 
+// SubmitPromptWithImages submits a prompt alongside explicit image attachments
+// (used by Retry so attached images from a failed turn are preserved).
+func (a *App) SubmitPromptWithImages(raw string, extraImages []ImageAttachment) {
+	if len(extraImages) > 0 {
+		a.mu.Lock()
+		a.pendingImages = append(a.pendingImages, extraImages...)
+		a.mu.Unlock()
+	}
+	a.SubmitPrompt(raw)
+}
+
 // SubmitPrompt handles user submission: the 8 pure-UI local slash commands run
 // immediately, `!<cmd>` executes locally when idle, prompts submitted during an
 // active turn enter the queue, and all other prompts (including `/plan`, `/compact`,
@@ -495,7 +506,7 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 			return
 		}
 		turn := a.currentTurnLocked()
-		if n := len(turn.Items); n > 0 && turn.Items[n-1].Kind == ItemThought && turn.Items[n-1].Streaming {
+		if n := len(turn.Items); n > 0 && turn.Items[n-1].Kind == ItemThought && (turn.Items[n-1].Streaming || a.replaying) {
 			turn.Items[n-1].Text += upd.Text
 			return
 		}
@@ -830,6 +841,7 @@ func (a *App) onPermissionRequest(ctx context.Context, req acp.PermissionRequest
 	}
 
 	a.mu.Lock()
+	a.closeTransientPanelsLocked()
 	if req.ToolCall.ToolCallID == "" {
 		if req.RequestID != "" {
 			req.ToolCall.ToolCallID = "perm_" + sanitizeKey(req.RequestID)

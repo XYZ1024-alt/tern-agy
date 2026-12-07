@@ -1,7 +1,7 @@
 --!strict
 -- tern-agy window half: registers Command Palette actions that open `tagy`
--- explicitly inside Tern Agent Blocks (Guardrail 2), shows build status in
--- window chrome, and coordinates lazy/post-build launches within the 50ms budget.
+-- inside Tern panes (which upgrade to native Agent Blocks via TSP `Chat: true`),
+-- shows build status in window chrome, and coordinates post-build launches.
 
 local IS_IOS = tern.runtime.os == "ios"
 local IS_WINDOWS = tern.runtime.os == "windows"
@@ -17,7 +17,8 @@ type BuildState = {
 }
 
 local cachedState: BuildState? = nil
-local cachedAtMs = -10000
+local lastChromeState = ""
+local waitingLaunch = false
 
 local function fileExistsSafe(p: string): boolean
 	if IS_IOS or p == "" then
@@ -27,24 +28,44 @@ local function fileExistsSafe(p: string): boolean
 	return ok and exists == true
 end
 
-local function readBuildState(force: boolean): BuildState?
-	local now = tern.now()
-	if not force and cachedState ~= nil and (now - cachedAtMs) < 800 then
-		return cachedState
-	end
-	cachedAtMs = now
+local function refreshBuildStateFromKV(): BuildState?
 	local ok, raw = pcall(tern.kv.get, "build_state")
 	if ok and type(raw) == "table" then
-		cachedState = {
+		local nextState: BuildState = {
 			state = tostring(raw.state or ""),
 			bin = tostring(raw.bin or ""),
 			agy = tostring(raw.agy or ""),
 			detail = tostring(raw.detail or ""),
 			updated_ms = tonumber(raw.updated_ms) or 0,
 		}
+		cachedState = nextState
+		if nextState.state ~= lastChromeState then
+			lastChromeState = nextState.state
+			pcall(tern.chrome.refresh)
+		end
 		return cachedState
 	end
 	return cachedState
+end
+
+-- Refresh cached build state off the 4ms chrome formatter path; while building
+-- poll every 1s so the status segment clears promptly via tern.chrome.refresh().
+local function scheduleStatusPoll()
+	if IS_IOS then
+		return
+	end
+	local st = refreshBuildStateFromKV()
+	local delayMs = if st ~= nil and (st.state == "building" or st.state == "checking") then 1000 else 5000
+	tern.timer(delayMs, function()
+		scheduleStatusPoll()
+	end)
+end
+
+if not IS_IOS then
+	refreshBuildStateFromKV()
+	tern.timer(1000, function()
+		scheduleStatusPoll()
+	end)
 end
 
 local function posixQuote(s: string): string
@@ -69,7 +90,7 @@ local function formatLaunchCommand(cx: WindowCx, binPath: string, extraFlags: st
 
 	local cleanPath = string.gsub(binPath, "\\", "/")
 	if not IS_WINDOWS then
-		return posixQuote(cleanPath) .. flags
+		return "exec " .. posixQuote(cleanPath) .. flags
 	end
 
 	-- When the executable path has no whitespace or shell metacharacters, run it
@@ -99,17 +120,17 @@ local function focusedWorkingDir(cx: WindowCx): string
 	return tern.getenv("HOME") or tern.getenv("USERPROFILE") or "."
 end
 
--- Guardrail 2: Always open `tagy --agent-block` so `tagy` opens its TSP chat
--- surface with `Chat: true` inside a native Tern Agent Block.
-local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split" | "replace_if_alone", extraFlags: string)
-	local st = readBuildState(true)
+-- Open `tagy` in a new tab or split; `tagy` opens its TSP surface with
+-- `Chat: true`, upgrading the pane into a native Tern Agent Block.
+local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split", extraFlags: string)
+	local st = refreshBuildStateFromKV()
 	local override = tern.getenv("TAGY_BIN")
 	local binPath = ""
 	if override ~= nil and override ~= "" and fileExistsSafe(override) then
 		binPath = override
-	elseif st ~= nil and st.bin ~= "" and fileExistsSafe(st.bin) then
+	elseif st ~= nil and st.state ~= "building" and st.bin ~= "" and fileExistsSafe(st.bin) then
 		binPath = st.bin
-	elseif fileExistsSafe(DEFAULT_TAGY_EXE) then
+	elseif (st == nil or st.state ~= "building") and fileExistsSafe(DEFAULT_TAGY_EXE) then
 		binPath = DEFAULT_TAGY_EXE
 	end
 
@@ -119,34 +140,43 @@ local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split" | "replace_
 			return
 		end
 		cx:toast("info", "Building Antigravity (tagy)…", "Go compilation is running in the background; opening automatically once ready.")
+		if waitingLaunch then
+			return
+		end
+		waitingLaunch = true
 		local attempts = 0
-		local function waitAndOpen()
+		local function waitAndOpen(freshCx: WindowCx?)
 			attempts += 1
-			local latest = readBuildState(true)
+			local latest = refreshBuildStateFromKV()
 			if latest ~= nil and latest.state == "ready" and (fileExistsSafe(latest.bin) or fileExistsSafe(DEFAULT_TAGY_EXE)) then
-				tern.timer(10, function(freshCx: WindowCx?)
-					local targetCx = freshCx or cx
-					pcall(launchInAgentBlock, targetCx, how, extraFlags)
-				end)
+				waitingLaunch = false
+				local targetCx = freshCx or cx
+				pcall(launchInAgentBlock, targetCx, how, extraFlags)
 				return
 			end
 			if latest ~= nil and latest.state == "error" then
-				tern.timer(10, function(freshCx: WindowCx?)
-					local targetCx = freshCx or cx
-					pcall(function()
-						targetCx:toast("error", "Antigravity (tagy) build failed", latest.detail)
-					end)
+				waitingLaunch = false
+				local targetCx = freshCx or cx
+				pcall(function()
+					targetCx:toast("error", "Antigravity (tagy) build failed", latest.detail)
 				end)
 				return
 			end
-			if attempts < 300 then
-				tern.timer(400, function()
-					waitAndOpen()
+			-- Cover the full 300s go build + 15s install window.
+			if attempts < 315 then
+				tern.timer(1000, function(nextCx: WindowCx?)
+					waitAndOpen(nextCx)
+				end)
+			else
+				waitingLaunch = false
+				local targetCx = freshCx or cx
+				pcall(function()
+					targetCx:toast("error", "Antigravity (tagy) build timed out", "Check Tern logs or run Antigravity: Rebuild Binary.")
 				end)
 			end
 		end
-		tern.timer(400, function()
-			waitAndOpen()
+		tern.timer(1000, function(nextCx: WindowCx?)
+			waitAndOpen(nextCx)
 		end)
 		return
 	end
@@ -156,10 +186,14 @@ local function launchInAgentBlock(cx: WindowCx, how: "tab" | "split" | "replace_
 
 	local focused = cx.session:focused()
 	if how == "split" and focused ~= nil then
-		cx.layout:split(focused, "right", { cwd = cwd, command = cmd })
-	else
-		cx.layout:new_tab({ cwd = cwd, command = cmd })
+		local okSplit, splitPane = pcall(function()
+			return cx.layout:split(focused, "right", { cwd = cwd, command = cmd })
+		end)
+		if okSplit and splitPane ~= nil then
+			return
+		end
 	end
+	cx.layout:new_tab({ cwd = cwd, command = cmd })
 end
 
 -- Set crisp sparkle icon on `agy` and `tagy` tabs and panes.
@@ -169,8 +203,9 @@ pcall(tern.chrome.program_icon, "tagy", "sparkle")
 pcall(tern.chrome.program_icon, "tagy.exe", "sparkle")
 
 -- Show non-intrusive build status in the window status strip while compiling or on failure.
+-- Reads in-memory cachedState only (zero disk I/O inside the 4ms formatter budget).
 tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
-	local st = readBuildState(false)
+	local st = cachedState
 	if st == nil then
 		return nil
 	end
@@ -222,6 +257,7 @@ local COMMANDS: { { id: string, title: string, run: (cx: WindowCx) -> () } } = {
 		title = "Antigravity: Rebuild Binary",
 		run = function(cx: WindowCx)
 			cachedState = nil
+			lastChromeState = ""
 			pcall(tern.kv.set, "rebuild_request", math.floor(tern.now()))
 			cx:toast("info", "Rebuilding tagy binary…", "Background `go build` queued; existing panes keep running uninterrupted.")
 		end,

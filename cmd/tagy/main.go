@@ -336,6 +336,18 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 				return out, err
 			}
 			out.Prompt = v
+		case "agent", "project", "settings", "print-timeout":
+			// Preserve native agy value-taking flags as pairs so their values are
+			// never misparsed as positional initial prompts.
+			if hasEq {
+				out.ExtraArgs = append(out.ExtraArgs, arg)
+			} else {
+				v, err := nextValue(&i, arg, val, hasEq)
+				if err != nil {
+					return out, err
+				}
+				out.ExtraArgs = append(out.ExtraArgs, arg, v)
+			}
 		default:
 			out.ExtraArgs = append(out.ExtraArgs, arg)
 		}
