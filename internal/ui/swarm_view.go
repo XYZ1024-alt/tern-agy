@@ -2131,7 +2131,6 @@ func (a *App) buildSwarmReplyMentionsLocked() tern.Element {
 	})
 
 	for i, m := range sw.ReplyMentionItems {
-		idx := i
 		memberName := m.Name
 		var mark ui.Mark
 		if i == selIdx {
@@ -2170,8 +2169,7 @@ func (a *App) buildSwarmReplyMentionsLocked() tern.Element {
 				Title: "Insert @" + memberName,
 				OnClick: func(*tern.Action) {
 					a.mu.Lock()
-					a.swarm.ReplyMentionSel = idx
-					a.swarm.AcceptReplyMention()
+					a.swarm.AcceptReplyMentionName(memberName)
 					a.swarm.ReplyFocused = true
 					a.forceFocus = true
 					a.mu.Unlock()

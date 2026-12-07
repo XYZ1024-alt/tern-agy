@@ -357,17 +357,25 @@ func (s *SwarmState) RefreshReplyMentions() {
 	}
 }
 
+// AcceptReplyMentionName replaces the active `@...` token in ReplyBuf with `@<name> `.
+func (s *SwarmState) AcceptReplyMentionName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	s.ReplyBuf.ReplaceActiveToken("@" + name + " ")
+	s.CloseReplyMentions()
+	s.ReplyMentionDismissed = false
+	return true
+}
+
 // AcceptReplyMention inserts `@<name> ` for the selected mention candidate into ReplyBuf.
 func (s *SwarmState) AcceptReplyMention() bool {
 	if len(s.ReplyMentionItems) == 0 {
 		return false
 	}
 	idx := max(0, min(s.ReplyMentionSel, len(s.ReplyMentionItems)-1))
-	chosen := s.ReplyMentionItems[idx]
-	s.ReplyBuf.ReplaceActiveToken("@" + chosen.Name + " ")
-	s.CloseReplyMentions()
-	s.ReplyMentionDismissed = false
-	return true
+	return s.AcceptReplyMentionName(s.ReplyMentionItems[idx].Name)
 }
 
 // SetWorkspaceDir sets the active workspace directory permitted alongside
@@ -793,7 +801,7 @@ func (s *SwarmState) SyncFromDisk(sessionID, homeDir string, extraBrainRoots []s
 
 	boardPath := filepath.Join(dir, "board.jsonl")
 	if st, ok := statStamp(boardPath); ok && st != s.boardStamp {
-		if posts, err := readBoardJSONL(boardPath, roots, s.WorkspaceDir, s.Members); err == nil {
+		if posts, err := readBoardJSONL(boardPath, roots, s.WorkspaceDir); err == nil {
 			s.Posts = posts
 			s.boardStamp = st
 			if len(posts) > 0 {
@@ -1407,7 +1415,7 @@ func readMembersJSON(path string) (title string, members []SwarmMember, err erro
 	return strings.TrimSpace(doc.Title), out, nil
 }
 
-func readBoardJSONL(path string, brainRoots []string, workspaceDir string, members []SwarmMember) ([]SwarmPost, error) {
+func readBoardJSONL(path string, brainRoots []string, workspaceDir string) ([]SwarmPost, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -1417,7 +1425,6 @@ func readBoardJSONL(path string, brainRoots []string, workspaceDir string, membe
 	if ws := strings.TrimSpace(workspaceDir); ws != "" {
 		allowedDirs = append(allowedDirs, ws)
 	}
-	_ = members
 
 	var posts []SwarmPost
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -1528,17 +1535,17 @@ func extractPostScreenshots(seq int, agent, clockTime, text string, allowedDirs 
 			kept = append(kept, line)
 			continue
 		}
-		info, err := os.Stat(absPath)
+		resolvedPath, err := filepath.EvalSymlinks(filepath.Clean(absPath))
+		if err != nil || !isSupportedImagePath(resolvedPath) {
+			kept = append(kept, line)
+			continue
+		}
+		info, err := os.Stat(resolvedPath)
 		if err != nil || info.IsDir() {
 			kept = append(kept, line)
 			continue
 		}
-		if !isPathWithinAnyDir(absPath, allowedDirs) {
-			kept = append(kept, line)
-			continue
-		}
-		resolvedPath, err := filepath.EvalSymlinks(filepath.Clean(absPath))
-		if err != nil {
+		if !isPathWithinAnyDir(resolvedPath, allowedDirs) {
 			kept = append(kept, line)
 			continue
 		}

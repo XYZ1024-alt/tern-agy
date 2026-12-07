@@ -861,11 +861,20 @@ func TestSwarmScreenshotWorkspaceWhitelistAndTraversalGuard(t *testing.T) {
 		"Screenshot: " + traversalPath + " | Traversal rejected",
 	}
 
-	// If symlink creation is permitted in this environment, verify symlinks pointing
-	// outside the workspace are strictly rejected via EvalSymlinks.
+	// If symlink creation is permitted in this environment, verify both:
+	// 1. symlinks pointing outside the workspace are rejected via EvalSymlinks;
+	// 2. symlinks inside the workspace pointing to non-image files (e.g. fake.png -> .env) are rejected!
 	symlinkShot := filepath.Join(wsDir, "docs", "escape_link.png")
 	if os.Symlink(outsideShot, symlinkShot) == nil {
 		lines = append(lines, "Screenshot: "+symlinkShot+" | Symlink escape rejected")
+	}
+	envFile := filepath.Join(wsDir, ".env")
+	if err := os.WriteFile(envFile, []byte("API_SECRET=top-secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeImgLink := filepath.Join(wsDir, "docs", "fake.png")
+	if os.Symlink(envFile, fakeImgLink) == nil {
+		lines = append(lines, "Screenshot: "+fakeImgLink+" | Symlink to non-image rejected")
 	}
 
 	if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(`{

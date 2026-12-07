@@ -1805,6 +1805,9 @@ func ParseWorkspaceDiffArgs(rawArgs string) (WorkspaceDiffSpec, error) {
 				continue
 			}
 		}
+		if isUnsafeDiffPathToken(tok) {
+			return WorkspaceDiffSpec{}, fmt.Errorf("disallowed external or traversal path %q", tok)
+		}
 		sawCustom = true
 		gitArgs = append(gitArgs, tok)
 	}
@@ -1854,6 +1857,47 @@ func isBlockedGitDiffFlag(flag string) bool {
 		lower == "--no-index" ||
 		lower == "--exec" || strings.HasPrefix(lower, "--exec=") ||
 		lower == "--upload-pack" || strings.HasPrefix(lower, "--upload-pack=")
+}
+
+// isUnsafeDiffPathToken rejects absolute, drive-prefixed, UNC, or `..` path
+// traversal tokens (including after git rev-spec `:` or pathspec magic prefixes)
+// so `git diff` can never enter implicit `--no-index` mode against external files,
+// while still preserving valid git rev ranges like `HEAD~1..HEAD` and `main...feat`.
+func isUnsafeDiffPathToken(tok string) bool {
+	if isExternalOrTraversalPath(tok) {
+		return true
+	}
+	if strings.HasPrefix(tok, ":(") {
+		if closeIdx := strings.IndexByte(tok, ')'); closeIdx >= 0 && closeIdx+1 < len(tok) {
+			if isExternalOrTraversalPath(tok[closeIdx+1:]) {
+				return true
+			}
+		}
+	}
+	if colon := strings.IndexByte(tok, ':'); colon >= 0 && colon+1 < len(tok) {
+		if isExternalOrTraversalPath(tok[colon+1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExternalOrTraversalPath(s string) bool {
+	if s == "" {
+		return false
+	}
+	if filepath.IsAbs(s) || filepath.VolumeName(s) != "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") {
+		return true
+	}
+	if len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' {
+		return true
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // splitCommandArgs tokenizes an argument string into argv tokens supporting
@@ -1977,22 +2021,12 @@ func (a *App) buildDiffCardEndControls(itemID string, spec WorkspaceDiffSpec, ra
 					{ID: diffModeUnstaged, Label: ui.T("Unstaged")},
 				},
 			},
-			ui.Button{
-				Common: ui.Common{
-					Key:   "refresh",
-					Title: "Refresh workspace diff",
-					OnClick: func(*tern.Action) {
-						a.mu.Lock()
-						a.StartWorkspaceDiffWithArgsLocked(itemID, rawArgs)
-						a.mu.Unlock()
-						a.requestRedraw()
-					},
-				},
-				Text:    "Refresh",
-				Icon:    ui.IconRepeat,
-				Variant: ui.ButtonQuiet,
-				Size:    ui.SizeSM,
-			},
+			buildRefreshNoticeButton("Refresh workspace diff", false, false, func() {
+				a.mu.Lock()
+				a.StartWorkspaceDiffWithArgsLocked(itemID, rawArgs)
+				a.mu.Unlock()
+				a.requestRedraw()
+			}),
 		),
 	}
 }
@@ -2028,54 +2062,26 @@ func (a *App) fetchAndReplaceWorkspaceDiff(itemID, rawArgs string) {
 	ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 	defer cancel()
 
-	runGit := func(args ...string) ([]byte, error) {
+	runGit := func(args ...string) (stdout []byte, stderr []byte, err error) {
 		full := append([]string{"--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false"}, args...)
-		out, err := pathutil.RunHiddenOutput(ctx, "", "git", full...)
-		if err != nil && len(bytes.TrimSpace(out)) == 0 {
+		out, runErr := pathutil.RunHiddenOutput(ctx, "", "git", full...)
+		if runErr != nil {
 			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-				return exitErr.Stderr, err
+			if errors.As(runErr, &exitErr) && len(exitErr.Stderr) > 0 {
+				return out, exitErr.Stderr, runErr
 			}
 		}
-		return out, err
+		return out, nil, runErr
 	}
 
-	var diffOut []byte
-	var diffErr error
-
-	switch spec.Mode {
-	case diffModeAll:
-		diffOut, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv", "HEAD")
-		if diffErr != nil {
-			// Distinguish an unborn HEAD (brand-new repo with zero commits) from a non-repo error.
-			if _, revErr := runGit("rev-parse", "--is-inside-work-tree"); revErr == nil {
-				stagedOut, _ := runGit("diff", "--no-ext-diff", "--no-textconv", "--cached")
-				unstagedOut, _ := runGit("diff", "--no-ext-diff", "--no-textconv")
-				diffOut = bytes.TrimSpace(append(bytes.TrimSpace(stagedOut), append([]byte("\n"), bytes.TrimSpace(unstagedOut)...)...))
-				diffErr = nil
-			}
-		}
-	case diffModeStaged:
-		diffOut, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv", "--cached")
-	case diffModeUnstaged:
-		diffOut, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv")
-	default:
-		gitCmdArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv"}, spec.GitArgs...)
-		diffOut, diffErr = runGit(gitCmdArgs...)
-	}
-
-	if diffErr != nil {
-		errDetail := strings.TrimSpace(stripANSICodes(string(diffOut)))
-		if errDetail == "" {
-			errDetail = diffErr.Error()
-		}
+	renderDiffError := func(metaLabel, errDetail string) {
 		a.mu.Lock()
 		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
 			return ui.Card{
 				Common: ui.Common{Key: id, Role: "tagy.notice.diff", Tone: ui.ToneError},
 				Icon:   ui.IconDiff,
 				Head:   ui.Spans(ui.Span{T: "Workspace Changes", S: "strong"}),
-				Meta:   ui.Spans(ui.Span{T: spec.Label, S: "muted"}),
+				Meta:   ui.Spans(ui.Span{T: metaLabel, S: "muted"}),
 				End:    a.buildDiffCardEndControls(id, spec, rawArgs),
 				Children: ui.Nodes(
 					ui.Text{
@@ -2088,12 +2094,53 @@ func (a *App) fetchAndReplaceWorkspaceDiff(itemID, rawArgs string) {
 		})
 		a.mu.Unlock()
 		a.requestRedraw()
+	}
+
+	// Verify we are inside a Git work tree before invoking `git diff`, so non-Git
+	// directories never silently activate Git's implicit `--no-index` diff mode.
+	inWorkTreeOut, _, revErr := runGit("rev-parse", "--is-inside-work-tree")
+	if revErr != nil || !strings.EqualFold(strings.TrimSpace(string(inWorkTreeOut)), "true") {
+		renderDiffError(spec.Label, "Not a Git repository.")
+		return
+	}
+
+	var diffOut []byte
+	var diffStderr []byte
+	var diffErr error
+
+	switch spec.Mode {
+	case diffModeAll:
+		diffOut, diffStderr, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv", "HEAD")
+		if diffErr != nil {
+			// Unborn HEAD (fresh repository with zero commits): combine staged and unstaged diffs.
+			stagedOut, _, _ := runGit("diff", "--no-ext-diff", "--no-textconv", "--cached")
+			unstagedOut, _, _ := runGit("diff", "--no-ext-diff", "--no-textconv")
+			diffOut = bytes.TrimSpace(append(bytes.TrimSpace(stagedOut), append([]byte("\n"), bytes.TrimSpace(unstagedOut)...)...))
+			diffStderr = nil
+			diffErr = nil
+		}
+	case diffModeStaged:
+		diffOut, diffStderr, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv", "--cached")
+	case diffModeUnstaged:
+		diffOut, diffStderr, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv")
+	default:
+		gitCmdArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv"}, spec.GitArgs...)
+		diffOut, diffStderr, diffErr = runGit(gitCmdArgs...)
+	}
+
+	if diffErr != nil {
+		// Never display stdout on error, preventing any accidental leakage of diff output.
+		errDetail := strings.TrimSpace(stripANSICodes(string(diffStderr)))
+		if errDetail == "" {
+			errDetail = diffErr.Error()
+		}
+		renderDiffError(spec.Label, errDetail)
 		return
 	}
 
 	var shortStat string
 	if spec.ShowUntrack {
-		if statusOut, sErr := runGit("status", "--short"); sErr == nil {
+		if statusOut, _, sErr := runGit("status", "--short"); sErr == nil {
 			shortStat = strings.TrimSpace(string(statusOut))
 		}
 	}

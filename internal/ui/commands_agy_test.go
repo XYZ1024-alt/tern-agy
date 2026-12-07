@@ -90,18 +90,24 @@ func TestDiffArgsParsingAndSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("custom refs, quoted paths, and Windows backslashes", func(t *testing.T) {
-		spec, err := ui.ParseWorkspaceDiffArgs(`HEAD~1 -- "My Docs/file one.md" internal\ui\app.go`)
+	t.Run("custom refs, ranges, quoted paths, and Windows backslashes", func(t *testing.T) {
+		spec, err := ui.ParseWorkspaceDiffArgs(`HEAD~1..HEAD -- "My Docs/file one.md" internal\ui\app.go`)
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		want := []string{"HEAD~1", "--", "My Docs/file one.md", `internal\ui\app.go`}
+		want := []string{"HEAD~1..HEAD", "--", "My Docs/file one.md", `internal\ui\app.go`}
 		if spec.Mode != "custom" || !spec.Custom || !slices.Equal(spec.GitArgs, want) {
 			t.Fatalf("got spec %+v, want GitArgs %v", spec, want)
 		}
+
+		for _, valid := range []string{"main...feature/polish", "HEAD:internal/ui/app.go", ":(top)internal/ui/app.go"} {
+			if _, err := ui.ParseWorkspaceDiffArgs(valid); err != nil {
+				t.Fatalf("expected valid git diff arg %q to succeed, got %v", valid, err)
+			}
+		}
 	})
 
-	t.Run("rejects unsafe flags and malformed quotes", func(t *testing.T) {
+	t.Run("rejects unsafe flags, external paths, traversal, and malformed quotes", func(t *testing.T) {
 		blocked := []string{
 			"--output=evil.txt",
 			"--output evil.txt",
@@ -112,6 +118,20 @@ func TestDiffArgsParsingAndSafety(t *testing.T) {
 			"--exec=calc.exe",
 			"--staged --unstaged",
 			`main "unclosed quote`,
+			`C:\outside\a.txt C:\outside\b.txt`,
+			`C:/outside/a.txt`,
+			`C:relative-drive.txt`,
+			`/etc/passwd /etc/hosts`,
+			`\\server\share\secret.txt`,
+			`..`,
+			`../secret.txt`,
+			`..\secret.txt`,
+			`internal/../outside.txt`,
+			`internal/..`,
+			`-- ../secret.txt`,
+			`HEAD:../secret.txt`,
+			`HEAD:/etc/passwd`,
+			`:(top)../secret.txt`,
 		}
 		for _, raw := range blocked {
 			if spec, err := ui.ParseWorkspaceDiffArgs(raw); err == nil {
@@ -282,6 +302,58 @@ func TestDiffCardWithArgsAndModeSwitcherInPlace(t *testing.T) {
 		}
 		return cs[2].Props["tone"] == "error"
 	})
+
+	// 7. External absolute paths are blocked so implicit `git diff --no-index` can never leak files.
+	outsideDir := t.TempDir()
+	extA := filepath.Join(outsideDir, "extA.txt")
+	extB := filepath.Join(outsideDir, "extB.txt")
+	if err := os.WriteFile(extA, []byte("SECRET_OUTSIDE_ALPHA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extB, []byte("SECRET_OUTSIDE_BETA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.ShowWorkspaceDiffWithArgs(fmt.Sprintf("%q %q", extA, extB))
+	waitUntil(t, 3*time.Second, "external paths rejected with error card", func() bool {
+		cs := findNoticeCardsByRole(app.SnapshotView(), "tagy.notice.diff")
+		return len(cs) == 4 && cs[3].Props["tone"] == "error"
+	})
+	plainAfterExt := tern.Plain(app.SnapshotView(), 140)
+	if strings.Contains(plainAfterExt, "SECRET_OUTSIDE_ALPHA") || strings.Contains(plainAfterExt, "SECRET_OUTSIDE_BETA") {
+		t.Fatalf("external file contents must never leak through /diff:\n%s", plainAfterExt)
+	}
+}
+
+func TestDiffCardRejectsNonGitDirectory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	nonGitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonGitDir, "one.txt"), []byte("NON_GIT_SECRET_ONE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonGitDir, "two.txt"), []byte("NON_GIT_SECRET_TWO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     nonGitDir,
+		HomeDir: t.TempDir(),
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	t.Cleanup(app.Shutdown)
+
+	app.ShowWorkspaceDiffWithArgs("one.txt two.txt")
+	waitUntil(t, 4*time.Second, "non-git directory shows clean error card", func() bool {
+		cs := findNoticeCardsByRole(app.SnapshotView(), "tagy.notice.diff")
+		return len(cs) == 1 && cs[0].Props["tone"] == "error" && strings.Contains(tern.Plain(app.SnapshotView(), 140), "Not a Git repository.")
+	})
+	plain := tern.Plain(app.SnapshotView(), 140)
+	if strings.Contains(plain, "NON_GIT_SECRET_ONE") || strings.Contains(plain, "NON_GIT_SECRET_TWO") {
+		t.Fatalf("non-git /diff must never invoke implicit --no-index and leak file contents:\n%s", plain)
+	}
 }
 
 func TestPluginCardRefreshToggleAndSkillReload(t *testing.T) {
