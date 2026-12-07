@@ -10,6 +10,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -176,6 +177,7 @@ func (a *App) applyBlobIDLocked(filePath, blobID string) {
 		for ii := range t.User.Images {
 			if t.User.Images[ii].Path == filePath {
 				t.User.Images[ii].BlobID = blobID
+				a.bumpViewCacheLocked()
 			}
 		}
 	}
@@ -605,8 +607,45 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 	go func() {
 		defer cmdCancel()
 		cmd := buildPlatformShellCommand(cmdCtx, cwd, cmdLine)
-		out, err := cmd.CombinedOutput()
+		pr, pw := io.Pipe()
+		cmd.Stdout = pw
+		cmd.Stderr = pw
+
+		var outBuf bytes.Buffer
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			chunk := make([]byte, 4096)
+			var lastFlush time.Time
+			for {
+				n, rErr := pr.Read(chunk)
+				if n > 0 {
+					outBuf.Write(chunk[:n])
+					if time.Since(lastFlush) >= 24*time.Millisecond {
+						snapshot := outBuf.String()
+						a.mu.Lock()
+						toolEntry.setOutput(snapshot)
+						a.mu.Unlock()
+						a.requestRedraw()
+						lastFlush = time.Now()
+					}
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+
+		err := cmd.Start()
+		if err == nil {
+			err = cmd.Wait()
+		}
+		_ = pw.Close()
+		<-readDone
+		_ = pr.Close()
+
 		ended := time.Now()
+		finalOut := outBuf.String()
 
 		exitCode := 0
 		status := "completed"
@@ -622,15 +661,15 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 					exitCode = exitErr.ExitCode()
 				} else {
 					exitCode = 1
-					if len(out) == 0 {
-						out = []byte(err.Error())
+					if finalOut == "" {
+						finalOut = err.Error()
 					}
 				}
 			}
 		}
 
 		a.mu.Lock()
-		toolEntry.Output = string(out)
+		toolEntry.setOutput(finalOut)
 		toolEntry.Status = status
 		toolEntry.EndedAt = ended
 		toolEntry.ExitCode = &exitCode
@@ -645,8 +684,19 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 		} else {
 			a.lastAct = Activity{State: "done"}
 		}
+
+		var nextTurn *ConversationTurn
+		var nextItem *queuedPrompt
+		if !aborted {
+			nextTurn, nextItem = a.dequeueNextPromptLocked()
+		}
 		a.mu.Unlock()
 		a.requestRedraw()
+		go a.probeGitBranchAsync()
+
+		if nextTurn != nil && nextItem != nil {
+			go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
+		}
 	}()
 }
 

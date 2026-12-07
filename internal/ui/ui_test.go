@@ -231,15 +231,15 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 	// Queue second prompt while first is still running and waiting for permission.
 	app.SubmitPrompt("queued follow-up")
 
-	// Wait for bottom Dock permission panel to replace composer without any Layer modal, then press 'y'!
+	// Wait for in-place tool approval (`[ask]`) and Dock hint strip while composer stays seated, then press 'y'!
 	deadline := time.Now().Add(2 * time.Second)
 	sawPermAsk := false
 	for time.Now().Before(deadline) {
 		v := app.SnapshotView()
 		rendered := tern.Plain(v, 100)
-		if strings.Contains(rendered, "awaiting approval") && strings.Contains(rendered, "Approval needed") {
+		if strings.Contains(rendered, "[ask]") && strings.Contains(rendered, "Approval needed") {
 			if v.Layer != nil {
-				t.Fatalf("expected inline Dock tool approval without blocking Layer modal, got Layer: %v", v.Layer)
+				t.Fatalf("expected in-place tool approval without blocking Layer modal, got Layer: %v", v.Layer)
 			}
 			sawPermAsk = true
 			if err := app.HandleKey(tern.Key{Name: "y", Text: "y"}); err != nil {
@@ -250,7 +250,7 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !sawPermAsk {
-		t.Fatal("expected inline Dock permission panel before approving")
+		t.Fatal("expected in-place tool approval card before approving")
 	}
 	close(releaseFirstTurn)
 
@@ -331,11 +331,14 @@ func TestZeroLatencyModelPickerWithoutBackendSpawn(t *testing.T) {
 	start := time.Now()
 	app.OpenConfigPicker("model", "Select Model", "model", "Search models…")
 	v := app.SnapshotView()
-	if v.Layer != nil {
-		t.Fatalf("expected model picker to render inline in Dock rather than Layer, got Layer: %v", v.Layer)
+	if v.Layer == nil {
+		t.Fatal("expected model picker to open in centered Layer overlay")
 	}
-	if !strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Select Model") {
-		t.Fatal("expected model picker to open immediately inside Dock")
+	if !strings.Contains(tern.Plain(tern.View{Layer: v.Layer}, 120), "Select Model") {
+		t.Fatal("expected native ui.Picker in Layer overlay")
+	}
+	if !strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Ask Antigravity anything…") {
+		t.Fatal("expected bottom Dock composer to stay anchored without layout shift while picker overlay is open")
 	}
 	if backendCalls != 0 {
 		t.Fatalf("expected 0 backend spawns when opening model picker, got %d", backendCalls)
@@ -366,11 +369,17 @@ func TestPerModelThinkingLevelsCarbonClampingAndOrchestrator(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	// 1. Neon supports xhigh ("Extra") inside the inline Dock picker.
+	// 1. Neon supports xhigh ("Extra") inside the centered Layer `ui.Picker`.
 	app.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-	neonDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if !strings.Contains(neonDock, "Extra") || !strings.Contains(neonDock, "xhigh") {
-		t.Fatalf("expected Neon thinking level picker to include Extra/xhigh, got:\n%s", neonDock)
+	neonLayer := app.SnapshotView().Layer
+	neonPicker := tern.Plain(tern.View{Layer: neonLayer}, 120)
+	if !strings.Contains(neonPicker, "Extra") {
+		t.Fatalf("expected Neon thinking level picker to include Extra, got:\n%s", neonPicker)
+	}
+	pickerProps := neonLayer.Node().Children[0].Node().Props
+	rawLayerJSON, err := json.Marshal(pickerProps)
+	if err != nil || !strings.Contains(string(rawLayerJSON), `"xhigh"`) {
+		t.Fatalf("expected Neon thinking level picker items/badges to carry xhigh value (err=%v), got: %s", err, string(rawLayerJSON))
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
 
@@ -383,13 +392,13 @@ func TestPerModelThinkingLevelsCarbonClampingAndOrchestrator(t *testing.T) {
 	}
 
 	app.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-	carbonDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if strings.Contains(carbonDock, "xhigh") || strings.Contains(carbonDock, "Extra") {
-		t.Fatalf("Carbon thinking level picker must NOT contain Extra/xhigh, got:\n%s", carbonDock)
+	carbonPicker := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if strings.Contains(carbonPicker, "xhigh") || strings.Contains(carbonPicker, "Extra") {
+		t.Fatalf("Carbon thinking level picker must NOT contain Extra/xhigh, got:\n%s", carbonPicker)
 	}
 	for _, want := range []string{"Low", "Medium", "High"} {
-		if !strings.Contains(carbonDock, want) {
-			t.Fatalf("expected Carbon thinking level picker to contain %s, got:\n%s", want, carbonDock)
+		if !strings.Contains(carbonPicker, want) {
+			t.Fatalf("expected Carbon thinking level picker to contain %s, got:\n%s", want, carbonPicker)
 		}
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
@@ -1428,7 +1437,7 @@ func TestLeakedTSPFrameScrubbedAndContextModal(t *testing.T) {
 		t.Fatalf("expected bulk TSP fragment scrubbed, got %q", got)
 	}
 
-	// 3. `/context` opens the inline Context Window panel inside Dock (no centered Layer modal).
+	// 3. `/context` opens the centered Context Window overlay in Layer while keeping Dock composer stationary.
 	app := ui.NewApp(context.Background(), ui.Options{
 		Cwd: t.TempDir(),
 		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
@@ -1438,13 +1447,13 @@ func TestLeakedTSPFrameScrubbedAndContextModal(t *testing.T) {
 	defer app.Shutdown()
 
 	app.SubmitPrompt("/context")
-	if app.SnapshotView().Layer != nil {
-		t.Fatal("expected /context to render inline in Dock rather than a Layer modal")
+	if app.SnapshotView().Layer == nil {
+		t.Fatal("expected /context to render as a centered Layer overlay")
 	}
-	dockCtxPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	layerCtxPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
 	for _, want := range []string{"Context Window", "Active Context", "Remaining", "Model Limit"} {
-		if !strings.Contains(dockCtxPlain, want) {
-			t.Fatalf("expected /context Dock panel to contain %q, got:\n%s", want, dockCtxPlain)
+		if !strings.Contains(layerCtxPlain, want) {
+			t.Fatalf("expected /context Layer overlay to contain %q, got:\n%s", want, layerCtxPlain)
 		}
 	}
 
@@ -2114,26 +2123,33 @@ func TestInlineToolPermissionApprovalAndTraceGrouping(t *testing.T) {
 		v := app.SnapshotView()
 		mainStr := tern.Plain(tern.View{Main: v.Main}, 140)
 		dockStr := tern.Plain(tern.View{Dock: v.Dock}, 140)
-		if strings.Contains(mainStr, "awaiting approval") && strings.Contains(dockStr, "Approval needed") && strings.Contains(dockStr, "go vet ./...") {
+		if strings.Contains(mainStr, "[ask]") && strings.Contains(mainStr, "go vet ./...") && strings.Contains(dockStr, "Approval needed") {
 			if v.Layer != nil {
-				t.Fatalf("expected inline tool approval NOT to block Layer with a modal, got Layer: %v", tern.Plain(tern.View{Layer: v.Layer}, 120))
+				t.Fatalf("expected in-place tool approval NOT to block Layer with a modal, got Layer: %v", tern.Plain(tern.View{Layer: v.Layer}, 120))
 			}
-			// Transcript tool card must NOT render a duplicate [Allow]/[Deny] bar.
-			if strings.Contains(mainStr, "[Allow]") {
-				t.Fatalf("expected approval buttons only in Dock panel, not duplicated in Main tool card:\n%s", mainStr)
+			// Bottom composer must stay seated in place without being replaced!
+			if !strings.Contains(dockStr, "Queue a follow-up…") {
+				t.Fatalf("expected bottom composer to remain seated during in-place ToolAsk approval, got Dock:\n%s", dockStr)
 			}
-			// Verify exploration steps grouped into a KindTrace node inside the reply card.
+			// Verify exploration steps grouped into a KindTrace node and tool carries native `ask` prop.
 			mainKids := v.Main.Node().Children
 			foundTrace := false
+			foundToolAsk := false
 			for _, mk := range mainKids {
 				for _, rk := range mk.Node().Children {
 					if rk.Node().Kind == tern.KindTrace {
 						foundTrace = true
 					}
+					if rk.Node().Kind == tern.KindTool && rk.Node().Props["ask"] != nil {
+						foundToolAsk = true
+					}
 				}
 			}
 			if !foundTrace {
 				t.Fatalf("expected Thought + Read + Search grouped into ui.Trace, got:\n%s", mainStr)
+			}
+			if !foundToolAsk {
+				t.Fatalf("expected in-place ui.ToolAsk prop on asking tool card, got:\n%s", mainStr)
 			}
 			sawInlineAsk = true
 			_ = app.HandleKey(tern.Key{Name: "y", Text: "y"})
@@ -2215,20 +2231,34 @@ func TestNativePrefsModalAndArtifactDocComments(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	// 1. `/config` opens inline `ui.Prefs` panel in Dock synchronously (no centered Layer modal).
+	// 1. `/config` opens structured FormField/Select/Tabs/Switch controls inside a centered Layer overlay
+	// (never nesting `inset: 0` sheet kinds like `ui.Prefs` or `ui.Picker` inside `ui.Overlay`).
 	app.SubmitPrompt("/config")
-	if app.SnapshotView().Layer != nil {
-		t.Fatal("expected /config to open in Dock rather than Layer")
+	cfgLayer := app.SnapshotView().Layer
+	if cfgLayer == nil {
+		t.Fatal("expected /config to open in centered Layer overlay")
 	}
-	prefsPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	var assertNoSheetInsideOverlay func(el tern.Element, insideOverlay bool)
+	assertNoSheetInsideOverlay = func(el tern.Element, insideOverlay bool) {
+		n := el.Node()
+		if insideOverlay && (n.Kind == tern.KindPrefs || n.Kind == tern.KindPicker) {
+			t.Fatalf("sheet kind %q must never be nested inside ui.Overlay (collapses card height to 0px)", n.Kind)
+		}
+		nextOverlay := insideOverlay || n.Kind == tern.KindOverlay
+		for _, ch := range n.Children {
+			assertNoSheetInsideOverlay(ch, nextOverlay)
+		}
+	}
+	assertNoSheetInsideOverlay(cfgLayer, false)
+	prefsPlain := tern.Plain(tern.View{Layer: cfgLayer}, 120)
 	for _, want := range []string{"Antigravity Settings", "Reasoning & Execution", "Agent Mode", "Transcript Display"} {
 		if !strings.Contains(prefsPlain, want) {
-			t.Fatalf("expected /config Dock panel to contain %q, got:\n%s", want, prefsPlain)
+			t.Fatalf("expected /config Layer overlay to contain %q, got:\n%s", want, prefsPlain)
 		}
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
-	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Antigravity Settings") {
-		t.Fatal("expected Escape to close /config Dock panel and restore composer")
+	if app.SnapshotView().Layer != nil {
+		t.Fatal("expected Escape to close /config Layer overlay")
 	}
 
 	// 2. Load session with artifact, open `/artifact`, add margin comment, and press Enter to send feedback.
@@ -2726,10 +2756,10 @@ func TestDockElicitationCustomInputFocusAndZeroComposerLeak(t *testing.T) {
 		t.Fatal("expected composer to be replaced while question panel is active")
 	}
 
-	// Press 'o' (or Down past choices) to enter custom answer input -> focus moves to `dock.wrap.elic.body.other_in`.
+	// Press 'o' (or Down past choices) to enter custom answer input -> focus moves to `dock.wrap.elic.body.questions.q0.other`.
 	_ = app.HandleKey(tern.Key{Name: "o", Text: "o"})
-	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.other_in" {
-		t.Fatalf("custom input focus = %q, want dock.wrap.elic.body.other_in", got)
+	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.questions.q0.other" {
+		t.Fatalf("custom input focus = %q, want dock.wrap.elic.body.questions.q0.other", got)
 	}
 
 	// Type custom Chinese + English text and edit with Left + insert; verify Up returns to choices, Down re-enters.
@@ -2743,8 +2773,8 @@ func TestDockElicitationCustomInputFocusAndZeroComposerLeak(t *testing.T) {
 		t.Fatalf("after Up from custom input, focus = %q, want empty focus", got)
 	}
 	_ = app.HandleKey(tern.Key{Name: "down"})
-	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.other_in" {
-		t.Fatalf("after Down back into custom input, focus = %q, want dock.wrap.elic.body.other_in", got)
+	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.questions.q0.other" {
+		t.Fatalf("after Down back into custom input, focus = %q, want dock.wrap.elic.body.questions.q0.other", got)
 	}
 	_ = app.HandleKey(tern.Key{Name: "enter"})
 
@@ -2779,31 +2809,31 @@ func TestInlineDockUsagePickerNoLeakAndAutocompleteAnchor(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	// 1. `/usage` opens inline in Dock (no centered Layer modal) and closes cleanly on Esc.
+	// 1. `/usage` opens as a centered Layer overlay while keeping Dock composer stationary, and closes cleanly on Esc.
 	app.SubmitPrompt("/usage")
 	vUsage := app.SnapshotView()
-	if vUsage.Layer != nil {
-		t.Fatalf("expected /usage to render inline in Dock with nil Layer, got Layer: %v", vUsage.Layer)
+	if vUsage.Layer == nil {
+		t.Fatal("expected /usage to render as a centered Layer overlay")
 	}
-	if !strings.Contains(tern.Plain(tern.View{Dock: vUsage.Dock}, 120), "Account Quota") {
-		t.Fatalf("expected Account Quota Dock panel, got:\n%s", tern.Plain(tern.View{Dock: vUsage.Dock}, 120))
+	if !strings.Contains(tern.Plain(tern.View{Layer: vUsage.Layer}, 120), "Account Quota") {
+		t.Fatalf("expected Account Quota Layer overlay, got:\n%s", tern.Plain(tern.View{Layer: vUsage.Layer}, 120))
 	}
 	if got := app.FocusSyncForTest(); got != "" {
 		t.Fatalf("focus while /usage open = %q, want empty", got)
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
 
-	// 2. `/model` picker focuses `dock.wrap.picker.body.search`, filters items, and never leaks into Composer.
+	// 2. `/model` picker focuses `layer.picker`, filters items, and never leaks into Composer.
 	app.OpenConfigPicker("model", "Select Model", "model", "Search models…")
-	if got := app.FocusSyncForTest(); got != "dock.wrap.picker.body.search" {
-		t.Fatalf("picker focus = %q, want dock.wrap.picker.body.search", got)
+	if got := app.FocusSyncForTest(); got != "layer.picker" {
+		t.Fatalf("picker focus = %q, want layer.picker", got)
 	}
 	for _, r := range "sonnet" {
 		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
 	}
-	pickerDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
-	if !strings.Contains(pickerDock, "Sonnet") || strings.Contains(pickerDock, "Hydrogen") {
-		t.Fatalf("expected picker filter 'sonnet' to narrow model rows, got:\n%s", pickerDock)
+	pickerLayer := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if !strings.Contains(pickerLayer, "Sonnet") || strings.Contains(pickerLayer, "Hydrogen") {
+		t.Fatalf("expected picker filter 'sonnet' to narrow model rows, got:\n%s", pickerLayer)
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
 	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
@@ -2825,5 +2855,531 @@ func TestInlineDockUsagePickerNoLeakAndAutocompleteAnchor(t *testing.T) {
 	anchorMap, _ := ovProps["anchor"].(map[string]any)
 	if anchorMap["node"] != "dock.wrap.composer" || anchorMap["side"] != "above" {
 		t.Fatalf("expected autocomplete anchored above dock.wrap.composer, got %#v", ovProps["anchor"])
+	}
+}
+
+func TestGrillMeLongOptionSplitAndNoPromptTruncation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	elicReplyCh := make(chan map[string]any, 1)
+	longPrompt := "当命令或文件修改完成后的推理空窗期（通常需要等待两到八秒让大模型消化长输出并生成下一跳动作），你更希望过渡态反馈以哪种方式呈现以消除卡死感？"
+	longRecommended := "(Recommended) 对话流末尾内联跟进：当工具刚结束、模型尚未吐出下一跳内容时，紧接在该工具卡片正下方展示轻量呼吸态指示，彻底消除底部输入框高度跳动"
+	longSecondary := "底部状态条全程常驻 —— 整轮运行期间固定保留输入框上方的状态行与累计总耗时"
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						elicReplyCh <- msg
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "grill-long-sess"}})
+					case "session/prompt":
+						go func(reqID any) {
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "grill-long-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "tc-ask-long",
+										"name":          "ask_question",
+										"status":        "in_progress",
+									},
+								},
+							})
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "elic-long-1",
+								"method":  "elicitation/create",
+								"params": map[string]any{
+									"sessionId":  "grill-long-sess",
+									"toolCallId": "tc-ask-long",
+									"title":      "Grill-Me Alignment",
+									"requestedSchema": map[string]any{
+										"type":     "object",
+										"required": []string{"q0"},
+										"properties": map[string]any{
+											"q0": map[string]any{
+												"title": longPrompt,
+												"oneOf": []map[string]any{
+													{"const": longRecommended, "title": longRecommended},
+													{"const": longSecondary, "title": longSecondary},
+												},
+											},
+										},
+									},
+								},
+							})
+							ans := <-elicReplyCh
+							elicReplyCh <- ans
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "grill-long-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call_update",
+										"toolCallId":    "tc-ask-long",
+										"status":        "completed",
+									},
+								},
+							})
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	app.SubmitPrompt("/grill-me")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 200), "对话流末尾内联跟进") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify native `ui.Questions` splits headline ("对话流末尾内联跟进") + full detail ("Recommended · 当工具刚结束...") without truncation!
+	var qProps map[string]any
+	var walkFindQuestions func(n tern.Node)
+	walkFindQuestions = func(n tern.Node) {
+		if n.Kind == tern.KindQuestions {
+			qProps = n.Props
+			return
+		}
+		for _, ch := range n.Children {
+			walkFindQuestions(ch.Node())
+		}
+	}
+	walkFindQuestions(app.SnapshotView().Dock.Node())
+	if qProps == nil {
+		t.Fatal("expected native KindQuestions node in Dock")
+	}
+	qPropsJSON, err := json.Marshal(qProps)
+	if err != nil {
+		t.Fatalf("marshal questions props: %v", err)
+	}
+	dockJSONStr := string(qPropsJSON)
+	for _, want := range []string{
+		`"label":"对话流末尾内联跟进"`,
+		`彻底消除底部输入框高度跳动`,
+		`"label":"底部状态条全程常驻"`,
+		`整轮运行期间固定保留输入框上方的状态行与累计总耗时`,
+	} {
+		if !strings.Contains(dockJSONStr, want) {
+			t.Fatalf("expected native ui.Questions props JSON to contain %s without truncation, got:\n%s", want, dockJSONStr)
+		}
+	}
+
+	// Recommended option is pre-selected even when split with detail; press Enter to confirm!
+	_ = app.HandleKey(tern.Key{Name: "enter"})
+	select {
+	case reply := <-elicReplyCh:
+		res, _ := reply["result"].(map[string]any)
+		content, _ := res["content"].(map[string]any)
+		if res["action"] != "accept" || content["q0"] != longRecommended {
+			t.Fatalf("expected full un-truncated recommended const value returned, got %#v", reply)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for long-option elicitation reply")
+	}
+
+	// Verify archived transcript summary card preserves the full >70-rune prompt without 56-char ellipsis!
+	deadline = time.Now().Add(2 * time.Second)
+	sawFullArchived := false
+	for time.Now().Before(deadline) {
+		mainPlain := tern.Plain(tern.View{Main: app.SnapshotView().Main}, 240)
+		if strings.Contains(mainPlain, "以消除卡死感？") && strings.Contains(mainPlain, "对话流末尾内联跟进") {
+			sawFullArchived = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sawFullArchived {
+		t.Fatalf("expected archived question summary to preserve full prompt without truncation, got:\n%s", tern.Plain(tern.View{Main: app.SnapshotView().Main}, 240))
+	}
+}
+
+func TestPostToolInlineFollowupWorkingAndCollapsedToggle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	toolDoneGate := make(chan struct{})
+	resumeTurnGate := make(chan struct{})
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					_ = json.Unmarshal(line, &msg)
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "gap-sess"}})
+					case "session/prompt":
+						go func(reqID any) {
+							var lines []string
+							for i := 1; i <= 12; i++ {
+								lines = append(lines, "line-"+string(rune('A'+i-1)))
+							}
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "gap-sess",
+									"update": map[string]any{
+										"sessionUpdate": "tool_call",
+										"toolCallId":    "cmd-1",
+										"name":          "run_command",
+										"kind":          "execute",
+										"title":         "Run suite",
+										"status":        "completed",
+										"args":          map[string]any{"CommandLine": "go test ./internal/acp/... -count=1 -race -v -run TestUnifiedDiff"},
+										"rawOutput":     map[string]any{"output": strings.Join(lines, "\n"), "exit_code": 0},
+									},
+								},
+							})
+							close(toolDoneGate)
+							<-resumeTurnGate
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"method":  "session/update",
+								"params": map[string]any{
+									"sessionId": "gap-sess",
+									"update": map[string]any{
+										"sessionUpdate": "agent_message_chunk",
+										"content":       map[string]any{"type": "text", "text": "All tests passed cleanly."},
+									},
+								},
+							})
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	app.SubmitPrompt("run tests")
+	<-toolDoneGate
+
+	// 1. During the post-command LLM TTFT gap, Main renders `tagy.inline.working` ("Thinking…")
+	// directly below the completed single-line collapsed tool card!
+	deadline := time.Now().Add(2 * time.Second)
+	var toolNode tern.Node
+	foundInlineWorking := false
+	for time.Now().Before(deadline) {
+		v := app.SnapshotView()
+		for _, mk := range v.Main.Node().Children {
+			for _, rk := range mk.Node().Children {
+				n := rk.Node()
+				if n.Kind == tern.KindTool {
+					toolNode = n
+				}
+				if n.Props["role"] == "tagy.inline.working" {
+					foundInlineWorking = true
+				}
+			}
+		}
+		if foundInlineWorking && toolNode.Kind == tern.KindTool {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !foundInlineWorking {
+		t.Fatalf("expected inline post-tool Thinking indicator during LLM gap, got:\n%s", tern.Plain(app.SnapshotView(), 140))
+	}
+	if collapsed, _ := toolNode.Props["collapsed"].(bool); !collapsed {
+		t.Fatalf("expected completed command card to collapse cleanly to single line, got props: %#v", toolNode.Props)
+	}
+	if toolNode.Props["preview"] != nil {
+		t.Fatalf("expected completed collapsed command card to have nil outer preview tail, got %#v", toolNode.Props["preview"])
+	}
+
+	// 2. Simulate user clicking to expand (`Collapsed: false`) and then collapse (`Collapsed: true`) via `OnToggle`!
+	if toolNode.Handlers.OnToggle == nil {
+		t.Fatal("expected OnToggle handler on tool card")
+	}
+	toolNode.Handlers.OnToggle(&tern.Toggle{Collapsed: false})
+	expandedView := app.SnapshotView()
+	expandedPlain := tern.Plain(tern.View{Main: expandedView.Main}, 140)
+	if !strings.Contains(expandedPlain, "line-A") || !strings.Contains(expandedPlain, "line-L") {
+		t.Fatalf("expected expanded command card to show full unclamped 12-line output (no 8-line cap), got:\n%s", expandedPlain)
+	}
+	toolNode.Handlers.OnToggle(&tern.Toggle{Collapsed: true})
+	var recollapsed bool
+	for _, mk := range app.SnapshotView().Main.Node().Children {
+		for _, rk := range mk.Node().Children {
+			if rk.Node().Kind == tern.KindTool {
+				recollapsed, _ = rk.Node().Props["collapsed"].(bool)
+			}
+		}
+	}
+	if !recollapsed {
+		t.Fatal("expected Toggle{Collapsed: true} to cleanly re-collapse tool card")
+	}
+
+	// 3. Once the next chunk arrives and turn finishes, inline working indicator disappears seamlessly.
+	close(resumeTurnGate)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(tern.Plain(tern.View{Main: app.SnapshotView().Main}, 140), "All tests passed cleanly.") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, mk := range app.SnapshotView().Main.Node().Children {
+		for _, rk := range mk.Node().Children {
+			if rk.Node().Props["role"] == "tagy.inline.working" {
+				t.Fatal("expected inline working indicator to be removed once message arrives")
+			}
+		}
+	}
+}
+
+func TestBangCommandAutoContinuesQueuedPrompt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	dequeuedPromptCh := make(chan string, 1)
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					_ = json.Unmarshal(line, &msg)
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "bang-q-sess"}})
+					case "session/prompt":
+						blocks, _ := params["prompt"].([]any)
+						if len(blocks) > 0 {
+							b0, _ := blocks[0].(map[string]any)
+							txt, _ := b0["text"].(string)
+							dequeuedPromptCh <- txt
+						}
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	// Start a local `!` shell command and immediately queue a follow-up LLM prompt while running.
+	app.SubmitPrompt("!echo bang-stream-check")
+	app.SubmitPrompt("follow-up after bang")
+
+	select {
+	case got := <-dequeuedPromptCh:
+		if got != "follow-up after bang" {
+			t.Fatalf("dequeued prompt = %q, want follow-up after bang", got)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for queued prompt to auto-run after !<cmd> finished")
+	}
+}
+
+func TestResumePickerMountsDirectlyInLayerFromWelcome(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	workspace := t.TempDir()
+	listGate := make(chan struct{})
+	loadedSessionCh := make(chan string, 1)
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: workspace,
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					_ = json.Unmarshal(line, &msg)
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"protocolVersion": 1,
+								"agentInfo":       map[string]any{"name": "agy", "version": "2.1.0"},
+							},
+						})
+					case "session/list":
+						<-listGate
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"sessions": []map[string]any{
+									{
+										"sessionId": "prev-conv-1",
+										"title":     "Fix UI/UX modals and Windows spawn isolation",
+										"cwd":       workspace,
+										"updatedAt": "2026-12-07T06:40:00Z",
+									},
+								},
+							},
+						})
+					case "session/load":
+						sid, _ := params["sessionId"].(string)
+						loadedSessionCh <- sid
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": sid},
+						})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	// 1. Trigger `/resume` from a fresh Welcome screen (`len(turns) == 0`).
+	app.SubmitPrompt("/resume")
+
+	deadline := time.Now().Add(2 * time.Second)
+	var loadingNode tern.Node
+	for time.Now().Before(deadline) {
+		v := app.SnapshotView()
+		if v.Layer != nil && len(v.Layer.Node().Children) > 0 {
+			loadingNode = v.Layer.Node().Children[0].Node()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if loadingNode.Kind != tern.KindPicker {
+		t.Fatalf("expected ui.Picker mounted directly at Layer root (not wrapped in ui.Overlay), got kind=%q", loadingNode.Kind)
+	}
+	if loadingNode.Props["state"] != "loading" || loadingNode.Props["size"] != "lg" || loadingNode.Props["preview"] != "none" {
+		t.Fatalf("unexpected loading picker props: state=%v size=%v preview=%v", loadingNode.Props["state"], loadingNode.Props["size"], loadingNode.Props["preview"])
+	}
+	// Pressing Enter while still loading must not prematurely dismiss the picker.
+	_ = app.HandleKey(tern.Key{Name: "enter"})
+	if app.SnapshotView().Layer == nil {
+		t.Fatal("Enter during loading should not close the resume picker")
+	}
+
+	// 2. Unblock `session/list` and verify ready picker state + preview + card details.
+	close(listGate)
+	deadline = time.Now().Add(2 * time.Second)
+	var readyNode tern.Node
+	for time.Now().Before(deadline) {
+		v := app.SnapshotView()
+		if v.Layer != nil && len(v.Layer.Node().Children) > 0 {
+			n := v.Layer.Node().Children[0].Node()
+			if n.Props["state"] == "ready" {
+				readyNode = n
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if readyNode.Kind != tern.KindPicker {
+		t.Fatalf("expected ready root kind=%q, got %q", tern.KindPicker, readyNode.Kind)
+	}
+	if readyNode.Props["layout"] != "cards" || readyNode.Props["preview"] != "side" {
+		t.Fatalf("expected cards layout with side preview, got layout=%v preview=%v", readyNode.Props["layout"], readyNode.Props["preview"])
+	}
+	layerPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 140)
+	if !strings.Contains(layerPlain, "Fix UI/UX modals and Windows spawn isolation") {
+		t.Fatalf("expected session title in resume picker, got:\n%s", layerPlain)
+	}
+
+	// 3. Pressing Enter loads the selected previous session cleanly.
+	_ = app.HandleKey(tern.Key{Name: "enter"})
+	select {
+	case sid := <-loadedSessionCh:
+		if sid != "prev-conv-1" {
+			t.Fatalf("loaded session = %q, want prev-conv-1", sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Enter to load selected session")
 	}
 }

@@ -404,44 +404,51 @@ type SessionUpdate struct {
 	ConfigOptions     []ConfigOption
 	Plan              []PlanEntry
 	ToolCall          *ToolCallPayload
-	Raw               json.RawMessage
+}
+
+type wireUpdateBody struct {
+	SessionUpdate     UpdateKind      `json:"sessionUpdate"`
+	Content           json.RawMessage `json:"content,omitempty"`
+	Title             string          `json:"title,omitempty"`
+	CurrentModeID     string          `json:"currentModeId,omitempty"`
+	Used              int64           `json:"used,omitempty"`
+	Size              int64           `json:"size,omitempty"`
+	AvailableCommands []SlashCommand  `json:"availableCommands,omitempty"`
+	ConfigOptions     []ConfigOption  `json:"configOptions,omitempty"`
+	Entries           []PlanEntry     `json:"entries,omitempty"`
+
+	// Tool call fields decoded in the same single pass to avoid triple-unmarshaling large outputs.
+	ToolCallID string          `json:"toolCallId,omitempty"`
+	Name       string          `json:"name,omitempty"`
+	Kind       string          `json:"kind,omitempty"`
+	Status     string          `json:"status,omitempty"`
+	Args       map[string]any  `json:"args,omitempty"`
+	Locations  []ToolLocation  `json:"locations,omitempty"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+	RawOutput  json.RawMessage `json:"rawOutput,omitempty"`
 }
 
 type wireSessionUpdateParams struct {
-	SessionID string          `json:"sessionId"`
-	Update    json.RawMessage `json:"update"`
+	SessionID string         `json:"sessionId"`
+	Update    wireUpdateBody `json:"update"`
 }
 
-// ParseSessionUpdate decodes the wire `session/update` notification payload.
+// ParseSessionUpdate decodes the wire `session/update` notification payload in a single pass.
 func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 	var env wireSessionUpdateParams
 	if err := json.Unmarshal(params, &env); err != nil {
 		return SessionUpdate{}, fmt.Errorf("decode session/update envelope: %w", err)
 	}
-	var head struct {
-		SessionUpdate     UpdateKind      `json:"sessionUpdate"`
-		Content           json.RawMessage `json:"content,omitempty"`
-		Title             string          `json:"title,omitempty"`
-		CurrentModeID     string          `json:"currentModeId,omitempty"`
-		Used              int64           `json:"used,omitempty"`
-		Size              int64           `json:"size,omitempty"`
-		AvailableCommands []SlashCommand  `json:"availableCommands,omitempty"`
-		ConfigOptions     []ConfigOption  `json:"configOptions,omitempty"`
-		Entries           []PlanEntry     `json:"entries,omitempty"`
-	}
-	if err := json.Unmarshal(env.Update, &head); err != nil {
-		return SessionUpdate{}, fmt.Errorf("decode session/update body: %w", err)
-	}
+	body := env.Update
 	u := SessionUpdate{
 		SessionID: env.SessionID,
-		Kind:      head.SessionUpdate,
-		Raw:       env.Update,
+		Kind:      body.SessionUpdate,
 	}
-	switch head.SessionUpdate {
+	switch body.SessionUpdate {
 	case UpdateAgentMessageChunk, UpdateAgentThoughtChunk, UpdateUserMessageChunk:
-		if len(head.Content) > 0 && string(head.Content) != "null" {
+		if len(body.Content) > 0 && string(body.Content) != "null" {
 			var payload TextPayload
-			if err := json.Unmarshal(head.Content, &payload); err == nil {
+			if err := json.Unmarshal(body.Content, &payload); err == nil {
 				if strings.EqualFold(payload.Type, "image") && payload.Data != "" {
 					u.ImageData = payload.Data
 					u.ImageMime = payload.MimeType
@@ -451,24 +458,39 @@ func ParseSessionUpdate(params json.RawMessage) (SessionUpdate, error) {
 			}
 		}
 	case UpdateToolCall, UpdateToolCallUpdate:
-		var tc ToolCallPayload
-		if err := json.Unmarshal(env.Update, &tc); err != nil {
-			return SessionUpdate{}, fmt.Errorf("decode tool_call update: %w", err)
+		tc := ToolCallPayload{
+			SessionUpdate: string(body.SessionUpdate),
+			ToolCallID:    body.ToolCallID,
+			Name:          body.Name,
+			Title:         body.Title,
+			Kind:          body.Kind,
+			Status:        body.Status,
+			Args:          body.Args,
+			Locations:     body.Locations,
+			RawInput:      body.RawInput,
+			RawOutput:     body.RawOutput,
+		}
+		if len(body.Content) > 0 && string(body.Content) != "null" {
+			var tcContent []ToolContent
+			if err := json.Unmarshal(body.Content, &tcContent); err != nil {
+				return SessionUpdate{}, fmt.Errorf("decode tool_call content: %w", err)
+			}
+			tc.Content = tcContent
 		}
 		u.ToolCall = &tc
 	case UpdatePlan:
-		u.Plan = head.Entries
+		u.Plan = body.Entries
 	case UpdateAvailableCommands:
-		u.AvailableCommands = head.AvailableCommands
+		u.AvailableCommands = body.AvailableCommands
 	case UpdateConfigOptions:
-		u.ConfigOptions = head.ConfigOptions
+		u.ConfigOptions = body.ConfigOptions
 	case UpdateCurrentMode:
-		u.CurrentModeID = head.CurrentModeID
+		u.CurrentModeID = body.CurrentModeID
 	case UpdateSessionInfo:
-		u.Title = head.Title
+		u.Title = body.Title
 	case UpdateUsage:
-		u.UsedTokens = head.Used
-		u.ContextSize = head.Size
+		u.UsedTokens = body.Used
+		u.ContextSize = body.Size
 	}
 	return u, nil
 }

@@ -27,8 +27,6 @@ end
 local building = false
 local stamping = false
 local unloaded = false
-local pendingSourceCheck = false
-local pollTicks = 0
 local cachedTagyPath: string? = if fileExistsSafe(TAGY_EXE) then TAGY_EXE else nil
 local cachedShimReady = fileExistsSafe(SHIM_AGY_EXE)
 local cachedAgyPath: string? = nil
@@ -627,7 +625,6 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 			spec.args = directArgs
 		end
 	end
-	pendingSourceCheck = true
 	return spec
 end)
 
@@ -635,21 +632,17 @@ tern.on("unload", function()
 	unloaded = true
 end)
 
--- Watch for explicit rebuild requests sent by `window.luau` via `tern.kv`,
--- and incrementally re-verify Go sources in <1.5ms slices so `spawn` never stalls.
+-- Watch for explicit rebuild requests sent by `window.luau` via `tern.kv`.
+-- Source SHA-256 verification runs only on plugin load/reload and explicit
+-- rebuild requests so steady-state runtime incurs zero background disk I/O.
 local function pollRebuildRequests()
 	if unloaded or IS_IOS then
 		return
 	end
-	pollTicks += 1
 	local ok, req = pcall(tern.kv.get, "rebuild_request")
 	if ok and req ~= nil then
-		pendingSourceCheck = false
 		pcall(tern.kv.set, "rebuild_request", nil)
 		ensureBinaryAsync(true)
-	elseif pendingSourceCheck or (pollTicks % 6 == 0) then
-		pendingSourceCheck = false
-		ensureBinaryAsync(false)
 	end
 	tern.timer(2500, function()
 		pollRebuildRequests()

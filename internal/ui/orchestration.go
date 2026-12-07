@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,23 +41,52 @@ type parentSessionCrumb struct {
 	Label     string
 }
 
-// SyncArtifactsFromDisk scans `<brainRoot>/<sessionID>/` for user-facing `.md`
-// artifacts (such as `teamwork_prompt_*.md` or `implementation_plan.md`).
-func (a *App) syncArtifactsLocked() bool {
-	if strings.TrimSpace(a.sessionID) == "" {
-		return false
+type artifactScanSnapshot struct {
+	sessionID string
+	dir       string
+	stamps    map[string]fileStamp
+}
+
+func cloneArtifactSnapshot(in artifactScanSnapshot) artifactScanSnapshot {
+	return artifactScanSnapshot{
+		sessionID: in.sessionID,
+		dir:       in.dir,
+		stamps:    maps.Clone(in.stamps),
 	}
-	dir := locateSessionBrainDir(a.sessionID, a.opts.BrainRoots)
-	if dir == "" {
-		return false
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
+}
+
+func probeArtifactsFromDisk(sessionID string, extraBrainRoots []string, prev artifactScanSnapshot) (next artifactScanSnapshot, found []SessionArtifact, newestNano int64, changed bool) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return artifactScanSnapshot{}, nil, 0, len(prev.stamps) > 0
 	}
 
-	var found []SessionArtifact
-	var newestNano int64
+	dir := ""
+	if prev.sessionID == sid && prev.dir != "" {
+		if info, err := os.Stat(prev.dir); err == nil && info.IsDir() {
+			dir = prev.dir
+		}
+	}
+	if dir == "" {
+		dir = locateSessionBrainDir(sid, extraBrainRoots)
+	}
+	if dir == "" {
+		return artifactScanSnapshot{sessionID: sid}, nil, 0, len(prev.stamps) > 0
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return prev, nil, 0, false
+	}
+
+	type mdCandidate struct {
+		name    string
+		mdPath  string
+		modTime time.Time
+	}
+	var candidates []mdCandidate
+	stamps := make(map[string]fileStamp)
+
 	for _, ent := range entries {
 		if ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
 			continue
@@ -64,15 +94,36 @@ func (a *App) syncArtifactsLocked() bool {
 		if !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
 			continue
 		}
-		mdPath := filepath.Join(dir, ent.Name())
-		info, err := ent.Info()
-		if err != nil {
+		info, iErr := ent.Info()
+		if iErr != nil {
 			continue
 		}
-		metaPath := mdPath + ".metadata.json"
+		mdPath := filepath.Join(dir, ent.Name())
+		stamps[ent.Name()] = fileStamp{size: info.Size(), modNano: info.ModTime().UnixNano()}
+		if metaSt, ok := statStamp(mdPath + ".metadata.json"); ok {
+			stamps[ent.Name()+".metadata.json"] = metaSt
+		}
+		candidates = append(candidates, mdCandidate{
+			name:    ent.Name(),
+			mdPath:  mdPath,
+			modTime: info.ModTime(),
+		})
+	}
+
+	next = artifactScanSnapshot{
+		sessionID: sid,
+		dir:       dir,
+		stamps:    stamps,
+	}
+	if prev.sessionID == sid && prev.dir == dir && maps.Equal(prev.stamps, stamps) {
+		return next, nil, 0, false
+	}
+
+	for _, cand := range candidates {
+		metaPath := cand.mdPath + ".metadata.json"
 		summary := ""
-		reqFeedback := strings.HasPrefix(strings.ToLower(ent.Name()), "teamwork_prompt_") ||
-			strings.Contains(strings.ToLower(ent.Name()), "plan")
+		lowerName := strings.ToLower(cand.name)
+		reqFeedback := strings.HasPrefix(lowerName, "teamwork_prompt_") || strings.Contains(lowerName, "plan")
 		userFacing := true
 
 		if rawMeta, mErr := os.ReadFile(metaPath); mErr == nil {
@@ -94,20 +145,19 @@ func (a *App) syncArtifactsLocked() bool {
 		if !userFacing {
 			continue
 		}
-		rawBody, bErr := os.ReadFile(mdPath)
+		rawBody, bErr := os.ReadFile(cand.mdPath)
 		if bErr != nil {
 			continue
 		}
-		modTime := info.ModTime()
-		if modTime.UnixNano() > newestNano {
-			newestNano = modTime.UnixNano()
+		if cand.modTime.UnixNano() > newestNano {
+			newestNano = cand.modTime.UnixNano()
 		}
 		found = append(found, SessionArtifact{
-			Name:            ent.Name(),
-			Path:            mdPath,
+			Name:            cand.name,
+			Path:            cand.mdPath,
 			Summary:         summary,
 			RequestFeedback: reqFeedback,
-			UpdatedAt:       modTime,
+			UpdatedAt:       cand.modTime,
 			Content:         string(rawBody),
 		})
 	}
@@ -115,17 +165,58 @@ func (a *App) syncArtifactsLocked() bool {
 	sort.Slice(found, func(i, j int) bool {
 		return found[i].UpdatedAt.After(found[j].UpdatedAt)
 	})
+	return next, found, newestNano, true
+}
 
-	prevStamp := a.artifactsStamp
-	if newestNano == prevStamp && len(found) == len(a.artifacts) {
+// syncArtifactsUnlocked scans session Markdown artifacts outside `a.mu` and commits
+// any detected changes under a brief lock.
+func (a *App) syncArtifactsUnlocked() bool {
+	a.mu.Lock()
+	sid := a.sessionID
+	roots := slices.Clone(a.opts.BrainRoots)
+	prev := cloneArtifactSnapshot(a.artifactSnap)
+	a.mu.Unlock()
+
+	if strings.TrimSpace(sid) == "" {
 		return false
 	}
+	next, found, newestNano, changed := probeArtifactsFromDisk(sid, roots, prev)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sessionID != sid {
+		return false
+	}
+	a.artifactSnap = next
+	if !changed {
+		return false
+	}
+	return a.applyScannedArtifactsLocked(found, newestNano)
+}
+
+// syncArtifactsLocked refreshes session artifacts when the caller already holds `a.mu`.
+// Unchanged files incur zero `os.ReadFile` calls via `artifactSnap` stamp checks.
+func (a *App) syncArtifactsLocked() bool {
+	if strings.TrimSpace(a.sessionID) == "" {
+		return false
+	}
+	next, found, newestNano, changed := probeArtifactsFromDisk(a.sessionID, a.opts.BrainRoots, a.artifactSnap)
+	a.artifactSnap = next
+	if !changed {
+		return false
+	}
+	return a.applyScannedArtifactsLocked(found, newestNano)
+}
+
+func (a *App) applyScannedArtifactsLocked(found []SessionArtifact, newestNano int64) bool {
+	prevStamp := a.artifactsStamp
+	prevLen := len(a.artifacts)
 	a.artifacts = found
 	a.artifactsStamp = newestNano
 	if a.artifactModal.SelectedIndex >= len(found) {
 		a.artifactModal.SelectedIndex = 0
 	}
-	return true
+	return newestNano != prevStamp || len(found) != prevLen
 }
 
 func locateSessionBrainDir(sessionID string, extraBrainRoots []string) string {
@@ -150,8 +241,8 @@ func locateSessionBrainDir(sessionID string, extraBrainRoots []string) string {
 
 // OpenArtifactViewer opens the interactive Artifact Review sheet (`/artifact`, `Ctrl+R`).
 func (a *App) OpenArtifactViewer() {
+	a.syncArtifactsUnlocked()
 	a.mu.Lock()
-	a.syncArtifactsLocked()
 	if len(a.artifacts) == 0 {
 		a.enqueueToastLocked(ui.ToneInfo, "No artifacts in this conversation yet")
 		a.mu.Unlock()

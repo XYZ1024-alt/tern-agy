@@ -58,26 +58,30 @@ type Conn struct {
 	closed   bool
 	closeErr error
 
-	notifCh   chan notifItem
-	notifDone chan struct{}
-	readDone  chan struct{}
-	closeOnce sync.Once
+	notifMu       sync.RWMutex
+	notifClosed   bool
+	notifStopping chan struct{}
+	notifCh       chan notifItem
+	notifDone     chan struct{}
+	readDone      chan struct{}
+	closeOnce     sync.Once
 }
 
 // NewConn starts reading and dispatching JSON-RPC 2.0 frames over r and w.
 func NewConn(parent context.Context, r io.Reader, w io.WriteCloser, onReq RequestHandler, onNotif NotificationHandler) *Conn {
 	ctx, cancel := context.WithCancel(parent)
 	c := &Conn{
-		r:         r,
-		w:         w,
-		onReq:     onReq,
-		onNotif:   onNotif,
-		ctx:       ctx,
-		cancel:    cancel,
-		pending:   make(map[string]chan wireEnvelope),
-		notifCh:   make(chan notifItem, 256),
-		notifDone: make(chan struct{}),
-		readDone:  make(chan struct{}),
+		r:             r,
+		w:             w,
+		onReq:         onReq,
+		onNotif:       onNotif,
+		ctx:           ctx,
+		cancel:        cancel,
+		pending:       make(map[string]chan wireEnvelope),
+		notifStopping: make(chan struct{}),
+		notifCh:       make(chan notifItem, 256),
+		notifDone:     make(chan struct{}),
+		readDone:      make(chan struct{}),
 	}
 	go c.dispatchNotifications()
 	go c.readLoop()
@@ -212,14 +216,26 @@ func (c *Conn) writeJSON(v any) error {
 // FlushNotifications waits until all notifications queued before this call have
 // been delivered by the notification dispatcher goroutine.
 func (c *Conn) FlushNotifications(ctx context.Context) {
+	c.notifMu.RLock()
+	if c.notifClosed {
+		c.notifMu.RUnlock()
+		return
+	}
 	done := make(chan struct{})
 	select {
 	case c.notifCh <- notifItem{flush: done}:
+		c.notifMu.RUnlock()
+	case <-c.notifStopping:
+		c.notifMu.RUnlock()
+		return
 	case <-c.readDone:
+		c.notifMu.RUnlock()
 		return
 	case <-c.notifDone:
+		c.notifMu.RUnlock()
 		return
 	case <-ctx.Done():
+		c.notifMu.RUnlock()
 		return
 	}
 	select {
@@ -244,7 +260,11 @@ func (c *Conn) dispatchNotifications() {
 
 func (c *Conn) readLoop() {
 	defer func() {
+		close(c.notifStopping)
+		c.notifMu.Lock()
+		c.notifClosed = true
 		close(c.notifCh)
+		c.notifMu.Unlock()
 		<-c.notifDone
 		close(c.readDone)
 	}()

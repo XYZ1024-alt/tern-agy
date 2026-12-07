@@ -59,40 +59,54 @@
 	border-radius: 14px;
 	box-sizing: border-box;
 }
-.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.dock.panel'] .sf-item {
-	min-height: 34px;
-	padding: 6px 10px !important;
-	gap: 10px !important;
-	border-radius: 8px;
+
+/* Ensure questionnaire choices wrap multi-line copy cleanly with zero truncation. */
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.questions'],
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.questions'] :is(.sf-choice, .sf-q-choice, .sf-item, [class*='choice']) {
+	height: auto !important;
+	min-height: 0 !important;
+	white-space: normal !important;
 }
-.sf-region[data-surface='tagy.chat'] .sf-list[data-role='tagy.picker.list'] {
-	max-height: 276px !important;
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.questions'] :is(.sf-choice-label, .sf-choice-detail, .sf-item-label, .sf-item-detail, [class*='label'], [class*='detail']) {
+	white-space: normal !important;
+	overflow: visible !important;
+	text-overflow: clip !important;
+	overflow-wrap: anywhere !important;
+	word-break: break-word !important;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.inline.working'] {
+	padding: 4px 2px 2px;
+	opacity: 0.92;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.overlay.panel'] > .sf-ov-card > .sf-ov-body {
+	padding: 12px 18px 14px;
+	gap: 12px;
+	max-height: min(72vh, 580px);
 	overflow-y: auto;
 }
-.sf-region[data-surface='tagy.chat'] .sf-scroll[data-role='tagy.picker.preview'] {
-	border-left: 1px solid var(--l2);
-	padding: 2px 4px 4px 16px !important;
-}
+
 .sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] > .sf-ov-card {
-	width: min(736px, calc(100vw - 24px)) !important;
-	max-width: 736px !important;
+	width: min(520px, calc(100vw - 32px)) !important;
+	max-width: 520px !important;
 	margin-bottom: 6px !important;
 	border-radius: 12px !important;
 }
 .sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-list {
-	max-height: 272px !important;
+	max-height: 264px !important;
 	gap: 0 !important;
 	overflow-y: auto;
 }
 .sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-item {
-	height: 34px !important;
-	min-height: 34px !important;
+	height: 32px !important;
+	min-height: 32px !important;
 	box-sizing: border-box !important;
 	padding: 0 10px !important;
-	gap: 12px !important;
+	gap: 10px !important;
 	border-radius: 8px;
 }
 .sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-item-label {
-	min-width: 140px;
-	flex: none;
+	min-width: 112px;
+	flex: 0 1 auto;
 }

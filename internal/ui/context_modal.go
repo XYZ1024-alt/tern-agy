@@ -13,7 +13,7 @@ type contextModalState struct {
 	Open bool
 }
 
-// OpenContextModal opens the inline Context Window inspector in the Dock (`/context`
+// OpenContextModal opens the centered Context Window inspector overlay (`/context`
 // or clicking the context meter along the top of the composer).
 func (a *App) OpenContextModal() {
 	a.mu.Lock()
@@ -41,7 +41,7 @@ func (a *App) handleContextModalKeyLocked(k tern.Key) bool {
 	return true
 }
 
-func (a *App) buildContextDockPanelLocked() tern.Element {
+func (a *App) buildContextOverlayLocked() tern.Element {
 	if !a.contextModal.Open {
 		return nil
 	}
@@ -234,7 +234,17 @@ func (a *App) buildContextDockPanelLocked() tern.Element {
 		Children: footBtns,
 	}
 
-	return buildDockPanelCard("context_panel", ui.ToneNeutral, "layers", ui.Spans(ui.Span{T: "Context Window", S: "strong"}), ui.Rich{}, headEnd, foot, body...)
+	return ui.Overlay{
+		Common:   ui.Common{Key: "context_modal", Role: "tagy.overlay.panel"},
+		Anchor:   ui.AnchorCenter,
+		Size:     ui.SizeMD,
+		Modal:    true,
+		Icon:     "layers",
+		Head:     ui.Spans(ui.Span{T: "Context Window", S: "strong"}),
+		End:      headEnd,
+		Foot:     foot,
+		Children: body,
+	}
 }
 
 func estimateModelContextLimit(modelID string) int64 {

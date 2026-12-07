@@ -12,6 +12,7 @@ import (
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/stencil-hq/tern-sdk/go/tern"
+	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 func seedRealisticChatTurns(app *App) {
@@ -120,7 +121,9 @@ func applyGalleryScene(app *App, scene string) {
 		app.picker = &PickerMenu{
 			Title:       "Agent Skills",
 			Subtitle:    "3 loaded · Enter to insert into prompt",
-			Icon:        "sparkle",
+			Icon:        ui.IconSparkle,
+			Size:        ui.SizeLG,
+			Layout:      ui.LayoutCards,
 			Placeholder: "Search skills…",
 			Noun:        "skills",
 			Items: []PickerChoice{
@@ -147,6 +150,12 @@ func applyGalleryScene(app *App, scene string) {
 				},
 			},
 		}
+		app.mu.Unlock()
+		app.requestRedraw()
+
+	case "resume":
+		app.mu.Lock()
+		app.picker = sampleResumePickerMenu(false)
 		app.mu.Unlock()
 		app.requestRedraw()
 
@@ -193,15 +202,18 @@ func applyGalleryScene(app *App, scene string) {
 
 	case "permission":
 		app.mu.Lock()
+		tc := acp.ToolCallPayload{
+			ToolCallID: "perm-demo-1",
+			Name:       "run_command",
+			Kind:       "execute",
+			Title:      "Install dependencies with pnpm",
+			Status:     "ask",
+			Args:       map[string]any{"CommandLine": "pnpm install --frozen-lockfile"},
+		}
+		app.upsertToolCallLocked(tc, time.Now())
 		app.permQueue = []*pendingPermission{{
 			Req: acp.PermissionRequest{
-				ToolCall: acp.ToolCallPayload{
-					ToolCallID: "perm-demo-1",
-					Name:       "run_command",
-					Kind:       "execute",
-					Title:      "Install dependencies with pnpm",
-					Args:       map[string]any{"CommandLine": "pnpm install --frozen-lockfile"},
-				},
+				ToolCall: tc,
 				Options: []acp.PermissionOption{
 					{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
 					{OptionID: "allow_always", Name: "Always", Kind: "allow_always"},
@@ -210,6 +222,7 @@ func applyGalleryScene(app *App, scene string) {
 			},
 			ReplyCh: make(chan acp.PermissionOutcome, 1),
 		}}
+		app.bumpViewCacheLocked()
 		app.mu.Unlock()
 		app.requestRedraw()
 	}
@@ -295,3 +308,124 @@ func TestShotScene_config(t *testing.T)     { runShotScene(t, "config") }
 func TestShotScene_completion(t *testing.T) { runShotScene(t, "completion") }
 func TestShotScene_questions(t *testing.T)  { runShotScene(t, "questions") }
 func TestShotScene_permission(t *testing.T) { runShotScene(t, "permission") }
+
+func sampleResumePickerMenu(loading bool) *PickerMenu {
+	if loading {
+		return &PickerMenu{
+			Title:       "Resume Conversation",
+			Subtitle:    "D:/projects/tern-agy",
+			Icon:        ui.IconHistory,
+			Size:        ui.SizeLG,
+			Layout:      ui.LayoutCards,
+			Placeholder: "Search saved conversations…",
+			Noun:        "conversations",
+			Loading:     true,
+		}
+	}
+	return &PickerMenu{
+		Title:       "Resume Conversation",
+		Subtitle:    "D:/projects/tern-agy",
+		Icon:        ui.IconHistory,
+		Size:        ui.SizeLG,
+		Layout:      ui.LayoutCards,
+		Placeholder: "Search saved conversations…",
+		Noun:        "conversations",
+		Items: []PickerChoice{
+			{
+				ID:      "c171cb25-2909-47b7-9d1a-70eb2e07858d",
+				Label:   "Fix UI/UX modals and Windows console flash",
+				Detail:  "D:/projects/tern-agy · 2026-12-07 14:42",
+				Badges:  []string{"this folder"},
+				Current: true,
+				Preview: "### Fix UI/UX modals and Windows console flash\n\n- **Session ID**: `c171cb25-2909-47b7-9d1a-70eb2e07858d`\n- **Directory**: `D:/projects/tern-agy`\n- **Updated**: `2026-12-07 14:42`",
+			},
+			{
+				ID:      "a94f10e2-71c4-41d0-82ab-19c4b0e31f10",
+				Label:   "Implement native Swarm Board and live elapsed timers",
+				Detail:  "D:/projects/tern-agy · 2026-12-06 21:18",
+				Badges:  []string{"this folder"},
+				Preview: "### Implement native Swarm Board and live elapsed timers\n\n- **Session ID**: `a94f10e2-71c4-41d0-82ab-19c4b0e31f10`\n- **Directory**: `D:/projects/tern-agy`\n- **Updated**: `2026-12-06 21:18`",
+			},
+			{
+				ID:      "f3021bc8-09aa-4e92-9910-55d81e0a4c77",
+				Label:   "Audit Go ACP client notification flushing",
+				Detail:  "D:/projects/other-repo · 2026-12-05 16:05",
+				Preview: "### Audit Go ACP client notification flushing\n\n- **Session ID**: `f3021bc8-09aa-4e92-9910-55d81e0a4c77`\n- **Directory**: `D:/projects/other-repo`\n- **Updated**: `2026-12-05 16:05`",
+			},
+		},
+	}
+}
+
+func runWelcomeShotScene(t *testing.T, testName string, loading bool) {
+	runFilter := ""
+	if f := flag.Lookup("test.run"); f != nil {
+		runFilter = f.Value.String()
+	}
+	if !strings.Contains(runFilter, testName) {
+		t.Skip("run with -test.run=" + testName)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tty := NewTTYWriter(os.Stdout)
+	sess, err := tern.Connect(ctx, tern.Options{
+		App:      "agy",
+		Version:  "0.1.0",
+		Features: []string{tern.FeatureEdit, tern.FeatureUndo, tern.FeatureSend},
+		Out:      tty,
+		MakeRaw:  MakeRawTerminal,
+	})
+	if err != nil {
+		t.Fatalf("tern.Connect: %v", err)
+	}
+	defer sess.Close()
+
+	app := NewApp(ctx, Options{
+		Cwd:           "D:/projects/tern-agy",
+		InitialModel:  "gemini-4-carbon",
+		InitialEffort: "high",
+		InitialMode:   "auto",
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			return nil, os.ErrInvalid
+		},
+	})
+	defer app.Shutdown()
+
+	sf, err := sess.Open(tern.SurfaceOptions{
+		Mode:  tern.Inline,
+		Title: "Antigravity",
+		Role:  "tagy.chat",
+		Chat:  true,
+		Font:  tern.FontSans,
+	})
+	if err != nil {
+		t.Fatalf("sess.Open: %v", err)
+	}
+	app.surface = sf
+	_ = sf.Stylesheet("tagy", surfaceStylesheet)
+	go app.renderLoop()
+
+	app.mu.Lock()
+	app.closeTransientPanelsLocked()
+	app.picker = sampleResumePickerMenu(loading)
+	app.mu.Unlock()
+	app.requestRedraw()
+
+	_ = sess.Run(ctx, func(in tern.Input) error {
+		if k, ok := in.(tern.Key); ok {
+			if k.Is("f10") {
+				return tern.ErrStop
+			}
+			return app.HandleKey(k)
+		}
+		app.requestRedraw()
+		return nil
+	})
+}
+
+func TestShotScene_resume(t *testing.T) { runShotScene(t, "resume") }
+func TestShotScene_welcome_resume(t *testing.T) {
+	runWelcomeShotScene(t, "TestShotScene_welcome_resume", false)
+}
+func TestShotScene_welcome_resume_loading(t *testing.T) {
+	runWelcomeShotScene(t, "TestShotScene_welcome_resume_loading", true)
+}

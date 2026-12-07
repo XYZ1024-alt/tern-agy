@@ -75,21 +75,24 @@ type DiffBlock struct {
 
 // ToolEntry stores state for a rendered tool call or subagent invocation.
 type ToolEntry struct {
-	ID         string
-	Name       string
-	Title      string
-	Kind       string
-	Status     string // "pending", "in_progress", "completed", "failed", "cancelled", "ask"
-	Target     string
-	TargetKind ui.TargetKind
-	Command    string
-	Output     string
-	ExitCode   *int
-	Diffs      []DiffBlock
-	QueuedAt   time.Time
-	StartedAt  time.Time
-	EndedAt    time.Time
-	Approved   ui.Approval
+	ID               string
+	Name             string
+	Title            string
+	Kind             string
+	Status           string // "pending", "in_progress", "completed", "failed", "cancelled", "ask"
+	Target           string
+	TargetKind       ui.TargetKind
+	Command          string
+	Output           string
+	cleanOutputCache string
+	cleanOutputFor   string
+	diffSig          string
+	ExitCode         *int
+	Diffs            []DiffBlock
+	QueuedAt         time.Time
+	StartedAt        time.Time
+	EndedAt          time.Time
+	Approved         ui.Approval
 
 	// Structured question summary captured for `ask_question` tool steps.
 	IsQuestion      bool
@@ -134,10 +137,39 @@ type TurnFooter struct {
 
 // ConversationTurn groups a user prompt with everything the assistant produced for it.
 type ConversationTurn struct {
-	ID     string
-	User   *TurnItem
-	Items  []*TurnItem
-	Footer *TurnFooter
+	ID          string
+	User        *TurnItem
+	Items       []*TurnItem
+	Footer      *TurnFooter
+	cachedNodes []tern.Element
+	cachedEpoch uint64
+}
+
+func (e *ToolEntry) setOutput(raw string) {
+	if raw == e.Output && e.cleanOutputFor == raw {
+		return
+	}
+	e.Output = raw
+	trimmed := strings.TrimRight(raw, "\r\n")
+	if trimmed == "" {
+		e.cleanOutputCache = ""
+	} else {
+		e.cleanOutputCache = stripANSICodes(trimmed)
+	}
+	e.cleanOutputFor = raw
+}
+
+func (e *ToolEntry) cleanOutputText() string {
+	trimmed := strings.TrimRight(e.Output, "\r\n")
+	if trimmed == "" {
+		return ""
+	}
+	if e.cleanOutputFor == e.Output {
+		return e.cleanOutputCache
+	}
+	e.cleanOutputCache = stripANSICodes(trimmed)
+	e.cleanOutputFor = e.Output
+	return e.cleanOutputCache
 }
 
 type queuedPrompt struct {
@@ -228,6 +260,7 @@ type App struct {
 	turns           []*ConversationTurn
 	toolIndex       map[string]*TurnItem
 	foldOverrides   map[string]bool
+	viewCacheEpoch  uint64
 	liveTimers      map[string]float64
 	activeTimerPass map[string]bool
 	plan            []acp.PlanEntry
@@ -257,9 +290,11 @@ type App struct {
 	swarm                SwarmState
 	artifacts            []SessionArtifact
 	artifactsStamp       int64
+	artifactSnap         artifactScanSnapshot
 	artifactModal        artifactModalState
 	parentStack          []parentSessionCrumb
 	viewingSubagentLabel string
+	pendingRevealID      string
 	toasts               []toastNotice
 	toastSeq             int
 	lastCtrlC            time.Time
@@ -528,6 +563,10 @@ func (a *App) requestRedraw() {
 	}
 }
 
+func (a *App) bumpViewCacheLocked() {
+	a.viewCacheEpoch++
+}
+
 func (a *App) isComposerActiveLocked() bool {
 	return len(a.permQueue) == 0 &&
 		len(a.elicQueue) == 0 &&
@@ -565,7 +604,7 @@ func (a *App) activeFocusTargetLocked() string {
 	case len(a.elicQueue) > 0:
 		return a.elicQueue[0].ActiveFocusTarget()
 	case a.picker != nil:
-		return "dock.wrap.picker.body.search"
+		return "layer.picker"
 	case a.prefsModal.Open, a.usageModal.Open, a.contextModal.Open, a.showShortcuts:
 		return ""
 	default:
@@ -592,11 +631,10 @@ func (a *App) renderLoop() {
 		case <-ticker.C:
 			a.mu.Lock()
 			pruned := a.pruneToastsLocked(time.Now())
-			swarmChanged := a.swarm.SyncFromDisk(a.sessionID, a.opts.BrainRoots)
-			artChanged := a.syncArtifactsLocked()
-			needTick := pruned || swarmChanged || artChanged
 			a.mu.Unlock()
-			if !needTick {
+			swarmChanged := a.pollSwarmUnlocked()
+			artChanged := a.syncArtifactsUnlocked()
+			if !pruned && !swarmChanged && !artChanged {
 				continue
 			}
 		case <-a.redraw:
@@ -607,6 +645,8 @@ func (a *App) renderLoop() {
 		act := a.computeActivityLocked()
 		isStreaming := a.running
 		targetFocus := a.activeFocusTargetLocked()
+		revealID := a.pendingRevealID
+		a.pendingRevealID = ""
 		a.mu.Unlock()
 
 		if a.tty != nil {
@@ -615,6 +655,9 @@ func (a *App) renderLoop() {
 		if a.surface != nil {
 			if err := a.surface.Render(view); err != nil && !errors.Is(err, tern.ErrClosed) {
 				a.logger.Warn("render failed", "err", err)
+			}
+			if revealID != "" {
+				_ = a.surface.Reveal(revealID, "nearest")
 			}
 			if targetFocus != "__preserve__" && targetFocus != lastFocusTarget {
 				_ = a.surface.Focus(targetFocus)
@@ -932,6 +975,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.swarm.Reset()
 	a.artifacts = nil
 	a.artifactsStamp = 0
+	a.artifactSnap = artifactScanSnapshot{}
 	a.replaying = true
 	a.creatingSession = true
 	a.sessionID = targetSessionID
@@ -1176,7 +1220,9 @@ func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []Ima
 
 	blocks := buildPromptBlocks(a.cwd, text, extraImages)
 	res, err := cl.Prompt(a.ctx, sid, blocks)
+	cl.FlushNotifications(a.ctx)
 	a.finishTurnLocked(turn, res, err, time.Since(startTime))
+	go a.probeGitBranchAsync()
 }
 
 func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, err error, took time.Duration) {
@@ -1229,22 +1275,29 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 	}
 
 	// Dequeue the next queued prompt automatically unless the turn aborted or errored!
-	var nextItem *queuedPrompt
-	if !footer.Aborted && footer.ErrorText == "" && len(a.queue) > 0 {
-		item := a.queue[0]
-		nextItem = &item
-		a.queue = a.queue[1:]
-	}
 	var nextTurn *ConversationTurn
-	if nextItem != nil && (nextItem.Text != "" || len(nextItem.Images) > 0) {
-		nextTurn = a.beginUserTurnLocked(nextItem.Text, nextItem.Images)
+	var nextItem *queuedPrompt
+	if !footer.Aborted && footer.ErrorText == "" {
+		nextTurn, nextItem = a.dequeueNextPromptLocked()
 	}
 	a.mu.Unlock()
 	a.requestRedraw()
 
-	if nextTurn != nil {
+	if nextTurn != nil && nextItem != nil {
 		go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
 	}
+}
+
+func (a *App) dequeueNextPromptLocked() (*ConversationTurn, *queuedPrompt) {
+	for len(a.queue) > 0 {
+		item := a.queue[0]
+		a.queue = a.queue[1:]
+		if item.Text != "" || len(item.Images) > 0 {
+			turn := a.beginUserTurnLocked(item.Text, item.Images)
+			return turn, &item
+		}
+	}
+	return nil, nil
 }
 
 func buildPromptBlocks(cwd, text string, extraImages []ImageAttachment) []acp.PromptBlock {
@@ -1700,7 +1753,7 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 		e.ExitCode = &code
 	}
 	if out := tc.ExtractOutputText(); out != "" {
-		e.Output = out
+		e.setOutput(out)
 	}
 
 	hintLine := 0
@@ -1708,36 +1761,53 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 		hintLine = tc.Locations[0].Line
 	}
 
-	var diffs []DiffBlock
+	var sigBuilder strings.Builder
+	hasDiffContent := false
 	for _, c := range tc.Content {
 		if c.Type == "diff" {
-			disp := pathutil.DisplayPath(c.Path, cwd)
-			diskText := readDiskSnippetSource(c.Path, cwd)
-			baseLine := acp.ResolveSnippetBaseLine(diskText, c.OldText, c.NewText, hintLine)
-			res := acp.ComputeDiff(disp, c.OldText, c.NewText, baseLine)
-			if res.Unified != "" || len(res.Hunks) > 0 {
-				uiHunks := make([]ui.Hunk, 0, len(res.Hunks))
-				for _, hk := range res.Hunks {
-					osLine := hk.OldStart
-					nsLine := hk.NewStart
-					uiHunks = append(uiHunks, ui.Hunk{
-						OldStart: &osLine,
-						NewStart: &nsLine,
-						Lines:    hk.Lines,
-					})
-				}
-				diffs = append(diffs, DiffBlock{
-					Path:    disp,
-					Unified: res.Unified,
-					Hunks:   uiHunks,
-					Added:   res.Added,
-					Deleted: res.Deleted,
-				})
+			hasDiffContent = true
+			fmt.Fprintf(&sigBuilder, "%s:%d:%d:%d;", c.Path, hintLine, len(c.OldText), len(c.NewText))
+			if len(c.NewText) > 0 {
+				sigBuilder.WriteString(c.NewText[:min(64, len(c.NewText))])
 			}
 		}
 	}
-	if len(diffs) > 0 {
-		e.Diffs = diffs
+	if hasDiffContent {
+		sig := sigBuilder.String()
+		if sig != e.diffSig || len(e.Diffs) == 0 {
+			var diffs []DiffBlock
+			for _, c := range tc.Content {
+				if c.Type == "diff" {
+					disp := pathutil.DisplayPath(c.Path, cwd)
+					diskText := readDiskSnippetSource(c.Path, cwd)
+					baseLine := acp.ResolveSnippetBaseLine(diskText, c.OldText, c.NewText, hintLine)
+					res := acp.ComputeDiff(disp, c.OldText, c.NewText, baseLine)
+					if res.Unified != "" || len(res.Hunks) > 0 {
+						uiHunks := make([]ui.Hunk, 0, len(res.Hunks))
+						for _, hk := range res.Hunks {
+							osLine := hk.OldStart
+							nsLine := hk.NewStart
+							uiHunks = append(uiHunks, ui.Hunk{
+								OldStart: &osLine,
+								NewStart: &nsLine,
+								Lines:    hk.Lines,
+							})
+						}
+						diffs = append(diffs, DiffBlock{
+							Path:    disp,
+							Unified: res.Unified,
+							Hunks:   uiHunks,
+							Added:   res.Added,
+							Deleted: res.Deleted,
+						})
+					}
+				}
+			}
+			if len(diffs) > 0 {
+				e.Diffs = diffs
+				e.diffSig = sig
+			}
+		}
 	}
 }
 
@@ -1749,20 +1819,30 @@ func (a *App) onPermissionRequest(ctx context.Context, req acp.PermissionRequest
 		}, nil
 	}
 
+	a.mu.Lock()
+	if req.ToolCall.ToolCallID == "" {
+		if req.RequestID != "" {
+			req.ToolCall.ToolCallID = "perm_" + sanitizeKey(req.RequestID)
+		} else {
+			a.seqCounter++
+			req.ToolCall.ToolCallID = fmt.Sprintf("perm_%d", a.seqCounter)
+		}
+	}
 	p := &pendingPermission{
 		Req:     req,
 		ReplyCh: make(chan acp.PermissionOutcome, 1),
 	}
-
-	a.mu.Lock()
 	a.permQueue = append(a.permQueue, p)
-	if req.ToolCall.ToolCallID != "" {
-		a.upsertToolCallLocked(req.ToolCall, time.Now())
-		if it, ok := a.toolIndex[req.ToolCall.ToolCallID]; ok && it.Tool != nil {
-			it.Tool.Status = "ask"
-			it.Tool.StartedAt = time.Time{}
+	a.upsertToolCallLocked(req.ToolCall, time.Now())
+	if it, ok := a.toolIndex[req.ToolCall.ToolCallID]; ok && it.Tool != nil {
+		it.Tool.Status = "ask"
+		it.Tool.StartedAt = time.Time{}
+		if len(a.turns) > 0 {
+			lastTurn := a.turns[len(a.turns)-1]
+			a.pendingRevealID = fmt.Sprintf("main.%s_r.%s", lastTurn.ID, it.ID)
 		}
 	}
+	a.bumpViewCacheLocked()
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -1830,6 +1910,7 @@ func (a *App) resolvePermissionLocked(allow bool, always bool, cancelTurn bool) 
 	case front.ReplyCh <- outcome:
 	default:
 	}
+	a.bumpViewCacheLocked()
 }
 
 func (a *App) onElicitationRequest(ctx context.Context, req acp.ElicitationRequest) (acp.ElicitationResponse, error) {
@@ -2087,6 +2168,7 @@ func (a *App) HandleKey(k tern.Key) error {
 	case k.Is("ctrl+o"):
 		a.expandAll = !a.expandAll
 		clear(a.foldOverrides)
+		a.bumpViewCacheLocked()
 		return nil
 	case empty && k.Text == "?" && !k.Ctrl && !k.Alt && !k.Meta:
 		a.closeTransientPanelsLocked()
@@ -2352,6 +2434,9 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 	case "config", "settings":
 		a.closeTransientPanelsLocked()
 		a.prefsModal.Open = true
+		if a.prefsModal.Focus == "" {
+			a.prefsModal.Focus = "model"
+		}
 		return true
 
 	case "model", "models":
@@ -2656,11 +2741,8 @@ func (a *App) applyOptimisticOptionLocked(configID, value string) {
 // that typically takes ~9-13s on cold start).
 func (a *App) RefreshAccountUsage(force bool) {
 	a.mu.Lock()
-	a.closeTransientPanelsLocked()
-	a.usageModal.Open = true
-	if a.usageModal.Loading {
+	if !a.usageModal.Open || a.usageModal.Loading {
 		a.mu.Unlock()
-		a.requestRedraw()
 		return
 	}
 	if !force && len(a.usageModal.Groups) > 0 && time.Since(a.usageModal.FetchedAt) < 45*time.Second {
@@ -2843,7 +2925,9 @@ func (a *App) OpenResumePicker() {
 	menu := &PickerMenu{
 		Title:       "Resume Conversation",
 		Subtitle:    pathutil.DisplayPath(a.cwd, ""),
-		Icon:        "history",
+		Icon:        ui.IconHistory,
+		Size:        ui.SizeLG,
+		Layout:      ui.LayoutCards,
 		Placeholder: "Search saved conversations…",
 		Noun:        "conversations",
 		Loading:     true,
@@ -2886,21 +2970,29 @@ func (a *App) OpenResumePicker() {
 			ordered := append(localList, otherList...)
 			for _, s := range ordered {
 				sid := s.SessionID
-				title := firstNonEmptyStr(strings.TrimSpace(s.Title), sid)
+				cleanTitle := firstLineOnly(strings.TrimSpace(s.Title))
+				title := firstNonEmptyStr(cleanTitle, sid)
 				dispDir := pathutil.DisplayPath(s.Cwd, "")
+				ts := shortTimestamp(strings.TrimSpace(s.UpdatedAt))
 				var badges []string
 				if pathutil.SameDir(s.Cwd, a.cwd) {
 					badges = append(badges, "this folder")
 				}
-				preview := fmt.Sprintf("### %s\n\n- **Session ID**: `%s`\n- **Directory**: `%s`\n- **Updated**: `%s`",
-					title, sid, dispDir, s.UpdatedAt)
+				var pvLines []string
+				pvLines = append(pvLines, "### "+title, "", "- **Session ID**: `"+sid+"`")
+				if dispDir != "" {
+					pvLines = append(pvLines, "- **Directory**: `"+dispDir+"`")
+				}
+				if ts != "" {
+					pvLines = append(pvLines, "- **Updated**: `"+ts+"`")
+				}
 				menu.Items = append(menu.Items, PickerChoice{
 					ID:      sid,
 					Label:   title,
-					Detail:  joinNonEmptyStr(" · ", dispDir, shortTimestamp(s.UpdatedAt)),
+					Detail:  joinNonEmptyStr(" · ", dispDir, ts),
 					Badges:  badges,
 					Current: sid == curID,
-					Preview: preview,
+					Preview: strings.Join(pvLines, "\n"),
 					OnPick: func() {
 						if err := a.ensureConnectedAndLoad(a.ctx, sid); err != nil {
 							a.pushToast("error", "Failed to load conversation: "+err.Error())
@@ -2934,6 +3026,7 @@ func (a *App) ResetToNewSession() {
 	a.swarm.Reset()
 	a.artifacts = nil
 	a.artifactsStamp = 0
+	a.artifactSnap = artifactScanSnapshot{}
 	a.artifactModal = artifactModalState{}
 	a.prefsModal = prefsModalState{}
 	a.usageModal = usageModalState{}
@@ -3141,22 +3234,6 @@ func (a *App) appendStructuredNoticeLocked(title, meta string, tone ui.Tone, chi
 		Tone:       tone,
 		Structured: children,
 	})
-}
-
-func (a *App) hasMountedPermToolLocked(toolCallID string) bool {
-	if toolCallID == "" {
-		return false
-	}
-	it, ok := a.toolIndex[toolCallID]
-	return ok && it != nil && it.Tool != nil
-}
-
-func (a *App) gitBranchLocked() string {
-	if time.Since(a.gitBranchChecked) >= 15*time.Second && strings.TrimSpace(a.cwd) != "" {
-		a.gitBranchChecked = time.Now()
-		go a.probeGitBranchAsync()
-	}
-	return a.gitBranch
 }
 
 func stringArg(args map[string]any, keys ...string) (string, bool) {

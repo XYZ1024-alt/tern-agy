@@ -89,10 +89,11 @@ type SwarmState struct {
 	SplitSizes   []float64
 
 	// Incremental disk-poll stamps so unchanged files incur zero allocations:
-	watchedDir   string
-	membersStamp fileStamp
-	boardStamp   fileStamp
-	planStamp    fileStamp
+	watchedSessionID string
+	watchedDir       string
+	membersStamp     fileStamp
+	boardStamp       fileStamp
+	planStamp        fileStamp
 }
 
 func newSwarmState() SwarmState {
@@ -287,16 +288,26 @@ func (s *SwarmState) upsertLiveMember(name, role, status, model, wsMode, task st
 // SyncFromDisk refreshes SwarmState from `<brainRoot>/<sessionID>/.system_generated/swarm/`
 // when any of `members.json`, `board.jsonl`, or `plan.json` has changed. Returns true if updated.
 func (s *SwarmState) SyncFromDisk(sessionID string, extraBrainRoots []string) bool {
-	if strings.TrimSpace(sessionID) == "" {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
 		return false
 	}
-	dir := locateSwarmDir(sessionID, extraBrainRoots)
+	dir := ""
+	if s.watchedSessionID == sid && s.watchedDir != "" {
+		if info, err := os.Stat(s.watchedDir); err == nil && info.IsDir() {
+			dir = s.watchedDir
+		}
+	}
+	if dir == "" {
+		dir = locateSwarmDir(sid, extraBrainRoots)
+	}
 	if dir == "" {
 		return false
 	}
 
 	changed := false
-	if s.watchedDir != dir {
+	if s.watchedDir != dir || s.watchedSessionID != sid {
+		s.watchedSessionID = sid
 		s.watchedDir = dir
 		s.membersStamp = fileStamp{}
 		s.boardStamp = fileStamp{}
@@ -351,6 +362,52 @@ func (s *SwarmState) SyncFromDisk(sessionID string, extraBrainRoots []string) bo
 		s.reconcileDerivedFields()
 	}
 	return changed
+}
+
+// HasPendingDiskChanges performs a lock-free stat check against the last observed
+// swarm directory stamps so steady-state background ticks do not contend on `a.mu`
+// or read files when nothing on disk changed.
+func (a *App) pollSwarmUnlocked() bool {
+	a.mu.Lock()
+	sid := strings.TrimSpace(a.sessionID)
+	roots := slices.Clone(a.opts.BrainRoots)
+	prevSession := a.swarm.watchedSessionID
+	prevDir := a.swarm.watchedDir
+	pStamp := a.swarm.planStamp
+	bStamp := a.swarm.boardStamp
+	mStamp := a.swarm.membersStamp
+	a.mu.Unlock()
+
+	if sid == "" {
+		return false
+	}
+	dir := ""
+	if prevSession == sid && prevDir != "" {
+		if info, err := os.Stat(prevDir); err == nil && info.IsDir() {
+			dir = prevDir
+		}
+	}
+	if dir == "" {
+		dir = locateSwarmDir(sid, roots)
+	}
+	if dir == "" {
+		return false
+	}
+	if dir == prevDir && prevSession == sid {
+		ps, _ := statStamp(filepath.Join(dir, "plan.json"))
+		bs, _ := statStamp(filepath.Join(dir, "board.jsonl"))
+		ms, _ := statStamp(filepath.Join(dir, "members.json"))
+		if ps == pStamp && bs == bStamp && ms == mStamp {
+			return false
+		}
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if strings.TrimSpace(a.sessionID) != sid {
+		return false
+	}
+	return a.swarm.SyncFromDisk(sid, a.opts.BrainRoots)
 }
 
 func (s *SwarmState) reconcileDerivedFields() {

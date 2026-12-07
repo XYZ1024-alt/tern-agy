@@ -73,7 +73,9 @@ func (a *App) OpenSkillsPicker() {
 	menu := &PickerMenu{
 		Title:       "Agent Skills",
 		Subtitle:    fmt.Sprintf("%d loaded · Enter to insert into prompt", len(choices)),
-		Icon:        "sparkle",
+		Icon:        ui.IconSparkle,
+		Size:        ui.SizeLG,
+		Layout:      ui.LayoutCards,
 		Placeholder: "Search skills…",
 		Noun:        "skills",
 		Items:       choices,

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
-	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
@@ -229,27 +228,40 @@ const surfaceStylesheet = `
 	gap: 12px;
 }
 .sf-card[data-role='tagy.dock.panel'] .sf-col[data-role='tagy.dock.panel.body'] {
-	max-height: min(62vh, 480px);
+	max-height: min(64vh, 520px);
 	overflow-y: auto;
 }
-.sf-card[data-role='tagy.dock.panel'] .sf-item {
-	min-height: 34px;
-	padding: 6px 10px !important;
-	gap: 10px !important;
-	border-radius: 8px;
+
+/* Ensure questionnaire choices wrap multi-line copy cleanly with zero truncation. */
+[data-role='tagy.questions'],
+[data-role='tagy.questions'] :is(.sf-choice, .sf-q-choice, .sf-item, [class*='choice']) {
+	height: auto !important;
+	min-height: 0 !important;
+	white-space: normal !important;
 }
-.sf-list[data-role='tagy.picker.list'] {
-	max-height: 276px !important;
+[data-role='tagy.questions'] :is(.sf-choice-label, .sf-choice-detail, .sf-item-label, .sf-item-detail, [class*='label'], [class*='detail']) {
+	white-space: normal !important;
+	overflow: visible !important;
+	text-overflow: clip !important;
+	overflow-wrap: anywhere !important;
+	word-break: break-word !important;
+}
+
+.sf-row[data-role='tagy.inline.working'] {
+	padding: 4px 2px 2px;
+	opacity: 0.92;
+}
+
+[data-role='tagy.overlay.panel'] > .sf-ov-card > .sf-ov-body {
+	padding: 12px 18px 14px;
+	gap: 12px;
+	max-height: min(72vh, 580px);
 	overflow-y: auto;
-}
-.sf-scroll[data-role='tagy.picker.preview'] {
-	border-left: 1px solid var(--l2);
-	padding: 2px 4px 4px 16px !important;
 }
 
 .sf-overlay[data-role='omp.autocomplete'] > .sf-ov-card {
-	width: min(736px, calc(100vw - 24px)) !important;
-	max-width: 736px !important;
+	width: min(520px, calc(100vw - 32px)) !important;
+	max-width: 520px !important;
 	margin-bottom: 6px !important;
 	border-radius: 12px !important;
 }
@@ -257,21 +269,21 @@ const surfaceStylesheet = `
 	padding: 6px !important;
 }
 .sf-overlay[data-role='omp.autocomplete'] .sf-list {
-	max-height: 272px !important;
+	max-height: 264px !important;
 	gap: 0 !important;
 	overflow-y: auto;
 }
 .sf-overlay[data-role='omp.autocomplete'] .sf-item {
-	height: 34px !important;
-	min-height: 34px !important;
+	height: 32px !important;
+	min-height: 32px !important;
 	box-sizing: border-box !important;
 	padding: 0 10px !important;
-	gap: 12px !important;
+	gap: 10px !important;
 	border-radius: 8px;
 }
 .sf-overlay[data-role='omp.autocomplete'] .sf-item-label {
-	min-width: 140px;
-	flex: none;
+	min-width: 112px;
+	flex: 0 1 auto;
 }
 
 [data-role='tagy.swarm.modal'] .sf-ov-body {
@@ -358,28 +370,109 @@ func (a *App) liveAgeMsLocked(timerKey string, startedAt time.Time) *float64 {
 
 func (a *App) buildMainRegionLocked() tern.Nodes {
 	var nodes tern.Nodes
-	for _, turn := range a.turns {
+	lastIdx := len(a.turns) - 1
+	for idx, turn := range a.turns {
+		isLast := idx == lastIdx
+		canCache := !isLast && turn.Footer != nil && !a.turnHasPendingPermLocked(turn)
+		if canCache && turn.cachedEpoch == a.viewCacheEpoch && len(turn.cachedNodes) > 0 {
+			nodes = append(nodes, turn.cachedNodes...)
+			continue
+		}
+
+		var turnNodes []tern.Element
 		if turn.User != nil {
-			nodes = append(nodes, a.buildUserPromptNodeLocked(turn.User))
+			turnNodes = append(turnNodes, a.buildUserPromptNodeLocked(turn.User))
 		}
 		replyChildren := a.buildTurnItemsLocked(turn)
+		if isLast && a.shouldShowInlineFollowupLocked(turn) {
+			replyChildren = append(replyChildren, a.buildInlineFollowupWorkingLocked(turn))
+		}
 		if turn.Footer != nil {
 			if f := a.buildTurnFooterNodeLocked(turn, turn.Footer); f != nil {
 				replyChildren = append(replyChildren, f)
 			}
 		}
 		if len(replyChildren) > 0 {
-			nodes = append(nodes, ui.Col{
+			turnNodes = append(turnNodes, ui.Col{
 				Common:   ui.Common{Key: turn.ID + "_r", Role: "omp.assistant"},
 				Children: replyChildren,
 			})
 		}
+		if canCache {
+			turn.cachedNodes = turnNodes
+			turn.cachedEpoch = a.viewCacheEpoch
+		}
+		nodes = append(nodes, turnNodes...)
 	}
 
 	if len(nodes) == 0 {
 		nodes = append(nodes, a.buildWelcomeCardLocked())
 	}
 	return nodes
+}
+
+func (a *App) turnHasPendingPermLocked(turn *ConversationTurn) bool {
+	if turn == nil || len(a.permQueue) == 0 {
+		return false
+	}
+	frontID := a.permQueue[0].Req.ToolCall.ToolCallID
+	if frontID == "" {
+		return false
+	}
+	for _, it := range turn.Items {
+		if it.Tool != nil && it.Tool.ID == frontID {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) shouldShowInlineFollowupLocked(turn *ConversationTurn) bool {
+	if turn == nil || !a.running || len(a.permQueue) > 0 || len(a.elicQueue) > 0 || len(turn.Items) == 0 {
+		return false
+	}
+	for _, it := range turn.Items {
+		if it.Streaming {
+			return false
+		}
+		if it.Tool != nil {
+			st, _ := a.effectiveToolRunStateLocked(it.Tool)
+			if st == ui.Running || st == ui.Asking || st == ui.Pending {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (a *App) buildInlineFollowupWorkingLocked(turn *ConversationTurn) tern.Element {
+	anchor := a.turnStart
+	for i := len(turn.Items) - 1; i >= 0; i-- {
+		it := turn.Items[i]
+		if it.Tool != nil && !it.Tool.EndedAt.IsZero() {
+			anchor = it.Tool.EndedAt
+			break
+		}
+		if !it.EndedAt.IsZero() {
+			anchor = it.EndedAt
+			break
+		}
+	}
+	var waitAge float64
+	if ptr := a.liveAgeMsLocked("followup:"+turn.ID+fmt.Sprintf(":%d", len(turn.Items)), anchor); ptr != nil {
+		waitAge = *ptr
+	}
+	return ui.Row{
+		Common: ui.Common{Key: "inline_working", Role: "tagy.inline.working"},
+		Align:  ui.AlignCenter,
+		Gap:    ui.GapSM,
+		Children: ui.Nodes(
+			ui.Spinner{Common: ui.Common{Key: "sp", Tone: ui.ToneAccent}, Style: ui.SpinnerDots},
+			ui.Shimmer{Common: ui.Common{Key: "lbl"}, Text: "Thinking…"},
+			ui.Text{Common: ui.Common{Key: "sep"}, Spans: []ui.Span{{T: "·", S: "dim"}}},
+			ui.Elapsed{Common: ui.Common{Key: "el"}, Age: waitAge, Format: ui.ElapsedShort},
+		),
+	}
 }
 
 // buildTurnItemsLocked groups consecutive reasoning & read-only exploration steps
@@ -545,10 +638,10 @@ func (a *App) buildExplorationTraceLocked(group []*TurnItem) tern.Element {
 				Took:   tookMs,
 				Open:   lineOpen,
 			})
-			if out := strings.TrimRight(t.Output, "\r\n"); out != "" {
+			if cleanOut := t.cleanOutputText(); cleanOut != "" {
 				children = append(children, ui.Code{
 					Common: ui.Common{Key: it.ID},
-					Text:   limitLines(stripANSICodes(out), 40),
+					Text:   limitLines(cleanOut, 40),
 					Wrap:   true,
 				})
 			}
@@ -605,6 +698,7 @@ func (a *App) buildExplorationTraceLocked(group []*TurnItem) tern.Element {
 				} else {
 					a.foldOverrides[ev.Item] = ev.Open
 				}
+				a.bumpViewCacheLocked()
 				a.mu.Unlock()
 				a.requestRedraw()
 			},
@@ -859,7 +953,8 @@ func (a *App) buildTurnItemNodeLocked(it *TurnItem) tern.Element {
 				Role: role,
 				OnToggle: func(ev *tern.Toggle) {
 					a.mu.Lock()
-					a.foldOverrides[itemID] = ev.Open
+					a.foldOverrides[itemID] = !ev.Collapsed
+					a.bumpViewCacheLocked()
 					a.mu.Unlock()
 					a.requestRedraw()
 				},
@@ -922,7 +1017,8 @@ func (a *App) buildTurnItemNodeLocked(it *TurnItem) tern.Element {
 				Role: "agent.local",
 				OnToggle: func(ev *tern.Toggle) {
 					a.mu.Lock()
-					a.foldOverrides[noticeID] = ev.Open
+					a.foldOverrides[noticeID] = !ev.Collapsed
+					a.bumpViewCacheLocked()
 					a.mu.Unlock()
 					a.requestRedraw()
 				},
@@ -987,9 +1083,20 @@ func (a *App) buildQuestionToolCardLocked(key string, t *ToolEntry) tern.Element
 func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 	iconName, verb := classifyToolVerb(t)
 	runState, isFrontPerm := a.effectiveToolRunStateLocked(t)
+	userExpandOverride, hasExplicitOverride := a.foldOverrides[key]
 
 	var meta []ui.Rich
 	var body []tern.Element
+
+	trimmedTitle := strings.TrimSpace(t.Title)
+	trimmedTarget := strings.TrimSpace(t.Target)
+	intentTip := ""
+	if trimmedTitle != "" && !strings.EqualFold(trimmedTitle, trimmedTarget) && !strings.EqualFold(trimmedTitle, t.Name) {
+		intentTip = trimmedTitle
+		if len([]rune(trimmedTitle)) <= 42 {
+			meta = append(meta, ui.Spans(ui.Span{T: trimmedTitle, S: "muted"}))
+		}
+	}
 
 	totalAdd, totalDel := 0, 0
 	for i, d := range t.Diffs {
@@ -1015,7 +1122,17 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		))
 	}
 
-	if t.Command != "" && (strings.Contains(t.Command, "\n") || isFrontPerm) {
+	hasDiff := len(t.Diffs) > 0
+	hasError := runState == ui.Errored || (t.ExitCode != nil && *t.ExitCode != 0)
+	collapsed := !a.expandAll && !hasDiff && !hasError && runState == ui.Done
+	if isFrontPerm {
+		collapsed = false
+	} else if hasExplicitOverride {
+		collapsed = !userExpandOverride
+	}
+
+	showFullCmd := t.Command != "" && (strings.Contains(t.Command, "\n") || len([]rune(t.Command)) > 48 || isFrontPerm || (hasExplicitOverride && userExpandOverride))
+	if showFullCmd {
 		body = append(body, ui.Code{
 			Common: ui.Common{Key: "cmd"},
 			Lang:   "bash",
@@ -1024,25 +1141,20 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		})
 	}
 	if out := strings.TrimRight(t.Output, "\r\n"); out != "" {
-		body = append(body, ui.Ansi{
-			Common:  ui.Common{Key: "out", Role: "omp.tool.bash.output"},
-			Text:    out,
-			Preview: ui.PreviewTail(8),
-			Follow:  runState == ui.Running,
-		})
+		ansiNode := ui.Ansi{
+			Common: ui.Common{Key: "out", Role: "omp.tool.bash.output"},
+			Text:   out,
+			Follow: runState == ui.Running,
+		}
+		if runState == ui.Running && !(hasExplicitOverride && userExpandOverride) {
+			ansiNode.Preview = ui.PreviewTail(6)
+		}
+		body = append(body, ansiNode)
 	}
 
-	hasDiff := len(t.Diffs) > 0
 	isReadOrSearch := iconName == "read" || iconName == "search"
-	collapsed := !a.expandAll && !hasDiff && runState == ui.Done
-	if isFrontPerm {
-		collapsed = false
-	} else if ov, ok := a.foldOverrides[key]; ok {
-		collapsed = !ov
-	}
-
 	var frame ui.ToolFrame
-	if isReadOrSearch && !hasDiff && !isFrontPerm {
+	if isReadOrSearch && !hasDiff && !isFrontPerm && !hasError {
 		frame = ui.FrameInline
 	}
 
@@ -1055,8 +1167,8 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 			copyParts = append(copyParts, d.Unified)
 		}
 	}
-	if out := strings.TrimRight(t.Output, "\r\n"); out != "" {
-		copyParts = append(copyParts, stripANSICodes(out))
+	if cleanOut := t.cleanOutputText(); cleanOut != "" {
+		copyParts = append(copyParts, cleanOut)
 	}
 	copyPayload := strings.Join(copyParts, "\n\n")
 
@@ -1071,13 +1183,46 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		}
 	}
 
-	var noteRich ui.Rich
-	displayStatus := runState
-	if isFrontPerm {
-		// Keep approval buttons exclusively in the bottom Dock slot so the transcript
-		// tool card never renders a duplicate ConfirmCard action bar.
-		displayStatus = ui.Pending
-		noteRich = ui.Spans(ui.Span{T: "awaiting approval", S: "warning"})
+	var askSpec *ui.ToolAsk
+	var confirmLook ui.ToolConfirm
+	if isFrontPerm && len(a.permQueue) > 0 {
+		req := a.permQueue[0].Req
+		confirmLook = ui.ConfirmCard
+		offersAlways := slices.ContainsFunc(req.Options, func(o acp.PermissionOption) bool {
+			return strings.Contains(o.Kind, "allow_always")
+		})
+		var alwaysOpt ui.Always
+		if !offersAlways {
+			alwaysOpt = ui.NoAlways
+		}
+		askPrompt := "Allow " + firstNonEmptyStr(trimmedTitle, t.Name, "this action") + " to proceed?"
+		if len(a.permQueue) > 1 {
+			askPrompt += fmt.Sprintf(" (+%d queued)", len(a.permQueue)-1)
+		}
+		askSpec = &ui.ToolAsk{
+			Text:   askPrompt,
+			Allow:  "Allow",
+			Deny:   "Deny",
+			Always: alwaysOpt,
+		}
+		toolActions["allow"] = func(*tern.Action) {
+			a.mu.Lock()
+			a.resolvePermissionLocked(true, false, false)
+			a.mu.Unlock()
+			a.requestRedraw()
+		}
+		toolActions["always"] = func(*tern.Action) {
+			a.mu.Lock()
+			a.resolvePermissionLocked(true, true, false)
+			a.mu.Unlock()
+			a.requestRedraw()
+		}
+		toolActions["deny"] = func(*tern.Action) {
+			a.mu.Lock()
+			a.resolvePermissionLocked(false, false, false)
+			a.mu.Unlock()
+			a.requestRedraw()
+		}
 	}
 
 	if len(toolActions) == 0 {
@@ -1090,7 +1235,8 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 			OnAction: toolActions,
 			OnToggle: func(ev *tern.Toggle) {
 				a.mu.Lock()
-				a.foldOverrides[key] = ev.Open
+				a.foldOverrides[key] = !ev.Collapsed
+				a.bumpViewCacheLocked()
 				a.mu.Unlock()
 				a.requestRedraw()
 			},
@@ -1099,17 +1245,16 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		Title:       ui.T(verb),
 		Target:      ui.T(firstNonEmptyStr(firstLineOnly(t.Target), t.Title)),
 		TargetKind:  t.TargetKind,
+		Intent:      intentTip,
 		Meta:        meta,
-		Note:        noteRich,
-		Status:      displayStatus,
+		Status:      runState,
 		Frame:       frame,
+		Confirm:     confirmLook,
+		Ask:         askSpec,
 		Approved:    t.Approved,
-		Collapsible: len(body) > 0,
+		Collapsible: len(body) > 0 && !isFrontPerm,
 		Collapsed:   &collapsed,
 		Children:    body,
-	}
-	if !hasDiff && len(body) > 0 && !isFrontPerm {
-		node.Preview = ui.PreviewTail(5)
 	}
 	if t.ExitCode != nil && *t.ExitCode != 0 {
 		node.Exit = *t.ExitCode
@@ -1181,7 +1326,8 @@ func (a *App) buildSubagentNodeLocked(key string, t *ToolEntry) tern.Element {
 			OnClick: onClick,
 			OnToggle: func(ev *tern.Toggle) {
 				a.mu.Lock()
-				a.foldOverrides[key] = ev.Open
+				a.foldOverrides[key] = !ev.Collapsed
+				a.bumpViewCacheLocked()
 				a.mu.Unlock()
 				a.requestRedraw()
 			},
@@ -1354,6 +1500,10 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 		dock = append(dock, qNode)
 	}
 
+	if permBar := a.buildPermissionHintBarLocked(); permBar != nil {
+		dock = append(dock, permBar)
+	}
+
 	if wNode := a.buildWorkingLineLocked(); wNode != nil {
 		dock = append(dock, wNode)
 	}
@@ -1369,27 +1519,52 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 }
 
 func (a *App) buildDockSlotLocked() tern.Element {
-	switch {
-	case len(a.permQueue) > 0:
-		return a.buildPermissionDockPanelLocked(a.permQueue[0].Req)
-	case len(a.elicQueue) > 0:
+	if len(a.elicQueue) > 0 {
 		return a.buildElicitationDockPanelLocked(a.elicQueue[0])
-	case a.picker != nil:
-		return a.buildPickerDockPanelLocked(a.picker)
-	case a.prefsModal.Open:
-		if p := a.buildPrefsDockPanelLocked(); p != nil {
-			return p
-		}
-	case a.usageModal.Open:
-		return a.buildUsageDockPanelLocked()
-	case a.contextModal.Open:
-		if c := a.buildContextDockPanelLocked(); c != nil {
-			return c
-		}
-	case a.showShortcuts:
-		return a.buildShortcutsDockPanelLocked()
 	}
 	return a.buildComposerNodeLocked()
+}
+
+func (a *App) buildPermissionHintBarLocked() tern.Element {
+	if len(a.permQueue) == 0 {
+		return nil
+	}
+	req := a.permQueue[0].Req
+	offersAlways := slices.ContainsFunc(req.Options, func(o acp.PermissionOption) bool {
+		return strings.Contains(o.Kind, "allow_always")
+	})
+	label := firstLineOnly(firstNonEmptyStr(req.ToolCall.Title, req.ToolCall.Name, "tool"))
+
+	kids := []tern.Element{
+		ui.Icon{Common: ui.Common{Key: "ic", Tone: ui.ToneWarning}, Name: ui.IconShieldAlert},
+		ui.Text{
+			Common:   ui.Common{Key: "lbl", Grow: 1},
+			Wrap:     ui.WrapNone,
+			Truncate: ui.TruncateEnd,
+			Spans: []ui.Span{
+				{T: "Approval needed · ", S: "warning strong"},
+				{T: label, S: "muted"},
+			},
+		},
+		ui.Kbd{Common: ui.Common{Key: "ky"}, Keys: []string{"y"}},
+		ui.Text{Common: ui.Common{Key: "ly"}, Spans: []ui.Span{{T: "allow", S: "muted"}}},
+	}
+	if offersAlways {
+		kids = append(kids,
+			ui.Kbd{Common: ui.Common{Key: "ka"}, Keys: []string{"a"}},
+			ui.Text{Common: ui.Common{Key: "la"}, Spans: []ui.Span{{T: "always", S: "muted"}}},
+		)
+	}
+	kids = append(kids,
+		ui.Kbd{Common: ui.Common{Key: "kn"}, Keys: []string{"n"}},
+		ui.Text{Common: ui.Common{Key: "ln"}, Spans: []ui.Span{{T: "deny", S: "muted"}}},
+	)
+	return ui.Row{
+		Common:   ui.Common{Key: "perm_hint", Role: "tagy.dock.row"},
+		Align:    ui.AlignCenter,
+		Gap:      ui.GapXS,
+		Children: kids,
+	}
 }
 
 func (a *App) buildPlanNodeLocked() tern.Element {
@@ -1739,27 +1914,36 @@ func (a *App) buildComposerBarLocked() tern.Element {
 			Size:    ui.SizeSM,
 		})
 	} else {
-		bar = append(bar, ui.Kbd{
+		canSend := (strings.TrimSpace(a.composer.String()) != "" || len(a.pendingImages) > 0) && a.isComposerActiveLocked()
+		sendVariant := ui.ButtonDefault
+		if canSend {
+			sendVariant = ui.ButtonPrimary
+		}
+		bar = append(bar, ui.Button{
 			Common: ui.Common{
 				Key:   "send",
 				Role:  "omp.composer.send",
-				Title: "Send",
+				Title: "Send prompt (Enter)",
 				OnClick: func(*tern.Action) {
 					a.mu.Lock()
 					txt := a.composer.String()
 					hasImgs := len(a.pendingImages) > 0
-					if strings.TrimSpace(txt) != "" || hasImgs {
+					allowed := a.isComposerActiveLocked()
+					if allowed && (strings.TrimSpace(txt) != "" || hasImgs) {
 						a.composer.Reset()
 						a.completion.Close()
 					}
 					a.mu.Unlock()
-					if strings.TrimSpace(txt) != "" || hasImgs {
+					if allowed && (strings.TrimSpace(txt) != "" || hasImgs) {
 						a.requestRedraw()
 						go a.SubmitPrompt(txt)
 					}
 				},
 			},
-			Keys: []string{"enter"},
+			Text:    "Send",
+			Keys:    []string{"enter"},
+			Variant: sendVariant,
+			Size:    ui.SizeSM,
 		})
 	}
 
@@ -1792,27 +1976,38 @@ func (a *App) buildComposerExtrasLocked() tern.Element {
 		}
 	}
 
-	if a.modeValue != "" && a.modeValue != "auto" {
-		modeTone := ui.ToneWarning
-		modeIcon := ui.IconName("shield")
-		switch a.modeValue {
-		case "accept-edits":
-			modeTone = ui.ToneInfo
-			modeIcon = ui.IconPen
-		case "plan":
-			modeTone = ui.ToneAccent
-			modeIcon = ui.IconLayers
-		}
+	activeMode := firstNonEmptyStr(a.modeValue, "auto")
+	modeTone := ui.ToneSuccess
+	modeIcon := ui.IconBolt
+	switch activeMode {
+	case "accept-edits":
+		modeTone = ui.ToneInfo
+		modeIcon = ui.IconPen
+	case "plan":
+		modeTone = ui.ToneAccent
+		modeIcon = ui.IconLayers
+	case "default":
+		modeTone = ui.ToneWarning
+		modeIcon = "shield"
+	}
+	segs = append(segs, ui.Seg{
+		Common: ui.Common{
+			Key:     "mode",
+			Tone:    modeTone,
+			Title:   modeConsequenceHint(activeMode) + " · Click or press Shift+Tab to cycle",
+			OnClick: func(*tern.Action) { go a.CycleMode() },
+		},
+		Icon:     modeIcon,
+		Text:     firstNonEmptyStr(a.modeLabel, prettyModeName(activeMode)),
+		Priority: 7,
+	})
+
+	if a.gitBranch != "" {
 		segs = append(segs, ui.Seg{
-			Common: ui.Common{
-				Key:     "mode",
-				Tone:    modeTone,
-				Title:   modeConsequenceHint(a.modeValue) + " (Shift+Tab)",
-				OnClick: func(*tern.Action) { go a.CycleMode() },
-			},
-			Icon:     modeIcon,
-			Text:     a.modeLabel,
-			Priority: 7,
+			Common:   ui.Common{Key: "branch", Title: "Active Git branch: " + a.gitBranch},
+			Icon:     ui.IconBranch,
+			Text:     a.gitBranch,
+			Priority: 4,
 		})
 	}
 
@@ -1862,6 +2057,30 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 		layer = append(layer, a.buildCompletionOverlayLocked())
 	}
 
+	if a.picker != nil {
+		layer = append(layer, a.buildPickerNodeLocked(a.picker))
+	}
+
+	if a.prefsModal.Open {
+		if pOv := a.buildPrefsOverlayLocked(); pOv != nil {
+			layer = append(layer, pOv)
+		}
+	}
+
+	if a.usageModal.Open {
+		layer = append(layer, a.buildUsageOverlayLocked())
+	}
+
+	if a.contextModal.Open {
+		if cOv := a.buildContextOverlayLocked(); cOv != nil {
+			layer = append(layer, cOv)
+		}
+	}
+
+	if a.showShortcuts {
+		layer = append(layer, a.buildShortcutsOverlayLocked())
+	}
+
 	if a.swarm.BoardOpen {
 		layer = append(layer, a.buildSwarmBoardOverlayLocked())
 	}
@@ -1885,7 +2104,7 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 	return layer
 }
 
-func (a *App) buildShortcutsDockPanelLocked() tern.Element {
+func (a *App) buildShortcutsOverlayLocked() tern.Element {
 	pair := func(k, v string) ui.Pair {
 		return ui.Pair{
 			K: ui.Spans(ui.Span{T: k, S: "code"}),
@@ -1910,20 +2129,28 @@ func (a *App) buildShortcutsDockPanelLocked() tern.Element {
 		pair("/swarm · /boost", "Multi-agent swarm & deep work"),
 		pair("@file · @worker", "Attach file or mention worker"),
 	}
-	closeBtn := ui.Button{
-		Common: ui.Common{
-			Key: "close",
-			OnClick: func(*tern.Action) {
-				a.mu.Lock()
-				a.showShortcuts = false
-				a.mu.Unlock()
-				a.requestRedraw()
+	foot := ui.Row{
+		Common: ui.Common{Key: "foot", Role: "omp.actions"},
+		Align:  ui.AlignCenter,
+		Gap:    ui.GapSM,
+		Children: ui.Nodes(
+			ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
+			ui.Button{
+				Common: ui.Common{
+					Key: "close",
+					OnClick: func(*tern.Action) {
+						a.mu.Lock()
+						a.showShortcuts = false
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+				Text:    "Close",
+				Keys:    []string{"esc"},
+				Variant: ui.ButtonPrimary,
+				Size:    ui.SizeSM,
 			},
-		},
-		Text:    "Close",
-		Keys:    []string{"esc"},
-		Variant: ui.ButtonQuiet,
-		Size:    ui.SizeSM,
+		),
 	}
 	cols := ui.Row{
 		Common: ui.Common{Key: "cols"},
@@ -1948,19 +2175,19 @@ func (a *App) buildShortcutsDockPanelLocked() tern.Element {
 			},
 		),
 	}
-	return buildDockPanelCard(
-		"shortcuts_panel",
-		ui.ToneNeutral,
-		"keyboard",
-		ui.Spans(ui.Span{T: "Shortcuts & Commands", S: "strong"}),
-		ui.Rich{},
-		closeBtn,
-		nil,
-		cols,
-	)
+	return ui.Overlay{
+		Common:   ui.Common{Key: "shortcuts_modal", Role: "tagy.overlay.panel"},
+		Anchor:   ui.AnchorCenter,
+		Size:     ui.SizeLG,
+		Modal:    true,
+		Icon:     "keyboard",
+		Head:     ui.Spans(ui.Span{T: "Shortcuts & Commands", S: "strong"}),
+		Foot:     foot,
+		Children: ui.Nodes(cols),
+	}
 }
 
-func (a *App) buildUsageDockPanelLocked() tern.Element {
+func (a *App) buildUsageOverlayLocked() tern.Element {
 	var (
 		body     []tern.Element
 		metaRich ui.Rich
@@ -2069,10 +2296,10 @@ func (a *App) buildUsageDockPanelLocked() tern.Element {
 		}
 	}
 
-	headActions := ui.Row{
-		Common: ui.Common{Key: "head_end"},
+	foot := ui.Row{
+		Common: ui.Common{Key: "foot", Role: "omp.actions"},
 		Align:  ui.AlignCenter,
-		Gap:    ui.GapXS,
+		Gap:    ui.GapSM,
 		Children: ui.Nodes(
 			ui.Button{
 				Common: ui.Common{
@@ -2085,9 +2312,10 @@ func (a *App) buildUsageDockPanelLocked() tern.Element {
 				Icon:    ui.IconRepeat,
 				Keys:    []string{"r"},
 				Busy:    a.usageModal.Loading,
-				Variant: ui.ButtonQuiet,
+				Variant: ui.ButtonDefault,
 				Size:    ui.SizeSM,
 			},
+			ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
 			ui.Button{
 				Common: ui.Common{
 					Key: "close",
@@ -2100,13 +2328,23 @@ func (a *App) buildUsageDockPanelLocked() tern.Element {
 				},
 				Text:    "Close",
 				Keys:    []string{"esc"},
-				Variant: ui.ButtonQuiet,
+				Variant: ui.ButtonPrimary,
 				Size:    ui.SizeSM,
 			},
 		),
 	}
 
-	return buildDockPanelCard("usage_panel", ui.ToneNeutral, "gauge", ui.Spans(ui.Span{T: "Account Quota", S: "strong"}), metaRich, headActions, nil, body...)
+	return ui.Overlay{
+		Common:   ui.Common{Key: "usage_modal", Role: "tagy.overlay.panel"},
+		Anchor:   ui.AnchorCenter,
+		Size:     ui.SizeMD,
+		Modal:    true,
+		Icon:     "gauge",
+		Head:     ui.Spans(ui.Span{T: "Account Quota", S: "strong"}),
+		Meta:     metaRich,
+		Foot:     foot,
+		Children: body,
+	}
 }
 
 func (a *App) buildCompletionOverlayLocked() tern.Element {
@@ -2174,7 +2412,7 @@ func (a *App) buildCompletionOverlayLocked() tern.Element {
 	return ui.Overlay{
 		Common: ui.Common{Key: "complete", Role: "omp.autocomplete"},
 		Anchor: ui.AtNode("dock.wrap.composer", "above"),
-		Size:   ui.SizeLG,
+		Size:   ui.SizeMD,
 		Children: ui.Nodes(
 			ui.List{
 				CommonWithoutMax: ui.CommonWithoutMax{
@@ -2199,155 +2437,6 @@ func (a *App) buildCompletionOverlayLocked() tern.Element {
 			},
 		),
 	}
-}
-
-func (a *App) buildPermissionDockPanelLocked(req acp.PermissionRequest) tern.Element {
-	tc := req.ToolCall
-	mountedTarget := ""
-	if tc.ToolCallID != "" {
-		if it, ok := a.toolIndex[tc.ToolCallID]; ok && it != nil && it.Tool != nil {
-			mountedTarget = firstNonEmptyStr(it.Tool.Target, it.Tool.Title)
-		}
-	}
-	toolName := firstNonEmptyStr(tc.Name, "tool")
-	title := firstLineOnly(firstNonEmptyStr(mountedTarget, tc.Title, toolName))
-	mountedInTranscript := a.hasMountedPermToolLocked(tc.ToolCallID)
-
-	var headBadges []tern.Element
-	headBadges = append(headBadges, ui.Badge{Common: ui.Common{Key: "tool"}, Text: toolName})
-	if n := len(a.permQueue); n > 1 {
-		headBadges = append(headBadges, ui.Badge{Common: ui.Common{Key: "more", Tone: ui.ToneWarning}, Text: fmt.Sprintf("+%d queued", n-1)})
-	}
-	headEnd := ui.Row{
-		Common:   ui.Common{Key: "head_end"},
-		Align:    ui.AlignCenter,
-		Gap:      ui.GapXS,
-		Children: headBadges,
-	}
-
-	var body []tern.Element
-	if title != "" && !strings.EqualFold(title, toolName) {
-		body = append(body, ui.Text{
-			Common: ui.Common{Key: "summary"},
-			Wrap:   ui.WrapWord,
-			Spans:  []ui.Span{{T: title, S: "strong"}},
-		})
-	}
-	if !mountedInTranscript {
-		if cmd, ok := stringArg(tc.Args, "CommandLine", "command"); ok && cmd != "" {
-			body = append(body, ui.Code{
-				Common: ui.Common{Key: "cmd"},
-				Lang:   "bash",
-				Text:   cmd,
-				Wrap:   true,
-			})
-		} else {
-			hintLine := 0
-			if len(tc.Locations) > 0 && tc.Locations[0].Line > 0 {
-				hintLine = tc.Locations[0].Line
-			}
-			for i, c := range tc.Content {
-				if c.Type == "diff" {
-					disp := pathutil.DisplayPath(c.Path, a.cwd)
-					baseLine := acp.ResolveSnippetBaseLine(readDiskSnippetSource(c.Path, a.cwd), c.OldText, c.NewText, hintLine)
-					res := acp.ComputeDiff(disp, c.OldText, c.NewText, baseLine)
-					if len(res.Hunks) > 0 {
-						var hunks []ui.Hunk
-						for _, hk := range res.Hunks {
-							osL, nsL := hk.OldStart, hk.NewStart
-							hunks = append(hunks, ui.Hunk{OldStart: &osL, NewStart: &nsL, Lines: hk.Lines})
-						}
-						body = append(body, ui.Diff{
-							Common: ui.Common{Key: fmt.Sprintf("d%d", i)},
-							Path:   disp,
-							Hunks:  hunks,
-							Mode:   ui.DiffUnified,
-						})
-					}
-				}
-			}
-		}
-	}
-	if len(body) == 0 {
-		body = append(body, ui.Text{
-			Common: ui.Common{Key: "prompt"},
-			Spans: []ui.Span{
-				{T: "Allow ", S: "muted"},
-				{T: toolName, S: "mono strong"},
-				{T: " to proceed?", S: "muted"},
-			},
-		})
-	}
-
-	offersAlways := slices.ContainsFunc(req.Options, func(o acp.PermissionOption) bool {
-		return strings.Contains(o.Kind, "allow_always")
-	})
-
-	var footBtns []tern.Element
-	footBtns = append(footBtns,
-		ui.Text{
-			Common: ui.Common{Key: "hint"},
-			Spans:  []ui.Span{{T: "Press Esc to cancel", S: "muted"}},
-		},
-		ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
-		ui.Button{
-			Common: ui.Common{
-				Key: "deny",
-				OnClick: func(*tern.Action) {
-					a.mu.Lock()
-					a.resolvePermissionLocked(false, false, false)
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-			},
-			Text:    "Deny",
-			Keys:    []string{"n"},
-			Variant: ui.ButtonDanger,
-			Size:    ui.SizeSM,
-		},
-	)
-	if offersAlways {
-		footBtns = append(footBtns, ui.Button{
-			Common: ui.Common{
-				Key: "always",
-				OnClick: func(*tern.Action) {
-					a.mu.Lock()
-					a.resolvePermissionLocked(true, true, false)
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-			},
-			Text:    "Always",
-			Keys:    []string{"a"},
-			Variant: ui.ButtonDefault,
-			Size:    ui.SizeSM,
-		})
-	}
-	footBtns = append(footBtns, ui.Button{
-		Common: ui.Common{
-			Key: "allow",
-			OnClick: func(*tern.Action) {
-				a.mu.Lock()
-				a.resolvePermissionLocked(true, false, false)
-				a.mu.Unlock()
-				a.requestRedraw()
-			},
-		},
-		Text:    "Allow",
-		Keys:    []string{"y"},
-		Variant: ui.ButtonPrimary,
-		Size:    ui.SizeSM,
-	})
-
-	foot := ui.Row{
-		Common:   ui.Common{Key: "foot", Role: "omp.actions"},
-		Align:    ui.AlignCenter,
-		Gap:      ui.GapSM,
-		Wrap:     true,
-		Children: footBtns,
-	}
-
-	return buildDockPanelCard("perm_panel", ui.ToneWarning, ui.IconShieldAlert, ui.Spans(ui.Span{T: "Approval needed", S: "strong"}), ui.Rich{}, headEnd, foot, body...)
 }
 
 // compactModelDisplayName trims verbose vendor prefixes ("Claude ", "OpenAI ")

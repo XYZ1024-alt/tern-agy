@@ -1,15 +1,15 @@
 package ui
 
 import (
-	"fmt"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
-// PickerChoice is one selectable row inside a keyboard-navigable Dock picker.
+// PickerChoice is one selectable row inside a keyboard-navigable `ui.Picker`.
 type PickerChoice struct {
 	ID      string
 	Label   string
@@ -20,14 +20,16 @@ type PickerChoice struct {
 	OnPick  func()
 }
 
-// PickerMenu manages state, native IME search editing, and keyboard navigation
-// for `/model`, `/effort`, `/mode`, `/skills`, `/agents`, and `/resume` pickers
-// rendered inline inside the Dock slot.
+// PickerMenu manages state, search query editing, UTF-16 match highlights,
+// and keyboard navigation for `/model`, `/effort`, `/mode`, `/skills`, `/agents`,
+// and `/resume` pickers rendered directly in the `Layer` region via `ui.Picker`.
 type PickerMenu struct {
 	Title          string
 	Subtitle       string
 	Noun           string
 	Icon           ui.IconName
+	Size           ui.Size
+	Layout         ui.PickerLayout
 	Placeholder    string
 	Loading        bool
 	Error          string
@@ -60,7 +62,7 @@ func (m *PickerMenu) SelectCurrent() {
 	m.Sel = 0
 }
 
-// HandleKey processes a keyboard event while the picker is open.
+// HandleKey processes a keyboard event while the picker overlay is open.
 func (m *PickerMenu) HandleKey(k tern.Key) (closeMenu bool, onPick func()) {
 	vis := m.VisibleIndices()
 	switch {
@@ -75,7 +77,7 @@ func (m *PickerMenu) HandleKey(k tern.Key) (closeMenu bool, onPick func()) {
 	case k.Is("page_down"):
 		m.Sel = min(max(0, len(vis)-1), m.Sel+8)
 	case k.Is("enter"):
-		if m.Sel >= 0 && m.Sel < len(vis) {
+		if !m.Loading && m.Sel >= 0 && m.Sel < len(vis) {
 			chosen := m.Items[vis[m.Sel]]
 			return true, chosen.OnPick
 		}
@@ -88,10 +90,11 @@ func (m *PickerMenu) HandleKey(k tern.Key) (closeMenu bool, onPick func()) {
 	return false, nil
 }
 
-// buildPickerDockPanelLocked renders the searchable picker inline inside the Dock
-// slot, replacing the composer with a native IME-ready search `ui.Input`, a well-spaced
-// option list, and an optional clean side-by-side Markdown preview pane.
-func (a *App) buildPickerDockPanelLocked(m *PickerMenu) tern.Element {
+// buildPickerNodeLocked renders Tern's native `ui.Picker` directly in the
+// `Layer` region. `ui.Picker` is itself an `inset: 0` modal glass sheet with its
+// own dimmed backdrop (`.pk-dim`), so wrapping it inside `ui.Overlay` collapses
+// `.sf-ov-card` to 0px height and clips the sheet completely.
+func (a *App) buildPickerNodeLocked(m *PickerMenu) tern.Element {
 	vis := m.VisibleIndices()
 	if len(vis) == 0 {
 		m.Sel = 0
@@ -100,19 +103,117 @@ func (a *App) buildPickerDockPanelLocked(m *PickerMenu) tern.Element {
 	}
 
 	hasPreview := false
-	for _, idx := range vis {
-		if m.Items[idx].Preview != "" {
+	for _, it := range m.Items {
+		if it.Preview != "" {
 			hasPreview = true
 			break
 		}
 	}
 
+	pickerSize := m.Size
+	if pickerSize == "" {
+		pickerSize = ui.SizeMD
+		if hasPreview {
+			pickerSize = ui.SizeLG
+		}
+	}
+	showRowDetail := m.Layout == ui.LayoutCards || !hasPreview
+
 	query := m.FilterBuf.String()
+	trimmedQuery := strings.TrimSpace(query)
 	cur16 := m.FilterBuf.CursorUTF16()
 
-	searchInput := ui.Input{
-		Common: ui.Common{
-			Key: "search",
+	state := ui.StateReady
+	switch {
+	case m.Loading:
+		state = ui.StateLoading
+	case m.Error != "":
+		state = ui.StateError
+	}
+
+	catalogItems := make([]ui.PickerItem, 0, len(m.Items))
+	var currentIDs []string
+	for _, ch := range m.Items {
+		var chips []ui.Chip
+		for _, b := range ch.Badges {
+			if strings.TrimSpace(b) != "" {
+				chips = append(chips, ui.Chip{Text: b})
+			}
+		}
+		var detailRich ui.Rich
+		if showRowDetail && ch.Detail != "" {
+			detailRich = ui.Spans(ui.Span{T: ch.Detail, S: "muted"})
+		}
+		hits := computeUTF16MatchRanges(ch.Label, trimmedQuery)
+		catalogItems = append(catalogItems, ui.PickerItem{
+			ID:     ch.ID,
+			Label:  ui.T(ch.Label),
+			Detail: detailRich,
+			Badges: chips,
+			Hits:   hits,
+		})
+		if ch.Current {
+			currentIDs = append(currentIDs, ch.ID)
+		}
+	}
+
+	order := make([]ui.OrderEntry, 0, len(vis))
+	hitsMap := make(map[string][][2]int)
+	for _, idx := range vis {
+		ch := m.Items[idx]
+		order = append(order, ui.OrderEntry{ID: ch.ID})
+		if h := computeUTF16MatchRanges(ch.Label, trimmedQuery); len(h) > 0 {
+			hitsMap[ch.ID] = h
+		}
+	}
+	if len(hitsMap) == 0 {
+		hitsMap = nil
+	}
+
+	selectedID := ""
+	var previewNodes []tern.Element
+	previewSide := ui.PaneNone
+	if len(vis) > 0 {
+		selItem := m.Items[vis[m.Sel]]
+		selectedID = selItem.ID
+		if !m.Loading && m.Error == "" && hasPreview && selItem.Preview != "" {
+			previewSide = ui.PaneSide
+			previewNodes = ui.Nodes(ui.Md{
+				Common: ui.Common{
+					Key:     "preview_md",
+					Actions: &ui.Actions{Menu: []ui.MenuEntry{ui.MenuAct("copy")}},
+				},
+				Cwd:  a.cwd,
+				Text: selItem.Preview,
+			})
+		}
+	}
+
+	activateByID := func(itemID string) {
+		var cb func()
+		a.mu.Lock()
+		if a.picker == m && !m.Loading {
+			for _, it := range m.Items {
+				if it.ID == itemID {
+					cb = it.OnPick
+					a.picker = nil
+					break
+				}
+			}
+		}
+		a.mu.Unlock()
+		a.requestRedraw()
+		if cb != nil {
+			go cb()
+		}
+	}
+
+	totalCount := len(m.Items)
+	headIcon := normalizeKnownIcon(m.Icon, ui.IconSearch)
+	return ui.Picker{
+		PickerCommon: ui.PickerCommon{
+			Key:  "picker",
+			Role: "tagy.picker",
 			OnFocus: func(ev *tern.Focus) {
 				if a.surface != nil {
 					_ = a.surface.Focus(ev.ID)
@@ -143,7 +244,54 @@ func (a *App) buildPickerDockPanelLocked(m *PickerMenu) tern.Element {
 				a.mu.Unlock()
 				a.requestRedraw()
 			},
+			OnSelect: func(ev *tern.Select) {
+				a.mu.Lock()
+				if a.picker == m {
+					for vi, idx := range m.VisibleIndices() {
+						if m.Items[idx].ID == ev.Item {
+							m.Sel = vi
+							break
+						}
+					}
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+			OnActivate: func(ev *tern.Activate) {
+				if m.Loading {
+					return
+				}
+				targetID := ev.Item
+				if targetID == "" && len(vis) > 0 && m.Sel >= 0 && m.Sel < len(vis) {
+					targetID = m.Items[vis[m.Sel]].ID
+				}
+				if targetID != "" {
+					activateByID(targetID)
+				}
+			},
 			OnAction: map[string]func(*tern.Action){
+				"select": func(*tern.Action) {
+					a.mu.Lock()
+					var targetID string
+					if a.picker == m && !m.Loading {
+						v := m.VisibleIndices()
+						if m.Sel >= 0 && m.Sel < len(v) {
+							targetID = m.Items[v[m.Sel]].ID
+						}
+					}
+					a.mu.Unlock()
+					if targetID != "" {
+						activateByID(targetID)
+					}
+				},
+				"close": func(*tern.Action) {
+					a.mu.Lock()
+					if a.picker == m {
+						a.picker = nil
+					}
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
 				"clear": func(*tern.Action) {
 					a.mu.Lock()
 					if a.picker == m {
@@ -155,245 +303,49 @@ func (a *App) buildPickerDockPanelLocked(m *PickerMenu) tern.Element {
 				},
 			},
 		},
-		Icon:  ui.IconSearch,
-		Clear: query != "",
-		Field: ui.Field{
-			Text:        query,
-			Cursor:      &cur16,
-			Placeholder: ui.T(firstNonEmptyStr(m.Placeholder, "Search…")),
-			Variant:     ui.InputField,
+		Size:        pickerSize,
+		Layout:      m.Layout,
+		Preview:     previewSide,
+		Title:       ui.T(m.Title),
+		Subtitle:    ui.T(m.Subtitle),
+		Icon:        headIcon,
+		Query:       &query,
+		Cursor:      &cur16,
+		Placeholder: firstNonEmptyStr(m.Placeholder, "Search…"),
+		Noun:        firstNonEmptyStr(m.Noun, "options"),
+		Focus:       ui.FocusList,
+		State:       state,
+		Message:     ui.T(m.Error),
+		Empty:       ui.T("No saved " + firstNonEmptyStr(m.Noun, "options") + " found"),
+		Total:       &totalCount,
+		Items:       catalogItems,
+		Order:       order,
+		Selected:    selectedID,
+		Current:     currentIDs,
+		Hits:        hitsMap,
+		Actions: []ui.PickerAction{
+			{ID: "select", Label: "Select", Keys: []string{"enter"}, Primary: true, Disabled: m.Loading || len(vis) == 0},
+			{ID: "close", Label: "Close", Keys: []string{"esc"}, End: true},
 		},
+		Children: previewNodes,
 	}
+}
 
-	var body []tern.Element
-	body = append(body, searchInput)
-
-	parseIdx := func(raw string) (int, bool) {
-		if dot := strings.LastIndexByte(raw, '.'); dot >= 0 {
-			raw = raw[dot+1:]
-		}
-		var n int
-		if _, err := fmt.Sscanf(raw, "o%d", &n); err != nil {
-			return 0, false
-		}
-		return n, true
+func computeUTF16MatchRanges(label, query string) [][2]int {
+	if label == "" || query == "" {
+		return nil
 	}
-
-	activateItem := func(itemIdx int) {
-		var cb func()
-		a.mu.Lock()
-		if a.picker == m && itemIdx >= 0 && itemIdx < len(m.Items) {
-			cb = m.Items[itemIdx].OnPick
-			a.picker = nil
-		}
-		a.mu.Unlock()
-		a.requestRedraw()
-		if cb != nil {
-			go cb()
-		}
+	lowerLabel := strings.ToLower(label)
+	lowerQuery := strings.ToLower(query)
+	byteIdx := strings.Index(lowerLabel, lowerQuery)
+	if byteIdx < 0 {
+		return nil
 	}
-
-	switch {
-	case m.Loading:
-		body = append(body, ui.Row{
-			Common: ui.Common{Key: "loading"},
-			Align:  ui.AlignCenter,
-			Gap:    ui.GapSM,
-			Children: ui.Nodes(
-				ui.Spinner{Common: ui.Common{Key: "sp", Tone: ui.ToneAccent}, Style: ui.SpinnerDots},
-				ui.Shimmer{Common: ui.Common{Key: "sh"}, Text: "Loading " + firstNonEmptyStr(m.Noun, "options") + "…"},
-			),
-		})
-
-	case m.Error != "":
-		body = append(body, ui.Empty{
-			CommonWithoutTitle: ui.CommonWithoutTitle{Key: "err", Tone: ui.ToneError},
-			Variant:            ui.EmptyInline,
-			Frame:              true,
-			Title:              ui.T("Unavailable"),
-			Text:               ui.T(m.Error),
-		})
-
-	default:
-		var rows []tern.Element
-		for _, idx := range vis {
-			ch := m.Items[idx]
-			var icon ui.IconName
-			if ch.Current {
-				icon = ui.IconCheck
-			}
-			var valParts []ui.Span
-			if ch.Current {
-				valParts = append(valParts, ui.Span{T: "Current", S: "accent strong"})
-			}
-			for _, b := range ch.Badges {
-				if len(valParts) > 0 {
-					valParts = append(valParts, ui.Span{T: " · ", S: "dim"})
-				}
-				valParts = append(valParts, ui.Span{T: b, S: "dim mono"})
-			}
-			var valRich ui.Rich
-			if len(valParts) > 0 {
-				valRich = ui.Spans(valParts...)
-			}
-			// When a side-by-side preview pane is open, keep the left list column crisp
-			// (label + right badge only) so descriptions never cram or truncate mid-word.
-			var detRich ui.Rich
-			if !hasPreview && ch.Detail != "" {
-				detRich = ui.Spans(ui.Span{T: ch.Detail, S: "muted"})
-			}
-			lblStyle := ""
-			if ch.Current {
-				lblStyle = "strong"
-			}
-			rows = append(rows, ui.Item{
-				Common: ui.Common{Key: fmt.Sprintf("o%d", idx)},
-				Icon:   icon,
-				Label:  ui.Spans(ui.Span{T: ch.Label, S: lblStyle}),
-				Detail: detRich,
-				Value:  valRich,
-			})
-		}
-
-		selectedID := ""
-		listPrefix := "dock.wrap.picker.body.list."
-		if hasPreview {
-			listPrefix = "dock.wrap.picker.body.split.list."
-		}
-		if len(vis) > 0 {
-			selectedID = fmt.Sprintf("%so%d", listPrefix, vis[m.Sel])
-		}
-
-		listNode := ui.List{
-			CommonWithoutMax: ui.CommonWithoutMax{
-				Key:  "list",
-				Role: "tagy.picker.list",
-				Grow: 1,
-				OnSelect: func(ev *tern.Select) {
-					target, ok := parseIdx(ev.Item)
-					if !ok {
-						return
-					}
-					if !hasPreview {
-						activateItem(target)
-						return
-					}
-					a.mu.Lock()
-					if a.picker == m {
-						for vi, idx := range m.VisibleIndices() {
-							if idx == target {
-								m.Sel = vi
-								break
-							}
-						}
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-				OnActivate: func(ev *tern.Activate) {
-					if target, ok := parseIdx(ev.Item); ok {
-						activateItem(target)
-					}
-				},
-			},
-			Filter:   strings.TrimSpace(query),
-			Selected: selectedID,
-			Empty:    ui.T("No matching " + firstNonEmptyStr(m.Noun, "options")),
-			Virtual:  len(rows) > 30,
-			Children: rows,
-		}
-
-		if hasPreview && len(vis) > 0 {
-			prevText := m.Items[vis[m.Sel]].Preview
-			previewPane := ui.Scroll{
-				Common: ui.Common{
-					Key:   "prev",
-					Role:  "tagy.picker.preview",
-					Grow:  1,
-					Basis: ui.BasisFrac(0.54),
-					Max:   &ui.Bounds{H: ui.Lines(10)},
-				},
-				Children: ui.Nodes(ui.Md{Common: ui.Common{Key: "md"}, Text: prevText}),
-			}
-			listNode.Basis = ui.BasisFrac(0.46)
-			body = append(body, ui.Row{
-				Common:   ui.Common{Key: "split"},
-				Align:    ui.AlignStretch,
-				Gap:      ui.GapMD,
-				Children: ui.Nodes(listNode, previewPane),
-			})
-		} else {
-			body = append(body, listNode)
-		}
-	}
-
-	var metaStr string
-	if !m.Loading && m.Error == "" {
-		if strings.TrimSpace(query) != "" {
-			metaStr = fmt.Sprintf("%d of %d", len(vis), len(m.Items))
-		} else if m.Subtitle != "" {
-			metaStr = m.Subtitle
-		}
-	}
-	var metaRich ui.Rich
-	if metaStr != "" {
-		metaRich = ui.Spans(ui.Span{T: metaStr, S: "muted"})
-	}
-
-	closeBtn := ui.Button{
-		Common: ui.Common{
-			Key: "close",
-			OnClick: func(*tern.Action) {
-				a.mu.Lock()
-				if a.picker == m {
-					a.picker = nil
-				}
-				a.mu.Unlock()
-				a.requestRedraw()
-			},
-		},
-		Text:    "Close",
-		Keys:    []string{"esc"},
-		Variant: ui.ButtonQuiet,
-		Size:    ui.SizeSM,
-	}
-
-	foot := ui.Row{
-		Common: ui.Common{Key: "foot", Role: "omp.actions"},
-		Align:  ui.AlignCenter,
-		Gap:    ui.GapSM,
-		Children: ui.Nodes(
-			ui.Row{
-				Common: ui.Common{Key: "hints", Role: "omp.overlay.hints"},
-				Gap:    ui.GapXS,
-				Align:  ui.AlignCenter,
-				Children: ui.Nodes(
-					ui.Kbd{Common: ui.Common{Key: "k1"}, Keys: []string{"↑↓"}},
-					ui.Text{Common: ui.Common{Key: "l1"}, Spans: []ui.Span{{T: "navigate", S: "muted"}}},
-				),
-			},
-			ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
-			ui.Button{
-				Common: ui.Common{
-					Key: "choose",
-					OnClick: func(*tern.Action) {
-						v := m.VisibleIndices()
-						if m.Sel >= 0 && m.Sel < len(v) {
-							activateItem(v[m.Sel])
-						}
-					},
-				},
-				Text:     "Select",
-				Keys:     []string{"enter"},
-				Disabled: disabledWhen(len(vis) == 0),
-				Variant:  ui.ButtonPrimary,
-				Size:     ui.SizeSM,
-			},
-		),
-	}
-
-	headIcon := normalizeKnownIcon(m.Icon, ui.IconSearch)
-	return buildDockPanelCard("picker", ui.ToneNeutral, headIcon, ui.Spans(ui.Span{T: m.Title, S: "strong"}), metaRich, closeBtn, foot, body...)
+	prefixRunes := []rune(lowerLabel[:byteIdx])
+	matchRunes := []rune(lowerQuery)
+	from16 := len(utf16.Encode(prefixRunes))
+	to16 := from16 + len(utf16.Encode(matchRunes))
+	return [][2]int{{from16, to16}}
 }
 
 func normalizeKnownIcon(ic, fallback ui.IconName) ui.IconName {
