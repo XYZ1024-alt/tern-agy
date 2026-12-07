@@ -669,17 +669,24 @@ type addDirAlias struct {
 // WorkspaceFiles caches relative file paths across the primary workspace and
 // any configured AddDirs for fast `@` completion.
 type WorkspaceFiles struct {
-	mu       sync.Mutex
-	root     string
-	rootsKey string
-	files    []indexedWorkspaceFile
-	updated  time.Time
-	loading  bool
+	mu           sync.Mutex
+	root         string
+	rootsKey     string
+	files        []indexedWorkspaceFile
+	updated      time.Time
+	loading      bool
+	gen          uint64
+	wantCwd      string
+	wantAddDirs  []string
+	wantRootsKey string
+	wantOnReady  func()
 }
 
-// Invalidate marks the file index stale so the next Match/MatchInRoots rescans.
+// Invalidate marks the file index stale so the next Match/MatchInRoots rescans
+// even if a scan is currently in flight.
 func (wf *WorkspaceFiles) Invalidate() {
 	wf.mu.Lock()
+	wf.gen++
 	wf.rootsKey = ""
 	wf.updated = time.Time{}
 	wf.mu.Unlock()
@@ -697,10 +704,19 @@ func (wf *WorkspaceFiles) MatchInRoots(cwd string, addDirs []string, query strin
 	rootsKey := buildWorkspaceRootsKey(cwd, cleanExtras)
 
 	wf.mu.Lock()
-	needScan := (wf.rootsKey != rootsKey || time.Since(wf.updated) > fileIndexTTL) && !wf.loading
-	if needScan {
-		wf.loading = true
-		go wf.scanRoots(cwd, cleanExtras, rootsKey, onReady)
+	stale := wf.rootsKey != rootsKey || time.Since(wf.updated) > fileIndexTTL
+	if stale {
+		if !wf.loading {
+			wf.loading = true
+			wf.wantRootsKey = ""
+			startGen := wf.gen
+			go wf.scanRoots(cwd, cleanExtras, rootsKey, startGen, onReady)
+		} else {
+			wf.wantCwd = cwd
+			wf.wantAddDirs = cleanExtras
+			wf.wantRootsKey = rootsKey
+			wf.wantOnReady = onReady
+		}
 	}
 	var snapshot []indexedWorkspaceFile
 	if wf.root == cwd {
@@ -742,7 +758,7 @@ func (wf *WorkspaceFiles) MatchInRoots(cwd string, addDirs []string, query strin
 	return out
 }
 
-func (wf *WorkspaceFiles) scanRoots(cwd string, addDirs []string, rootsKey string, onReady func()) {
+func (wf *WorkspaceFiles) scanRoots(cwd string, addDirs []string, rootsKey string, startGen uint64, onReady func()) {
 	primary := scanDirFiles(cwd, maxIndexedFiles)
 	collected := make([]indexedWorkspaceFile, 0, len(primary))
 	for _, rel := range primary {
@@ -760,16 +776,37 @@ func (wf *WorkspaceFiles) scanRoots(cwd string, addDirs []string, rootsKey strin
 	}
 
 	wf.mu.Lock()
-	wf.root = cwd
-	wf.rootsKey = rootsKey
-	wf.files = collected
-	wf.updated = time.Now()
+	stale := wf.gen != startGen || (wf.wantRootsKey != "" && wf.wantRootsKey != rootsKey)
+	if !stale {
+		wf.root = cwd
+		wf.rootsKey = rootsKey
+		wf.files = collected
+		wf.updated = time.Now()
+		wf.loading = false
+		wf.wantRootsKey = ""
+		wf.mu.Unlock()
+		if onReady != nil {
+			onReady()
+		}
+		return
+	}
+
+	// Discard stale rootsKey/updated; if a newer request arrived while scanning,
+	// immediately chain a fresh scan for the latest requested roots.
+	if wf.wantRootsKey != "" {
+		nextCwd := wf.wantCwd
+		nextAddDirs := wf.wantAddDirs
+		nextKey := wf.wantRootsKey
+		nextOnReady := wf.wantOnReady
+		nextGen := wf.gen
+		wf.wantRootsKey = ""
+		wf.wantOnReady = nil
+		wf.mu.Unlock()
+		go wf.scanRoots(nextCwd, nextAddDirs, nextKey, nextGen, nextOnReady)
+		return
+	}
 	wf.loading = false
 	wf.mu.Unlock()
-
-	if onReady != nil {
-		onReady()
-	}
 }
 
 func scanDirFiles(root string, limit int) []string {

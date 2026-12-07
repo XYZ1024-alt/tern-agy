@@ -160,6 +160,12 @@ func isBangCommandText(text string) bool {
 	return strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0
 }
 
+func (a *App) markBangStartingLocked() {
+	a.running = true
+	a.turnStart = time.Now()
+	a.lastAct = Activity{State: "working"}
+}
+
 type pendingPermission struct {
 	Req     acp.PermissionRequest
 	ReplyCh chan acp.PermissionOutcome
@@ -209,7 +215,9 @@ func (a *App) SubmitPrompt(raw string) {
 			a.requestRedraw()
 			return
 		}
+		a.markBangStartingLocked()
 		a.mu.Unlock()
+		a.requestRedraw()
 		go a.RunBangShellCommand(text)
 		return
 	}
@@ -239,30 +247,45 @@ func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *C
 	mentions := ResolveAtMentionsInRoots(a.cwd, a.opts.AddDirs, text)
 	var relFiles []string
 	userImgs := slices.Clone(extraImages)
+	seenImgPaths := make(map[string]bool, len(extraImages))
+	for _, img := range extraImages {
+		if key := normalizeImageDedupePath(img.Path); key != "" {
+			seenImgPaths[key] = true
+		}
+	}
 	var asyncBlobs []ImageAttachment
 
 	for _, abs := range mentions {
 		if mime := imageMimeTypeForExt(filepath.Ext(abs)); mime != "" {
-			if data, err := os.ReadFile(abs); err == nil && len(data) > 0 {
-				imgData, finalMime, _, _, compressed, compErr := compressImageToLimit(data, mime, maxImageAttachBytes)
-				if compErr == nil {
-					imgPath := abs
-					if compressed {
-						if staged, _, sErr := stageClipboardFile("mention", extForImageMime(finalMime), imgData); sErr == nil {
-							imgPath = staged
-						}
-					}
-					a.seqCounter++
-					att := newImageAttachment(fmt.Sprintf("uimg_%d", a.seqCounter), imgPath, pathutil.DisplayPath(abs, a.cwd), finalMime, imgData)
+			key := normalizeImageDedupePath(abs)
+			if key != "" && seenImgPaths[key] {
+				continue
+			}
+			if st, err := os.Stat(abs); err == nil && !st.IsDir() && st.Size() > 0 {
+				if key != "" {
+					seenImgPaths[key] = true
+				}
+				a.seqCounter++
+				att := ImageAttachment{
+					ID:       fmt.Sprintf("uimg_%d", a.seqCounter),
+					Path:     abs,
+					Name:     pathutil.DisplayPath(abs, a.cwd),
+					MimeType: mime,
+					Size:     st.Size(),
+				}
+				// Never decode/compress >5 MiB images under a.mu; executeTurn compresses
+				// oversized @mention images once off-lock and syncs back the staged result.
+				if st.Size() <= maxImageAttachBytes {
+					att.Width, att.Height = sniffImageFileDimensions(abs)
 					if a.blobCache != nil {
-						att.BlobID = a.blobCache[imgPath]
+						att.BlobID = a.blobCache[abs]
 					}
-					userImgs = append(userImgs, att)
 					if att.BlobID == "" {
 						asyncBlobs = append(asyncBlobs, att)
 					}
-					continue
 				}
+				userImgs = append(userImgs, att)
+				continue
 			}
 		}
 		relFiles = append(relFiles, pathutil.DisplayPath(abs, a.cwd))
@@ -304,7 +327,10 @@ func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []Ima
 	addDirs := slices.Clone(a.opts.AddDirs)
 	a.mu.Unlock()
 
-	blocks, skippedLarge := buildPromptBlocksWithRoots(cwd, addDirs, text, extraImages)
+	blocks, skippedLarge, preparedImgs := buildPromptBlocksWithRoots(cwd, addDirs, text, extraImages)
+	if len(preparedImgs) > 0 {
+		a.applyPreparedMentionImages(turn, preparedImgs)
+	}
 	if len(skippedLarge) > 0 {
 		a.pushToast("info", formatSkippedLargeFilesToast(skippedLarge))
 	}
@@ -312,6 +338,66 @@ func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []Ima
 	cl.FlushNotifications(a.ctx)
 	a.finishTurnLocked(turn, res, err, time.Since(startTime))
 	go a.probeGitBranchAsync()
+}
+
+func (a *App) applyPreparedMentionImages(turn *ConversationTurn, prepared []preparedMentionImage) {
+	if turn == nil || len(prepared) == 0 {
+		return
+	}
+	var toUpload []preparedMentionImage
+	var compressedNote string
+	compressedCount := 0
+
+	a.mu.Lock()
+	updated := false
+	if turn.User != nil {
+		for _, p := range prepared {
+			if p.Compressed {
+				compressedCount++
+				if compressedCount == 1 {
+					compressedNote = fmt.Sprintf("Compressed %s to %d×%d (%s)", filepath.Base(p.OrigPath), p.Width, p.Height, formatByteSize(int(p.Size)))
+				}
+			}
+			origKey := normalizeImageDedupePath(p.OrigPath)
+			for i := range turn.User.Images {
+				if normalizeImageDedupePath(turn.User.Images[i].Path) != origKey {
+					continue
+				}
+				if p.Compressed {
+					turn.User.Images[i].Path = p.StagedPath
+					turn.User.Images[i].MimeType = p.MimeType
+					turn.User.Images[i].Width = p.Width
+					turn.User.Images[i].Height = p.Height
+					turn.User.Images[i].Size = p.Size
+					turn.User.Images[i].BlobID = ""
+					if a.blobCache != nil {
+						turn.User.Images[i].BlobID = a.blobCache[p.StagedPath]
+					}
+					if turn.User.Images[i].BlobID == "" {
+						toUpload = append(toUpload, p)
+					}
+					updated = true
+				}
+				break
+			}
+		}
+	}
+	if updated {
+		a.bumpViewCacheLocked()
+	}
+	a.mu.Unlock()
+
+	if updated {
+		a.requestRedraw()
+	}
+	for _, p := range toUpload {
+		a.ensureImageBlobAsync(p.StagedPath, p.MimeType, p.Data)
+	}
+	if compressedCount == 1 && compressedNote != "" {
+		a.pushToast("info", compressedNote)
+	} else if compressedCount > 1 {
+		a.pushToast("info", fmt.Sprintf("Compressed %d @mention images to fit 5 MB limit", compressedCount))
+	}
 }
 
 func formatSkippedLargeFilesToast(paths []string) string {
@@ -397,6 +483,7 @@ func (a *App) dequeueNextEntryLocked() (*ConversationTurn, *queuedPrompt) {
 		a.queue = a.queue[1:]
 		if item.IsBang {
 			if isBangCommandText(item.Text) {
+				a.markBangStartingLocked()
 				return nil, &item
 			}
 			continue

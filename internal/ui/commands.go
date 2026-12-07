@@ -407,6 +407,9 @@ func (a *App) snapshotTurnsForExportLocked() []*ConversationTurn {
 			f := *t.Footer
 			cp.Footer = &f
 		}
+		if cp.User == nil && len(cp.Items) == 0 && cp.Footer == nil {
+			continue
+		}
 		out = append(out, cp)
 	}
 	return out
@@ -575,7 +578,7 @@ func writeExportTool(b *strings.Builder, t *ToolEntry, cwd string) {
 
 	if cleanOut := t.cleanOutputText(); cleanOut != "" {
 		if len(cleanOut) > maxExportToolOutputBytes {
-			cleanOut = cleanOut[:maxExportToolOutputBytes] + "\n… [truncated]"
+			cleanOut = truncateUTF8Bytes(cleanOut, maxExportToolOutputBytes) + "\n… [truncated]"
 		}
 		fence := markdownFenceFor(cleanOut)
 		fmt.Fprintf(b, "%s\n%s\n%s\n\n", fence, cleanOut, fence)

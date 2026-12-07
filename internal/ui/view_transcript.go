@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/stencil-hq/tern-sdk/go/tern"
@@ -653,14 +654,39 @@ func (a *App) buildImageStripLocked(key, rowRole, imgRole string, imgs []ImageAt
 }
 
 func (a *App) loadMessageIntoComposer(text string, imgs []ImageAttachment) {
+	a.mu.Lock()
+	cwd := a.cwd
+	addDirs := slices.Clone(a.opts.AddDirs)
+	a.mu.Unlock()
+
+	mentionedPaths := make(map[string]bool)
+	for _, abs := range ResolveAtMentionsInRoots(cwd, addDirs, text) {
+		if key := normalizeImageDedupePath(abs); key != "" {
+			mentionedPaths[key] = true
+		}
+	}
+
 	var validImgs []ImageAttachment
+	seenPaths := make(map[string]bool)
 	for _, img := range imgs {
 		if img.Path == "" {
+			continue
+		}
+		// Skip images derived from @file mentions already present in text so
+		// editing and resending does not duplicate them as both extraImages and @mentions.
+		if strings.HasPrefix(img.ID, "uimg_") {
+			continue
+		}
+		key := normalizeImageDedupePath(img.Path)
+		if key != "" && (mentionedPaths[key] || seenPaths[key]) {
 			continue
 		}
 		st, err := os.Stat(img.Path)
 		if err != nil || st.IsDir() {
 			continue
+		}
+		if key != "" {
+			seenPaths[key] = true
 		}
 		validImgs = append(validImgs, img)
 	}
@@ -715,7 +741,7 @@ func formatBangOutputForAI(cmd, output string, exitCode *int) string {
 	cleanCmd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cmd), "!"))
 	cleanOut := strings.TrimRight(output, "\r\n")
 	if len(cleanOut) > maxBangSendToAIBytes {
-		cleanOut = cleanOut[:maxBangSendToAIBytes] + "\n… [truncated]"
+		cleanOut = truncateUTF8Bytes(cleanOut, maxBangSendToAIBytes) + "\n… [truncated]"
 	}
 	if cleanOut == "" {
 		if exitCode != nil && *exitCode != 0 {
@@ -726,6 +752,20 @@ func formatBangOutputForAI(cmd, output string, exitCode *int) string {
 	}
 	fence := markdownFenceFor(cleanOut)
 	return fmt.Sprintf("Output of `!%s`:\n%s\n%s\n%s\n\n", cleanCmd, fence, cleanOut, fence)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func markdownFenceFor(body string) string {

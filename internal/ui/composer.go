@@ -425,12 +425,19 @@ func (c *Composer) ReplaceActiveToken(replacement string) {
 	if qStart >= 0 {
 		start = qStart
 		end = clamped
-		for end < len(c.text) && c.text[end] != '\n' {
-			if c.text[end] == quote {
-				end++
+		closeIdx := -1
+		for scan := clamped; scan < len(c.text) && c.text[scan] != '\n'; scan++ {
+			if c.text[scan] == quote {
+				closeIdx = scan
 				break
 			}
-			end++
+		}
+		if closeIdx >= 0 {
+			end = closeIdx + 1
+		} else {
+			for end < len(c.text) && !unicode.IsSpace(c.text[end]) {
+				end++
+			}
 		}
 	} else {
 		_, start = c.ActiveToken()

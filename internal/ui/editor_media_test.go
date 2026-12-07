@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
@@ -458,7 +459,7 @@ func TestEditorMediaAtFileGitIgnoreAddDirsQuotesAndLargeToast(t *testing.T) {
 	// surfaces a non-intrusive info toast during executeTurn.
 	largePath := filepath.Join(ws, "huge.txt")
 	write(largePath, strings.Repeat("a", maxEmbeddedFileBytes+4096))
-	blocks, skipped := buildPromptBlocksWithRoots(ws, nil, "inspect @main.go and @huge.txt", nil)
+	blocks, skipped, _ := buildPromptBlocksWithRoots(ws, nil, "inspect @main.go and @huge.txt", nil)
 	if len(skipped) != 1 || skipped[0] != "huge.txt" {
 		t.Fatalf("skippedLarge = %v, want [huge.txt]", skipped)
 	}
@@ -869,8 +870,8 @@ func TestEditorMediaHistoryEditRefillAndExportMarkdown(t *testing.T) {
 		Files:     []string{"main.go"},
 		StartedAt: time.Now(),
 		Images: []ImageAttachment{
-			{ID: "uimg_1", Name: "live.png", Path: existingImgPath, MimeType: "image/png", Width: 12, Height: 12},
-			{ID: "uimg_2", Name: "deleted.png", Path: missingImgPath, MimeType: "image/png", Width: 12, Height: 12},
+			{ID: "att_1", Name: "live.png", Path: existingImgPath, MimeType: "image/png", Width: 12, Height: 12},
+			{ID: "att_2", Name: "deleted.png", Path: missingImgPath, MimeType: "image/png", Width: 12, Height: 12},
 		},
 	}
 
@@ -1005,5 +1006,332 @@ func TestEditorMediaHistoryEditRefillAndExportMarkdown(t *testing.T) {
 	matches, err := filepath.Glob(filepath.Join(ws, "antigravity-export-*.md"))
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("expected 1 default antigravity-export-*.md file, got %v (err=%v)", matches, err)
+	}
+}
+
+func TestEditorMediaBangDispatchMarksRunningSynchronously(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	app := NewApp(ctx, Options{
+		Cwd:     t.TempDir(),
+		HomeDir: t.TempDir(),
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	// 1. Dequeueing a queued IsBang item marks app.running=true while still holding a.mu.
+	app.mu.Lock()
+	app.queue = []queuedPrompt{{ID: "q1", Text: "!echo queued", IsBang: true}}
+	app.running = false
+	nextTurn, nextItem := app.dequeueNextEntryLocked()
+	runningAfterDequeue := app.running
+	actAfterDequeue := app.lastAct.State
+	app.mu.Unlock()
+
+	if nextTurn != nil || nextItem == nil || !nextItem.IsBang {
+		t.Fatalf("expected (nil, IsBang item), got (%v, %+v)", nextTurn, nextItem)
+	}
+	if !runningAfterDequeue || actAfterDequeue != "working" {
+		t.Fatalf("expected running=true and working activity immediately on bang dequeue, got running=%v act=%q", runningAfterDequeue, actAfterDequeue)
+	}
+
+	// 2. Idle SubmitPrompt("!cmd") sets running=true before returning, so an
+	// immediate second SubmitPrompt("!cmd2") is deterministically queued rather than raced.
+	app.mu.Lock()
+	app.running = false
+	app.queue = nil
+	app.mu.Unlock()
+
+	app.SubmitPrompt("!echo first-bang")
+	app.mu.Lock()
+	runningImmediately := app.running
+	app.mu.Unlock()
+	if !runningImmediately {
+		t.Fatal("idle SubmitPrompt(!cmd) must set app.running=true before returning")
+	}
+
+	app.SubmitPrompt("!echo second-bang")
+	waitForCondition(t, 8*time.Second, "both serialized bang commands completed", func() bool {
+		app.mu.Lock()
+		defer app.mu.Unlock()
+		if app.running || len(app.queue) > 0 || len(app.turns) < 2 {
+			return false
+		}
+		for _, turn := range app.turns {
+			if len(turn.Items) == 0 || turn.Items[0].Tool == nil {
+				return false
+			}
+			st := turn.Items[0].Tool.Status
+			if st != "completed" && st != "failed" {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func TestEditorMediaReplaceActiveTokenPreservesTrailingTextOnUnclosedQuote(t *testing.T) {
+	var c Composer
+	// Cursor right after `My Do` with NO closing quote before trailing text.
+	c.Set(`explain @"My Do and compare main.go`)
+	c.cursor = len([]rune(`explain @"My Do`))
+
+	tok, start := c.ActiveToken()
+	if tok != `@"My Do` || start != 8 {
+		t.Fatalf("ActiveToken = (%q, %d), want (@\"My Do, 8)", tok, start)
+	}
+	c.ReplaceActiveToken(`@"My Docs/spec.md"`)
+	want := `explain @"My Docs/spec.md" and compare main.go`
+	if c.String() != want {
+		t.Fatalf("unclosed quote ReplaceActiveToken = %q, want %q", c.String(), want)
+	}
+
+	// Cursor inside a CLOSED quoted path should still replace through the closing quote
+	// while keeping everything after it intact.
+	c.Set(`explain @"My Docs/old.md" and compare main.go`)
+	c.cursor = len([]rune(`explain @"My Do`))
+	c.ReplaceActiveToken(`@"My Docs/new.md"`)
+	wantClosed := `explain @"My Docs/new.md" and compare main.go`
+	if c.String() != wantClosed {
+		t.Fatalf("closed quote ReplaceActiveToken = %q, want %q", c.String(), wantClosed)
+	}
+}
+
+func TestEditorMediaEditRefillAndMentionImageDeduplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	shotPath := filepath.Join(ws, "shot.png")
+	pastedPath := filepath.Join(ws, "pasted.png")
+	if err := os.WriteFile(shotPath, makeSolidPNG(t, 16, 16, color.RGBA{R: 255, A: 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pastedPath, makeSolidPNG(t, 16, 16, color.RGBA{B: 255, A: 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(ctx, Options{
+		Cwd:     ws,
+		HomeDir: t.TempDir(),
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	pastedAtt := ImageAttachment{ID: "att_1", Name: "pasted.png", Path: pastedPath, MimeType: "image/png", Width: 16, Height: 16}
+
+	app.mu.Lock()
+	turn1 := app.beginUserTurnLocked("compare @shot.png", []ImageAttachment{pastedAtt})
+	if len(turn1.User.Images) != 2 {
+		t.Fatalf("turn1 images = %d, want 2 (1 pasted + 1 @mention)", len(turn1.User.Images))
+	}
+	userCard := app.buildUserPromptNodeLocked(turn1.User)
+	app.mu.Unlock()
+
+	editIcon := findAnyElementByKey(userCard, "edit").(ternui.Icon)
+	editIcon.OnClick(nil)
+
+	app.mu.Lock()
+	refilledText := app.composer.String()
+	refilledImgs := slices.Clone(app.pendingImages)
+	app.mu.Unlock()
+
+	if refilledText != "compare @shot.png" {
+		t.Fatalf("refilled text = %q, want %q", refilledText, "compare @shot.png")
+	}
+	if len(refilledImgs) != 1 || refilledImgs[0].Path != pastedPath {
+		t.Fatalf("Edit refill must exclude @mention images already in text; got %+v", refilledImgs)
+	}
+
+	// Resending produces exactly 2 images (no duplication of @shot.png).
+	blocks, _, _ := buildPromptBlocksWithRoots(ws, nil, refilledText, refilledImgs)
+	imgBlocks := 0
+	for _, blk := range blocks {
+		if blk.Type == "image" {
+			imgBlocks++
+		}
+	}
+	if imgBlocks != 2 {
+		t.Fatalf("resend prompt image blocks = %d, want 2", imgBlocks)
+	}
+
+	// Explicit duplicate path across extraImages and @mention also deduplicates to 1.
+	dupAtt := ImageAttachment{ID: "att_9", Name: "shot.png", Path: shotPath, MimeType: "image/png", Width: 16, Height: 16}
+	app.mu.Lock()
+	turn2 := app.beginUserTurnLocked("check @shot.png", []ImageAttachment{dupAtt})
+	app.mu.Unlock()
+	if len(turn2.User.Images) != 1 {
+		t.Fatalf("beginUserTurnLocked should deduplicate extraImages vs @mention, got %d", len(turn2.User.Images))
+	}
+	dupBlocks, _, _ := buildPromptBlocksWithRoots(ws, nil, "check @shot.png", []ImageAttachment{dupAtt})
+	dupImgCount := 0
+	for _, blk := range dupBlocks {
+		if blk.Type == "image" {
+			dupImgCount++
+		}
+	}
+	if dupImgCount != 1 {
+		t.Fatalf("buildPromptBlocksWithRoots should deduplicate extraImages vs @mention, got %d", dupImgCount)
+	}
+}
+
+func TestEditorMediaWorkspaceFilesInvalidateDuringInFlightScan(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	extraDir := filepath.Join(base, "extra")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extraDir, "added.md"), []byte("# added\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var wf WorkspaceFiles
+	// Simulate an in-flight scan started at gen=1 for ws only.
+	wf.mu.Lock()
+	wf.loading = true
+	wf.gen = 1
+	oldKey := buildWorkspaceRootsKey(ws, nil)
+	wf.mu.Unlock()
+
+	// While that scan is in flight, /add-dir calls Invalidate() and MatchInRoots requests [ws, extraDir].
+	wf.Invalidate()
+	freshReady := make(chan struct{}, 1)
+	_ = wf.MatchInRoots(ws, []string{extraDir}, "@added", func() {
+		select {
+		case freshReady <- struct{}{}:
+		default:
+		}
+	})
+
+	// Now the stale scan finishes; it must NOT overwrite rootsKey/updated with oldKey,
+	// and must immediately chain a fresh scan for [ws, extraDir].
+	staleCalled := false
+	wf.scanRoots(ws, nil, oldKey, 1, func() { staleCalled = true })
+	if staleCalled {
+		t.Fatal("stale in-flight scan must not invoke its onReady callback after Invalidate()")
+	}
+
+	select {
+	case <-freshReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chained fresh scan after in-flight Invalidate()")
+	}
+
+	matches := wf.MatchInRoots(ws, []string{extraDir}, "@added", nil)
+	if len(matches) != 1 || matches[0].Label != "extra/added.md" {
+		t.Fatalf("expected extra/added.md after in-flight Invalidate(), got %+v", matches)
+	}
+}
+
+func TestEditorMediaLargeAtImageCompressedOnceOffLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	bigPath := filepath.Join(ws, "huge.png")
+	bigPNG := makeOversizedGradientPNG(t, 1500, 1200, maxImageAttachBytes)
+	if err := os.WriteFile(bigPath, bigPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(ctx, Options{
+		Cwd:     ws,
+		HomeDir: t.TempDir(),
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	// 1. beginUserTurnLocked stays lightweight under a.mu and does not compress >5 MiB images.
+	app.mu.Lock()
+	turn := app.beginUserTurnLocked("inspect @huge.png", nil)
+	if len(turn.User.Images) != 1 || turn.User.Images[0].Path != bigPath || turn.User.Images[0].Size <= maxImageAttachBytes {
+		t.Fatalf("beginUserTurnLocked should record raw metadata without compressing under lock, got %+v", turn.User.Images)
+	}
+	app.mu.Unlock()
+
+	// 2. Off-lock buildPromptBlocksWithRoots compresses once and applyPreparedMentionImages updates the turn.
+	blocks, _, prepared := buildPromptBlocksWithRoots(ws, nil, "inspect @huge.png", nil)
+	if len(prepared) != 1 || !prepared[0].Compressed || prepared[0].Size > maxImageAttachBytes {
+		t.Fatalf("expected single compressed prepared image, got %+v", prepared)
+	}
+	t.Cleanup(func() { _ = os.Remove(prepared[0].StagedPath) })
+
+	hasImgBlock := false
+	for _, blk := range blocks {
+		if blk.Type == "image" && blk.MimeType == "image/jpeg" && blk.Data != "" {
+			hasImgBlock = true
+		}
+	}
+	if !hasImgBlock {
+		t.Fatalf("expected compressed JPEG prompt block, got %+v", blocks)
+	}
+
+	app.applyPreparedMentionImages(turn, prepared)
+	app.mu.Lock()
+	gotImg := turn.User.Images[0]
+	app.mu.Unlock()
+	if gotImg.Path != prepared[0].StagedPath || gotImg.MimeType != "image/jpeg" || gotImg.Size > maxImageAttachBytes {
+		t.Fatalf("applyPreparedMentionImages did not sync compressed image onto turn: %+v", gotImg)
+	}
+}
+
+func TestEditorMediaUTF8SafeTruncationAndNoticeOnlyExport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. UTF-8 safe truncation never splits multibyte runes across any byte boundary.
+	sample := "hello 世界 🚀 テスト"
+	for limit := 0; limit <= len(sample)+2; limit++ {
+		out := truncateUTF8Bytes(sample, limit)
+		if !utf8.ValidString(out) {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) produced invalid UTF-8: %x", sample, limit, []byte(out))
+		}
+		if len(out) > limit {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) exceeded limit: len=%d", sample, limit, len(out))
+		}
+	}
+
+	// 2. Notice-only sessions produce empty snapshot and trigger warning toast instead of empty Turn 1.
+	ws := t.TempDir()
+	app := NewApp(ctx, Options{
+		Cwd:     ws,
+		HomeDir: t.TempDir(),
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	app.mu.Lock()
+	app.turns = []*ConversationTurn{{
+		ID:    "t_notice",
+		Items: []*TurnItem{{ID: "n1", Kind: ItemNotice, Notice: ternui.Text{Text: "usage card"}}},
+	}}
+	app.mu.Unlock()
+
+	app.ExportTranscriptMarkdown("")
+	app.mu.Lock()
+	if len(app.toasts) == 0 || app.toasts[len(app.toasts)-1].Tone != ternui.ToneWarning {
+		t.Fatalf("expected warning toast for notice-only export, got %+v", app.toasts)
+	}
+	app.mu.Unlock()
+
+	matches, err := filepath.Glob(filepath.Join(ws, "antigravity-export-*.md"))
+	if err != nil || len(matches) != 0 {
+		t.Fatalf("notice-only export must not write an empty file, got %v (err=%v)", matches, err)
 	}
 }

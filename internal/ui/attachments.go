@@ -14,6 +14,7 @@ import (
 	_ "image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -120,6 +121,32 @@ func sniffImageDimensions(data []byte) (int, int) {
 		return cfg.Width, cfg.Height
 	}
 	return 0, 0
+}
+
+func sniffImageFileDimensions(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	if cfg, _, err := image.DecodeConfig(f); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		return cfg.Width, cfg.Height
+	}
+	return 0, 0
+}
+
+func normalizeImageDedupePath(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(resolved)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
 }
 
 // ensureImageBlobAsync uploads raw image bytes to Tern's content-addressed blob
@@ -844,13 +871,28 @@ func (a *App) applyAnnotatedImage(attID string, rawVal any) {
 	}
 }
 
+type preparedMentionImage struct {
+	OrigPath   string
+	StagedPath string
+	MimeType   string
+	Width      int
+	Height     int
+	Size       int64
+	Data       []byte
+	Compressed bool
+}
+
 func buildPromptBlocks(cwd, text string, extraImages []ImageAttachment) []acp.PromptBlock {
-	blocks, _ := buildPromptBlocksWithRoots(cwd, nil, text, extraImages)
+	blocks, _, _ := buildPromptBlocksWithRoots(cwd, nil, text, extraImages)
 	return blocks
 }
 
-func buildPromptBlocksWithRoots(cwd string, addDirs []string, text string, extraImages []ImageAttachment) (blocks []acp.PromptBlock, skippedLarge []string) {
+func buildPromptBlocksWithRoots(cwd string, addDirs []string, text string, extraImages []ImageAttachment) (blocks []acp.PromptBlock, skippedLarge []string, preparedImgs []preparedMentionImage) {
+	seenImgPaths := make(map[string]bool, len(extraImages))
 	for _, att := range extraImages {
+		if key := normalizeImageDedupePath(att.Path); key != "" {
+			seenImgPaths[key] = true
+		}
 		if data, err := os.ReadFile(att.Path); err == nil && len(data) <= maxImageAttachBytes {
 			mime := firstNonEmptyStr(att.MimeType, imageMimeTypeForExt(filepath.Ext(att.Path)), "image/png")
 			blocks = append(blocks, acp.PromptBlock{
@@ -862,9 +904,31 @@ func buildPromptBlocksWithRoots(cwd string, addDirs []string, text string, extra
 	}
 	for _, abs := range ResolveAtMentionsInRoots(cwd, addDirs, text) {
 		if mime := imageMimeTypeForExt(filepath.Ext(abs)); mime != "" {
+			if key := normalizeImageDedupePath(abs); key != "" && seenImgPaths[key] {
+				continue
+			}
 			if data, err := os.ReadFile(abs); err == nil && len(data) > 0 {
-				imgData, finalMime, _, _, _, compErr := compressImageToLimit(data, mime, maxImageAttachBytes)
+				imgData, finalMime, w, h, compressed, compErr := compressImageToLimit(data, mime, maxImageAttachBytes)
 				if compErr == nil {
+					if key := normalizeImageDedupePath(abs); key != "" {
+						seenImgPaths[key] = true
+					}
+					stagedPath := abs
+					if compressed {
+						if staged, _, sErr := stageClipboardFile("mention", extForImageMime(finalMime), imgData); sErr == nil {
+							stagedPath = staged
+						}
+					}
+					preparedImgs = append(preparedImgs, preparedMentionImage{
+						OrigPath:   abs,
+						StagedPath: stagedPath,
+						MimeType:   finalMime,
+						Width:      w,
+						Height:     h,
+						Size:       int64(len(imgData)),
+						Data:       imgData,
+						Compressed: compressed,
+					})
 					blocks = append(blocks, acp.PromptBlock{
 						Type:     "image",
 						Data:     base64.StdEncoding.EncodeToString(imgData),
@@ -893,5 +957,5 @@ func buildPromptBlocksWithRoots(cwd string, addDirs []string, text string, extra
 	if strings.TrimSpace(text) != "" || len(blocks) == 0 {
 		blocks = append(blocks, acp.TextBlock(text))
 	}
-	return blocks, skippedLarge
+	return blocks, skippedLarge, preparedImgs
 }
