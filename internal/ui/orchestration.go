@@ -158,6 +158,7 @@ func (a *App) OpenArtifactViewer() {
 		a.requestRedraw()
 		return
 	}
+	a.closeTransientPanelsLocked()
 	a.artifactModal.Open = true
 	a.artifactModal.Editing = false
 	a.artifactModal.SelectedIndex = max(0, min(a.artifactModal.SelectedIndex, len(a.artifacts)-1))
@@ -679,7 +680,7 @@ func (a *App) buildSubagentBreadcrumbBarLocked() tern.Element {
 		Align:  ui.AlignCenter,
 		Gap:    ui.GapSM,
 		Children: ui.Nodes(
-			ui.Icon{Common: ui.Common{Key: "ic", Tone: ui.ToneAccent}, Name: "git-branch"},
+			ui.Icon{Common: ui.Common{Key: "ic", Tone: ui.ToneAccent}, Name: ui.IconBranch},
 			ui.Text{
 				Common: ui.Common{Key: "txt", Grow: 1},
 				Wrap:   ui.WrapNone,
@@ -797,10 +798,11 @@ func (a *App) OpenAgentsManager(arg string) {
 		},
 	})
 
+	a.closeTransientPanelsLocked()
 	a.picker = &PickerMenu{
 		Title:       "Agent & Subagent Manager",
 		Subtitle:    "Select a worker or subagent to open its conversation",
-		Icon:        "git-branch",
+		Icon:        ui.IconBranch,
 		Placeholder: "Search active workers & subagents…",
 		Noun:        "agents",
 		Items:       choices,

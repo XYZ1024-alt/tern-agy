@@ -23,7 +23,6 @@
 	content: "" !important;
 	color: transparent !important;
 	font-size: 0 !important;
-	text-shadow: none !important;
 	mask-image: none !important;
 	-webkit-mask-image: none !important;
 	border: none !important;
@@ -51,4 +50,49 @@
 	overflow: visible !important;
 	padding: 2px 4px 2px 0;
 	gap: 10px !important;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.dock.panel'] {
+	width: calc(100% - 24px);
+	max-width: 736px;
+	margin: 0 auto 10px !important;
+	border-radius: 14px;
+	box-sizing: border-box;
+}
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.dock.panel'] .sf-item {
+	min-height: 34px;
+	padding: 6px 10px !important;
+	gap: 10px !important;
+	border-radius: 8px;
+}
+.sf-region[data-surface='tagy.chat'] .sf-list[data-role='tagy.picker.list'] {
+	max-height: 276px !important;
+	overflow-y: auto;
+}
+.sf-region[data-surface='tagy.chat'] .sf-scroll[data-role='tagy.picker.preview'] {
+	border-left: 1px solid var(--l2);
+	padding: 2px 4px 4px 16px !important;
+}
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] > .sf-ov-card {
+	width: min(736px, calc(100vw - 24px)) !important;
+	max-width: 736px !important;
+	margin-bottom: 6px !important;
+	border-radius: 12px !important;
+}
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-list {
+	max-height: 272px !important;
+	gap: 0 !important;
+	overflow-y: auto;
+}
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-item {
+	height: 34px !important;
+	min-height: 34px !important;
+	box-sizing: border-box !important;
+	padding: 0 10px !important;
+	gap: 12px !important;
+	border-radius: 8px;
+}
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='omp.autocomplete'] .sf-item-label {
+	min-width: 140px;
+	flex: none;
 }

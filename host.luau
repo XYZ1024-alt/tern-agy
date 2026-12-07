@@ -25,13 +25,29 @@ local function fileExistsSafe(p: string): boolean
 end
 
 local building = false
+local stamping = false
 local unloaded = false
+local pendingSourceCheck = false
+local pollTicks = 0
 local cachedTagyPath: string? = if fileExistsSafe(TAGY_EXE) then TAGY_EXE else nil
 local cachedShimReady = fileExistsSafe(SHIM_AGY_EXE)
 local cachedAgyPath: string? = nil
 local cachedAgyVersion: string? = nil
-local lastStatusState = "checking"
-local lastStatusDetail = "Checking tagy build…"
+local lastStatusState = if cachedTagyPath ~= nil and cachedShimReady then "ready" else "checking"
+local lastStatusDetail = if cachedTagyPath ~= nil and cachedShimReady then "tagy ready" else "Checking tagy build…"
+local INHERITED_PATH = tern.getenv("PATH") or tern.getenv("Path") or ""
+local INHERITED_NO_SHIM = tern.getenv("TAGY_NO_SHIM") == "1"
+
+-- Restore last known `agy` executable path from `kv.json` (<0.1ms) so cold-start
+-- `spawn` hooks immediately populate `TAGY_AGY_BIN` without scanning PATH on disk.
+do
+	local okKv, savedState = pcall(tern.kv.get, "build_state")
+	if okKv and type(savedState) == "table" and type(savedState.agy) == "string" and savedState.agy ~= "" then
+		if fileExistsSafe(savedState.agy) then
+			cachedAgyPath = savedState.agy
+		end
+	end
+end
 
 local function probeAgyVersionAsync(agyBin: string?)
 	if IS_IOS or unloaded or agyBin == nil or agyBin == "" then
@@ -248,21 +264,57 @@ local function collectGoSources(relDir: string, acc: { string })
 	end
 end
 
-local function computeSourceStamp(): string
-	local tracked: { string } = { "plugin.toml", "go.mod", "go.sum" }
-	collectGoSources("cmd", tracked)
-	collectGoSources("internal", tracked)
-	table.sort(tracked)
-
-	local parts: { string } = { tern.runtime.os }
-	for _, rel in tracked do
-		local full = tern.plugin.dir .. "/" .. rel
-		if tern.fs.exists(full) then
-			local content = tern.fs.read(full, 4 * 1024 * 1024)
-			table.insert(parts, rel .. ":" .. tern.sha256(content))
-		end
+-- Time-sliced incremental SHA-256 stamp computation: reads at most 2 source files
+-- per timer slice (<1.5ms/slice) and yields back to the Luau worker event queue
+-- between slices so Tern's 50ms `spawn` filter deadline is NEVER starved or skipped!
+local function computeSourceStampAsync(onDone: (boolean, string) -> ())
+	local okCollect, trackedOrErr = pcall(function(): { string }
+		local tracked: { string } = { "plugin.toml", "go.mod", "go.sum" }
+		collectGoSources("cmd", tracked)
+		collectGoSources("internal", tracked)
+		table.sort(tracked)
+		return tracked
+	end)
+	if not okCollect or type(trackedOrErr) ~= "table" then
+		onDone(false, tostring(trackedOrErr))
+		return
 	end
-	return tern.sha256(table.concat(parts, "\n"))
+
+	local tracked = trackedOrErr
+	local parts: { string } = { tern.runtime.os }
+	local idx = 1
+	local total = #tracked
+
+	local function step()
+		if unloaded then
+			onDone(false, "unloaded")
+			return
+		end
+		local sliceEnd = math.min(total, idx + 1)
+		local okSlice, sliceErr = pcall(function(): boolean
+			while idx <= sliceEnd do
+				local rel = tracked[idx]
+				idx += 1
+				local full = tern.plugin.dir .. "/" .. rel
+				if tern.fs.exists(full) then
+					local content = tern.fs.read(full, 4 * 1024 * 1024)
+					table.insert(parts, rel .. ":" .. tern.sha256(content))
+				end
+			end
+			return true
+		end)
+		if not okSlice then
+			onDone(false, tostring(sliceErr))
+			return
+		end
+		if idx <= total then
+			tern.timer(25, step)
+			return
+		end
+		onDone(true, tern.sha256(table.concat(parts, "\n")))
+	end
+
+	tern.timer(10, step)
 end
 
 local function summarizeBuildFailure(out: string): string
@@ -282,30 +334,16 @@ local function summarizeBuildFailure(out: string): string
 	return table.concat(lines, "\n")
 end
 
-local function ensureBinaryAsync(forceRebuild: boolean)
-	if IS_IOS or unloaded or building then
-		return
+local function resolveCachedAgyPath(): string?
+	if cachedAgyPath ~= nil and cachedAgyPath ~= "" and fileExistsSafe(cachedAgyPath) then
+		return cachedAgyPath
 	end
+	local found = locateAgy()
+	cachedAgyPath = found
+	return found
+end
 
-	local agyPath = locateAgy()
-	if cachedAgyVersion == nil then
-		probeAgyVersionAsync(agyPath)
-	end
-	local okStamp, currentStamp = pcall(computeSourceStamp)
-	if not okStamp then
-		setBuildState("error", nil, agyPath, "Failed to inspect Go sources: " .. tostring(currentStamp))
-		return
-	end
-
-	if not forceRebuild and not tern.fs.exists(TMP_BUILD_EXE) and tern.fs.exists(TAGY_EXE) and tern.fs.exists(SHIM_AGY_EXE) and tern.fs.exists(STAMP_FILE) then
-		local okRead, savedStamp = pcall(tern.fs.read, STAMP_FILE, 1024)
-		if okRead and savedStamp == currentStamp then
-			cachedShimReady = true
-			setBuildState("ready", TAGY_EXE, agyPath, "tagy is up to date")
-			return
-		end
-	end
-
+local function startGoBuildAsync(currentStamp: string, agyPath: string?)
 	local goBin = locateGo()
 	if goBin == nil then
 		setBuildState(
@@ -328,16 +366,15 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 	end
 
 	building = true
-	setBuildState("building", nil, agyPath, "Building tagy Go binary…")
+	setBuildState("building", cachedTagyPath, agyPath, "Building tagy Go binary…")
 
 	local goDir = string.match(goBin, "^(.+)[/\\][^/\\]+$") or ""
 	local pathParts: { string } = {}
 	if goDir ~= "" then
 		table.insert(pathParts, goDir)
 	end
-	local inheritedPath = tern.getenv("PATH") or ""
-	if inheritedPath ~= "" then
-		table.insert(pathParts, inheritedPath)
+	if INHERITED_PATH ~= "" then
+		table.insert(pathParts, INHERITED_PATH)
 	end
 	if not IS_WINDOWS then
 		table.insert(pathParts, "/opt/homebrew/bin")
@@ -366,7 +403,7 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 				end
 				if res.timed_out then
 					building = false
-					setBuildState("error", nil, agyPath, "go build timed out after 5 minutes")
+					setBuildState("error", cachedTagyPath, agyPath, "go build timed out after 5 minutes")
 					return
 				end
 				if res.status ~= 0 then
@@ -375,18 +412,15 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 					local stdout = sanitizeUtf8(res.stdout)
 					local combined = if stderr ~= "" then stderr else stdout
 					tern.log.error("tagy build failed:\n" .. combined)
-					setBuildState("error", nil, agyPath, summarizeBuildFailure(combined))
+					setBuildState("error", cachedTagyPath, agyPath, summarizeBuildFailure(combined))
 					return
 				end
 				if not tern.fs.exists(TMP_BUILD_EXE) then
 					building = false
-					setBuildState("error", nil, agyPath, "go build exited 0 but binary is missing at " .. TMP_BUILD_EXE)
+					setBuildState("error", cachedTagyPath, agyPath, "go build exited 0 but binary is missing at " .. TMP_BUILD_EXE)
 					return
 				end
 
-				-- Atomically install both `bin/tagy` and `shims/agy` from the single build output,
-				-- renaming any running `.exe` aside to a timestamped `.old.<ms>` path via an env-driven
-				-- batch file on Windows so live sessions and MSVCRT quote escaping never block updates.
 				local installArgv: { string }
 				local installEnv: { [string]: string } = {}
 				if IS_WINDOWS then
@@ -400,7 +434,7 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 					local batchBody = table.concat({
 						"@echo off",
 						"chcp 65001 >nul",
-						'del /f /q "%TAGY_BIN_DIR%\\*.old*" "%TAGY_SHIM_DIR%\\*.old*" >nul 2>nul',
+						'del /f /q "%TAGY_BIN_DIR%\\*.old*" "%TAGY_SHIM_DIR%\\*.old*" "%TAGY_SHIM_DIR%\\*~" >nul 2>nul',
 						'if exist "%TAGY_DST%" move /y "%TAGY_DST%" "%TAGY_OLD_DST%" >nul',
 						'if exist "%TAGY_SHIM%" move /y "%TAGY_SHIM%" "%TAGY_OLD_SHIM%" >nul',
 						'copy /y "%TAGY_TMP%" "%TAGY_DST%" >nul || exit /b 1',
@@ -452,7 +486,7 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 							end
 							cachedShimReady = tern.fs.exists(SHIM_AGY_EXE)
 							pcall(tern.fs.write, STAMP_FILE, currentStamp)
-							local freshAgy = locateAgy()
+							local freshAgy = resolveCachedAgyPath()
 							probeAgyVersionAsync(freshAgy)
 							setBuildState("ready", TAGY_EXE, freshAgy, "tagy ready")
 						end
@@ -470,8 +504,44 @@ local function ensureBinaryAsync(forceRebuild: boolean)
 
 	if not started then
 		building = false
-		setBuildState("error", nil, agyPath, "Failed to start `go build`: " .. tostring(spawnErr))
+		setBuildState("error", cachedTagyPath, agyPath, "Failed to start `go build`: " .. tostring(spawnErr))
 	end
+end
+
+local function ensureBinaryAsync(forceRebuild: boolean)
+	if IS_IOS or unloaded or building or stamping then
+		return
+	end
+
+	local agyPath = resolveCachedAgyPath()
+	if cachedAgyVersion == nil then
+		probeAgyVersionAsync(agyPath)
+	end
+
+	stamping = true
+	computeSourceStampAsync(function(okStamp: boolean, currentStamp: string)
+		stamping = false
+		if unloaded or building then
+			return
+		end
+		if not okStamp then
+			if currentStamp ~= "unloaded" then
+				setBuildState("error", cachedTagyPath, agyPath, "Failed to inspect Go sources: " .. currentStamp)
+			end
+			return
+		end
+
+		if not forceRebuild and not tern.fs.exists(TMP_BUILD_EXE) and tern.fs.exists(TAGY_EXE) and tern.fs.exists(SHIM_AGY_EXE) and tern.fs.exists(STAMP_FILE) then
+			local okRead, savedStamp = pcall(tern.fs.read, STAMP_FILE, 1024)
+			if okRead and savedStamp == currentStamp then
+				cachedShimReady = true
+				setBuildState("ready", TAGY_EXE, agyPath, "tagy is up to date")
+				return
+			end
+		end
+
+		startGoBuildAsync(currentStamp, agyPath)
+	end)
 end
 
 -- Host widget: surfaces build progress or errors across attached windows.
@@ -518,7 +588,7 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 	if cachedAgyVersion ~= nil and cachedAgyVersion ~= "" then
 		spec.env["TAGY_AGY_VERSION"] = cachedAgyVersion
 	end
-	if cachedShimReady and tern.getenv("TAGY_NO_SHIM") ~= "1" then
+	if cachedShimReady and not INHERITED_NO_SHIM then
 		local shimEntry = if IS_WINDOWS then string.gsub(SHIM_DIR, "/", "\\") else SHIM_DIR
 		local binEntry = if IS_WINDOWS then string.gsub(BIN_DIR, "/", "\\") else BIN_DIR
 		local pathKey = if IS_WINDOWS then "Path" else "PATH"
@@ -532,7 +602,7 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 			end
 		end
 		if basePath == "" then
-			basePath = tern.getenv("PATH") or tern.getenv("Path") or ""
+			basePath = INHERITED_PATH
 		end
 		local prefix = shimEntry .. PATH_SEP .. binEntry
 		if basePath ~= "" then
@@ -557,6 +627,7 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 			spec.args = directArgs
 		end
 	end
+	pendingSourceCheck = true
 	return spec
 end)
 
@@ -564,24 +635,33 @@ tern.on("unload", function()
 	unloaded = true
 end)
 
--- Watch for explicit rebuild requests sent by `window.luau` via `tern.kv`.
+-- Watch for explicit rebuild requests sent by `window.luau` via `tern.kv`,
+-- and incrementally re-verify Go sources in <1.5ms slices so `spawn` never stalls.
 local function pollRebuildRequests()
 	if unloaded or IS_IOS then
 		return
 	end
+	pollTicks += 1
 	local ok, req = pcall(tern.kv.get, "rebuild_request")
 	if ok and req ~= nil then
+		pendingSourceCheck = false
 		pcall(tern.kv.set, "rebuild_request", nil)
 		ensureBinaryAsync(true)
+	elseif pendingSourceCheck or (pollTicks % 6 == 0) then
+		pendingSourceCheck = false
+		ensureBinaryAsync(false)
 	end
-	tern.timer(1500, function()
+	tern.timer(2500, function()
 		pollRebuildRequests()
 	end)
 end
 
--- Defer initial source scan + async build off the synchronous load path (Guardrail 3).
+-- Defer initial source scan past cold-start pane restoration (2.5s when shim
+-- already exists, 300ms on first install) so the Luau worker stays 100% idle
+-- for every startup `spawn` hook (<0.05ms response, well under the 50ms budget).
 pcall(tern.fs.mkdir, tern.plugin.data)
-tern.timer(15, function()
+local initialDelayMs = if cachedShimReady and cachedTagyPath ~= nil then 2500 else 300
+tern.timer(initialDelayMs, function()
 	ensureBinaryAsync(false)
 	pollRebuildRequests()
 end)

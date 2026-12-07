@@ -381,7 +381,8 @@ func BuildNativeAgyArgs(cli CLIOptions) []string {
 	return args
 }
 
-// ShouldAttemptTSP checks environment gates before probing Tern via `tern.Connect`.
+// ShouldAttemptTSP checks environment gates before probing Tern via `tern.Connect`,
+// covering both daemon-hosted panes (`TERN_PANE`) and standalone window panes (`TERN_WINDOW_PANE`).
 func ShouldAttemptTSP(agentBlockFlag bool, getenv func(string) string) bool {
 	if getenv("TAGY_NATIVE") == "0" || getenv("TERN_TSP") == "0" {
 		return false
@@ -392,7 +393,12 @@ func ShouldAttemptTSP(agentBlockFlag bool, getenv func(string) string) bool {
 	if agentBlockFlag || getenv("TAGY_AGENT_BLOCK") == "1" {
 		return true
 	}
-	return getenv("TERM_PROGRAM") == "tern" || getenv("TERN_PANE") != "" || getenv("TMUX") != ""
+	return getenv("TERM_PROGRAM") == "tern" ||
+		getenv("TERN_PANE") != "" ||
+		getenv("TERN_WINDOW_PANE") != "" ||
+		getenv("TERN_WINDOW_SOCKET") != "" ||
+		getenv("TERN_EXE") != "" ||
+		getenv("TMUX") != ""
 }
 
 func passthroughRawAgy(rawArgs []string) {

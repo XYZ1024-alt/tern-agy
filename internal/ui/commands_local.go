@@ -78,6 +78,7 @@ func (a *App) OpenSkillsPicker() {
 		Noun:        "skills",
 		Items:       choices,
 	}
+	a.closeTransientPanelsLocked()
 	a.picker = menu
 	a.mu.Unlock()
 	a.requestRedraw()
@@ -124,9 +125,7 @@ func (a *App) RunAgyCLICard(title string, args ...string) {
 	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
 	defer cancel()
 
-	cmd := pathutil.BackgroundCommandContext(ctx, bin, args...)
-	cmd.Dir = cwd
-	out, err := cmd.CombinedOutput()
+	out, err := pathutil.RunHiddenCombinedOutput(ctx, cwd, bin, args...)
 	cleaned := strings.TrimSpace(stripANSICodes(string(out)))
 
 	subcmd := ""
@@ -181,11 +180,11 @@ func (a *App) ShowWorkspaceDiff() {
 	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 	defer cancel()
 
-	diffOut, err := pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "diff", "HEAD").Output()
+	diffOut, err := pathutil.RunHiddenOutput(ctx, cwd, "git", "-C", cwd, "diff", "HEAD")
 	if err != nil {
-		diffOut, _ = pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "diff").Output()
+		diffOut, _ = pathutil.RunHiddenOutput(ctx, cwd, "git", "-C", cwd, "diff")
 	}
-	statusOut, _ := pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "status", "--short").Output()
+	statusOut, _ := pathutil.RunHiddenOutput(ctx, cwd, "git", "-C", cwd, "status", "--short")
 
 	patch := strings.TrimSpace(string(diffOut))
 	shortStat := strings.TrimSpace(string(statusOut))

@@ -231,15 +231,15 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 	// Queue second prompt while first is still running and waiting for permission.
 	app.SubmitPrompt("queued follow-up")
 
-	// Wait for inline permission card + Dock approval bar to appear, verify TSP Plain render, then press 'y'!
+	// Wait for bottom Dock permission panel to replace composer without any Layer modal, then press 'y'!
 	deadline := time.Now().Add(2 * time.Second)
 	sawPermAsk := false
 	for time.Now().Before(deadline) {
 		v := app.SnapshotView()
 		rendered := tern.Plain(v, 100)
-		if strings.Contains(rendered, "[ask]") && strings.Contains(rendered, "Approval needed") {
+		if strings.Contains(rendered, "awaiting approval") && strings.Contains(rendered, "Approval needed") {
 			if v.Layer != nil {
-				t.Fatalf("expected inline tool approval without blocking Layer modal, got Layer: %v", v.Layer)
+				t.Fatalf("expected inline Dock tool approval without blocking Layer modal, got Layer: %v", v.Layer)
 			}
 			sawPermAsk = true
 			if err := app.HandleKey(tern.Key{Name: "y", Text: "y"}); err != nil {
@@ -250,7 +250,7 @@ func TestAppQueuePermissionAndViewBuild(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !sawPermAsk {
-		t.Fatal("expected inline permission confirmation card before approving")
+		t.Fatal("expected inline Dock permission panel before approving")
 	}
 	close(releaseFirstTurn)
 
@@ -331,14 +331,18 @@ func TestZeroLatencyModelPickerWithoutBackendSpawn(t *testing.T) {
 	start := time.Now()
 	app.OpenConfigPicker("model", "Select Model", "model", "Search models…")
 	v := app.SnapshotView()
-	if v.Layer == nil {
-		t.Fatal("expected model picker to open immediately in Layer")
+	if v.Layer != nil {
+		t.Fatalf("expected model picker to render inline in Dock rather than Layer, got Layer: %v", v.Layer)
+	}
+	if !strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Select Model") {
+		t.Fatal("expected model picker to open immediately inside Dock")
 	}
 	if backendCalls != 0 {
 		t.Fatalf("expected 0 backend spawns when opening model picker, got %d", backendCalls)
 	}
 
 	app.SetOptionByUser("model", "claude-sonnet-5-5")
+	_ = app.HandleKey(tern.Key{Name: "escape"})
 	if backendCalls != 0 {
 		t.Fatalf("expected 0 backend spawns when switching model before first prompt, got %d", backendCalls)
 	}
@@ -362,11 +366,11 @@ func TestPerModelThinkingLevelsCarbonClampingAndOrchestrator(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	// 1. Neon supports xhigh ("Extra").
+	// 1. Neon supports xhigh ("Extra") inside the inline Dock picker.
 	app.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-	neonLayer := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if !strings.Contains(neonLayer, "Extra") || !strings.Contains(neonLayer, "xhigh") {
-		t.Fatalf("expected Neon thinking level picker to include Extra/xhigh, got:\n%s", neonLayer)
+	neonDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	if !strings.Contains(neonDock, "Extra") || !strings.Contains(neonDock, "xhigh") {
+		t.Fatalf("expected Neon thinking level picker to include Extra/xhigh, got:\n%s", neonDock)
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
 
@@ -379,13 +383,13 @@ func TestPerModelThinkingLevelsCarbonClampingAndOrchestrator(t *testing.T) {
 	}
 
 	app.OpenConfigPicker("thought_level", "Thinking Level", "sparkle", "Search thinking levels…")
-	carbonLayer := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if strings.Contains(carbonLayer, "xhigh") || strings.Contains(carbonLayer, "Extra") {
-		t.Fatalf("Carbon thinking level picker must NOT contain Extra/xhigh, got:\n%s", carbonLayer)
+	carbonDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	if strings.Contains(carbonDock, "xhigh") || strings.Contains(carbonDock, "Extra") {
+		t.Fatalf("Carbon thinking level picker must NOT contain Extra/xhigh, got:\n%s", carbonDock)
 	}
 	for _, want := range []string{"Low", "Medium", "High"} {
-		if !strings.Contains(carbonLayer, want) {
-			t.Fatalf("expected Carbon thinking level picker to contain %s, got:\n%s", want, carbonLayer)
+		if !strings.Contains(carbonDock, want) {
+			t.Fatalf("expected Carbon thinking level picker to contain %s, got:\n%s", want, carbonDock)
 		}
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
@@ -614,13 +618,13 @@ func TestStructuredQuestionsElicitationRoundtrip(t *testing.T) {
 
 	app.SubmitPrompt("/teamwork Migrate service")
 
-	// Wait for native `ui.Questions` overlay to appear.
+	// Wait for inline Dock questionnaire panel to replace composer without any Layer modal.
 	deadline := time.Now().Add(2 * time.Second)
 	sawQuestions := false
 	for time.Now().Before(deadline) {
 		v := app.SnapshotView()
-		if v.Layer != nil {
-			plain := tern.Plain(tern.View{Layer: v.Layer}, 120)
+		if v.Layer == nil {
+			plain := tern.Plain(tern.View{Dock: v.Dock}, 120)
 			if strings.Contains(plain, "Teamwork Scoping Interview") && strings.Contains(plain, "Fastify v5") {
 				sawQuestions = true
 				break
@@ -629,7 +633,7 @@ func TestStructuredQuestionsElicitationRoundtrip(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !sawQuestions {
-		t.Fatal("expected native ui.Questions modal for Teamwork interview")
+		t.Fatal("expected inline Dock questionnaire panel for Teamwork interview")
 	}
 
 	// Step 1 (`q0`): Recommended option "fastify" is pre-selected; press Enter to advance to `q1`.
@@ -1424,7 +1428,7 @@ func TestLeakedTSPFrameScrubbedAndContextModal(t *testing.T) {
 		t.Fatalf("expected bulk TSP fragment scrubbed, got %q", got)
 	}
 
-	// 3. `/context` opens the interactive Context Window modal.
+	// 3. `/context` opens the inline Context Window panel inside Dock (no centered Layer modal).
 	app := ui.NewApp(context.Background(), ui.Options{
 		Cwd: t.TempDir(),
 		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
@@ -1434,10 +1438,13 @@ func TestLeakedTSPFrameScrubbedAndContextModal(t *testing.T) {
 	defer app.Shutdown()
 
 	app.SubmitPrompt("/context")
-	layerPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if app.SnapshotView().Layer != nil {
+		t.Fatal("expected /context to render inline in Dock rather than a Layer modal")
+	}
+	dockCtxPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
 	for _, want := range []string{"Context Window", "Active Context", "Remaining", "Model Limit"} {
-		if !strings.Contains(layerPlain, want) {
-			t.Fatalf("expected /context modal to contain %q, got:\n%s", want, layerPlain)
+		if !strings.Contains(dockCtxPlain, want) {
+			t.Fatalf("expected /context Dock panel to contain %q, got:\n%s", want, dockCtxPlain)
 		}
 	}
 
@@ -1957,20 +1964,25 @@ func TestGrillMeElicitationSchemaAndTranscriptSummaryCard(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		v := app.SnapshotView()
-		if v.Layer != nil && strings.Contains(tern.Plain(tern.View{Layer: v.Layer}, 120), "Which layout density fits best?") {
+		if strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Which layout density fits best?") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	layerText := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
-	if !strings.Contains(layerText, "Balanced spacing") || !strings.Contains(layerText, "Compact rows") {
-		t.Fatalf("expected nested-enum options rendered in Questions overlay, got:\n%s", layerText)
+	snap := app.SnapshotView()
+	if snap.Layer != nil {
+		t.Fatalf("expected /grill-me questionnaire to replace bottom Dock composer without a Layer modal, got Layer: %v", snap.Layer)
 	}
-	if strings.Contains(layerText, "1 / 1") {
-		t.Fatalf("expected single-question prompt to omit redundant 1 / 1 counter, got:\n%s", layerText)
+	// While question is active and unanswered, Main transcript must NOT duplicate the prompt card!
+	if strings.Contains(tern.Plain(tern.View{Main: snap.Main}, 120), "Clarifying Question") {
+		t.Fatalf("expected Main transcript not to duplicate active unanswered question card, got:\n%s", tern.Plain(tern.View{Main: snap.Main}, 120))
 	}
-	if app.SnapshotView().Layer.Node().Props["foot"] != nil {
-		t.Fatalf("expected native ui.Questions overlay NOT to attach a duplicate Overlay.Foot bar, got props: %#v", app.SnapshotView().Layer.Node().Props)
+	dockText := tern.Plain(tern.View{Dock: snap.Dock}, 120)
+	if !strings.Contains(dockText, "Balanced spacing") || !strings.Contains(dockText, "Compact rows") {
+		t.Fatalf("expected nested-enum options rendered in Dock questionnaire panel, got:\n%s", dockText)
+	}
+	if strings.Contains(dockText, "1 / 1") {
+		t.Fatalf("expected single-question prompt to omit redundant 1 / 1 counter, got:\n%s", dockText)
 	}
 
 	// Pick option 2 ("Compact rows") and submit with Enter.
@@ -2102,9 +2114,13 @@ func TestInlineToolPermissionApprovalAndTraceGrouping(t *testing.T) {
 		v := app.SnapshotView()
 		mainStr := tern.Plain(tern.View{Main: v.Main}, 140)
 		dockStr := tern.Plain(tern.View{Dock: v.Dock}, 140)
-		if strings.Contains(mainStr, "[ask]") && strings.Contains(dockStr, "Approval needed") {
+		if strings.Contains(mainStr, "awaiting approval") && strings.Contains(dockStr, "Approval needed") && strings.Contains(dockStr, "go vet ./...") {
 			if v.Layer != nil {
 				t.Fatalf("expected inline tool approval NOT to block Layer with a modal, got Layer: %v", tern.Plain(tern.View{Layer: v.Layer}, 120))
+			}
+			// Transcript tool card must NOT render a duplicate [Allow]/[Deny] bar.
+			if strings.Contains(mainStr, "[Allow]") {
+				t.Fatalf("expected approval buttons only in Dock panel, not duplicated in Main tool card:\n%s", mainStr)
 			}
 			// Verify exploration steps grouped into a KindTrace node inside the reply card.
 			mainKids := v.Main.Node().Children
@@ -2199,17 +2215,20 @@ func TestNativePrefsModalAndArtifactDocComments(t *testing.T) {
 	})
 	defer app.Shutdown()
 
-	// 1. `/config` opens native `ui.Prefs` sheet synchronously.
+	// 1. `/config` opens inline `ui.Prefs` panel in Dock synchronously (no centered Layer modal).
 	app.SubmitPrompt("/config")
-	prefsPlain := tern.Plain(tern.View{Layer: app.SnapshotView().Layer}, 120)
+	if app.SnapshotView().Layer != nil {
+		t.Fatal("expected /config to open in Dock rather than Layer")
+	}
+	prefsPlain := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
 	for _, want := range []string{"Antigravity Settings", "Reasoning & Execution", "Agent Mode", "Transcript Display"} {
 		if !strings.Contains(prefsPlain, want) {
-			t.Fatalf("expected /config ui.Prefs modal to contain %q, got:\n%s", want, prefsPlain)
+			t.Fatalf("expected /config Dock panel to contain %q, got:\n%s", want, prefsPlain)
 		}
 	}
 	_ = app.HandleKey(tern.Key{Name: "escape"})
-	if app.SnapshotView().Layer != nil {
-		t.Fatal("expected Escape to close /config modal")
+	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Antigravity Settings") {
+		t.Fatal("expected Escape to close /config Dock panel and restore composer")
 	}
 
 	// 2. Load session with artifact, open `/artifact`, add margin comment, and press Enter to send feedback.
@@ -2376,10 +2395,11 @@ func TestToolTimingExcludesPendingQueueApprovalAndReplay(t *testing.T) {
 
 	app.SubmitPrompt("run tools")
 
-	// Wait until t3 is waiting on permission (`ask`).
+	// Wait until t3 is waiting on permission in the Dock panel.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if pr := findToolProps(app.SnapshotView(), "tc_t3"); pr != nil && pr["status"] == "ask" {
+		v := app.SnapshotView()
+		if pr := findToolProps(v, "tc_t3"); pr != nil && strings.Contains(tern.Plain(tern.View{Dock: v.Dock}, 120), "Approval needed") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -2608,5 +2628,202 @@ func TestSettingsJsonBeatsNewerStaleCatalogAndSlashNewRestoresDefaults(t *testin
 	}
 	if !sawCarbon || !sawAuto {
 		t.Fatalf("expected new session to sync model=gemini-4-carbon (%v) and mode=auto (%v)", sawCarbon, sawAuto)
+	}
+}
+
+func TestDockElicitationCustomInputFocusAndZeroComposerLeak(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	elicReplyCh := make(chan map[string]any, 1)
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					if method == "" && id != nil {
+						elicReplyCh <- msg
+						continue
+					}
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "agy", "version": "2.1.0"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "focus-sess"}})
+					case "session/prompt":
+						go func(reqID any) {
+							send(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      "elic-custom-1",
+								"method":  "elicitation/create",
+								"params": map[string]any{
+									"sessionId": "focus-sess",
+									"title":     "Grill-Me Interview",
+									"requestedSchema": map[string]any{
+										"type":     "object",
+										"required": []string{"q0"},
+										"properties": map[string]any{
+											"q0": map[string]any{
+												"title": "Where should panels render?",
+												"anyOf": []map[string]any{
+													{"const": "dock", "title": "(Recommended) Bottom Dock"},
+													{"type": "string"},
+												},
+											},
+										},
+									},
+								},
+							})
+							ans := <-elicReplyCh
+							elicReplyCh <- ans
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
+		t.Fatalf("initial focus = %q, want dock.wrap.composer.body.input", got)
+	}
+
+	app.SubmitPrompt("/grill-me")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Where should panels render?") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Default question focus releases the composer (`""`) and removes `omp.editor` from Dock.
+	if got := app.FocusSyncForTest(); got != "" {
+		t.Fatalf("question choice focus = %q, want empty focus (composer released)", got)
+	}
+	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "Ask Antigravity anything") {
+		t.Fatal("expected composer to be replaced while question panel is active")
+	}
+
+	// Press 'o' (or Down past choices) to enter custom answer input -> focus moves to `dock.wrap.elic.body.other_in`.
+	_ = app.HandleKey(tern.Key{Name: "o", Text: "o"})
+	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.other_in" {
+		t.Fatalf("custom input focus = %q, want dock.wrap.elic.body.other_in", got)
+	}
+
+	// Type custom Chinese + English text and edit with Left + insert; verify Up returns to choices, Down re-enters.
+	for _, r := range "替换输入框!" {
+		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
+	}
+	_ = app.HandleKey(tern.Key{Name: "left"})
+	_ = app.HandleKey(tern.Key{Name: "G", Text: "G"})
+	_ = app.HandleKey(tern.Key{Name: "up"})
+	if got := app.FocusSyncForTest(); got != "" {
+		t.Fatalf("after Up from custom input, focus = %q, want empty focus", got)
+	}
+	_ = app.HandleKey(tern.Key{Name: "down"})
+	if got := app.FocusSyncForTest(); got != "dock.wrap.elic.body.other_in" {
+		t.Fatalf("after Down back into custom input, focus = %q, want dock.wrap.elic.body.other_in", got)
+	}
+	_ = app.HandleKey(tern.Key{Name: "enter"})
+
+	select {
+	case reply := <-elicReplyCh:
+		res, _ := reply["result"].(map[string]any)
+		content, _ := res["content"].(map[string]any)
+		if res["action"] != "accept" || content["q0"] != "替换输入框G!" {
+			t.Fatalf("unexpected custom elicitation answer: %#v", reply)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for custom elicitation answer")
+	}
+
+	// Composer must be restored cleanly with zero leaked text and focus back on `dock.wrap.composer.body.input`!
+	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
+		t.Fatalf("restored focus = %q, want dock.wrap.composer.body.input", got)
+	}
+	restoredDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	if strings.Contains(restoredDock, "替换输入框") {
+		t.Fatalf("custom answer text leaked into restored composer:\n%s", restoredDock)
+	}
+}
+
+func TestInlineDockUsagePickerNoLeakAndAutocompleteAnchor(t *testing.T) {
+	app := ui.NewApp(context.Background(), ui.Options{
+		Cwd:       t.TempDir(),
+		AgyBinary: "nonexistent-agy-for-fast-test",
+		StartBackend: func(ctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			return nil, os.ErrInvalid
+		},
+	})
+	defer app.Shutdown()
+
+	// 1. `/usage` opens inline in Dock (no centered Layer modal) and closes cleanly on Esc.
+	app.SubmitPrompt("/usage")
+	vUsage := app.SnapshotView()
+	if vUsage.Layer != nil {
+		t.Fatalf("expected /usage to render inline in Dock with nil Layer, got Layer: %v", vUsage.Layer)
+	}
+	if !strings.Contains(tern.Plain(tern.View{Dock: vUsage.Dock}, 120), "Account Quota") {
+		t.Fatalf("expected Account Quota Dock panel, got:\n%s", tern.Plain(tern.View{Dock: vUsage.Dock}, 120))
+	}
+	if got := app.FocusSyncForTest(); got != "" {
+		t.Fatalf("focus while /usage open = %q, want empty", got)
+	}
+	_ = app.HandleKey(tern.Key{Name: "escape"})
+
+	// 2. `/model` picker focuses `dock.wrap.picker.body.search`, filters items, and never leaks into Composer.
+	app.OpenConfigPicker("model", "Select Model", "model", "Search models…")
+	if got := app.FocusSyncForTest(); got != "dock.wrap.picker.body.search" {
+		t.Fatalf("picker focus = %q, want dock.wrap.picker.body.search", got)
+	}
+	for _, r := range "sonnet" {
+		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
+	}
+	pickerDock := tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120)
+	if !strings.Contains(pickerDock, "Sonnet") || strings.Contains(pickerDock, "Hydrogen") {
+		t.Fatalf("expected picker filter 'sonnet' to narrow model rows, got:\n%s", pickerDock)
+	}
+	_ = app.HandleKey(tern.Key{Name: "escape"})
+	if got := app.FocusSyncForTest(); got != "dock.wrap.composer.body.input" {
+		t.Fatalf("focus after closing picker = %q, want dock.wrap.composer.body.input", got)
+	}
+	if strings.Contains(tern.Plain(tern.View{Dock: app.SnapshotView().Dock}, 120), "sonnet") {
+		t.Fatal("picker search query leaked into bottom composer")
+	}
+
+	// 3. Typing `/gr` anchors autocomplete directly above `dock.wrap.composer` (not jumping `AtCaret`).
+	for _, r := range "/gr" {
+		_ = app.HandleKey(tern.Key{Name: string(r), Text: string(r)})
+	}
+	compLayer := app.SnapshotView().Layer
+	if compLayer == nil || len(compLayer.Node().Children) == 0 {
+		t.Fatal("expected '/' autocomplete overlay in Layer")
+	}
+	ovProps := compLayer.Node().Children[0].Node().Props
+	anchorMap, _ := ovProps["anchor"].(map[string]any)
+	if anchorMap["node"] != "dock.wrap.composer" || anchorMap["side"] != "above" {
+		t.Fatalf("expected autocomplete anchored above dock.wrap.composer, got %#v", ovProps["anchor"])
 	}
 }

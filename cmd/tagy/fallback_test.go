@@ -78,6 +78,12 @@ func TestShouldAttemptTSPGuardrail2(t *testing.T) {
 	if !ShouldAttemptTSP(false, envMap(map[string]string{"TERM_PROGRAM": "tern"})) {
 		t.Fatal("expected true inside Tern")
 	}
+	if !ShouldAttemptTSP(false, envMap(map[string]string{"TERN_WINDOW_PANE": "1"})) {
+		t.Fatal("expected true inside standalone non-daemon Tern pane")
+	}
+	if !ShouldAttemptTSP(false, envMap(map[string]string{"TERN_EXE": "D:/Tern/tern.exe"})) {
+		t.Fatal("expected true when TERN_EXE is present")
+	}
 	if !ShouldAttemptTSP(true, envMap(map[string]string{})) {
 		t.Fatal("expected true when --agent-block is passed")
 	}

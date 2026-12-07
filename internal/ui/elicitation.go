@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"unicode/utf16"
+	"time"
 
 	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
@@ -32,19 +32,20 @@ type parsedQuestion struct {
 	AllowOther   bool
 	Options      []parsedQuestionOption
 	Selected     []string
-	OtherText    string
+	OtherBuf     Composer
 	Skipped      bool
 	EditingOther bool
 	CursorIdx    int
 }
 
 type elicitationSession struct {
-	Req       acp.ElicitationRequest
-	Questions []parsedQuestion
-	Step      int
-	TextKeys  []string // fallback non-choice string schema keys
-	Draft     string   // fallback single-input draft
-	ReplyCh   chan acp.ElicitationResponse
+	Req            acp.ElicitationRequest
+	Questions      []parsedQuestion
+	Step           int
+	TextKeys       []string // fallback non-choice string schema keys
+	DraftBuf       Composer // fallback single-input draft
+	LastNativeEdit time.Time
+	ReplyCh        chan acp.ElicitationResponse
 }
 
 func newElicitationSession(req acp.ElicitationRequest) *elicitationSession {
@@ -73,17 +74,37 @@ func (es *elicitationSession) HasQuestions() bool {
 	return len(es.Questions) > 0
 }
 
+// ActiveFocusTarget returns the exact Dock input node ID that should hold
+// native text editing focus while this elicitation is active, or "" when
+// keyboard navigation is on the choice list.
+func (es *elicitationSession) ActiveFocusTarget() string {
+	if !es.HasQuestions() {
+		if es.Req.Mode != "url" {
+			return "dock.wrap.elic.body.ans"
+		}
+		return ""
+	}
+	idx := max(0, min(es.Step, len(es.Questions)-1))
+	q := &es.Questions[idx]
+	if q.AllowOther && q.EditingOther {
+		return "dock.wrap.elic.body.other_in"
+	}
+	return ""
+}
+
 // SummaryPairs formats answered questions as concise prompt -> answer pairs
 // so the transcript `ask_question` card reflects the user's choices clearly.
 func (es *elicitationSession) SummaryPairs() []ui.Pair {
 	var pairs []ui.Pair
-	for _, q := range es.Questions {
+	for i := range es.Questions {
+		q := &es.Questions[i]
+		otherText := strings.TrimSpace(q.OtherBuf.String())
 		var ans string
 		switch {
 		case q.Skipped:
 			ans = "Skipped"
-		case strings.TrimSpace(q.OtherText) != "" && len(q.Selected) == 0:
-			ans = strings.TrimSpace(q.OtherText)
+		case otherText != "" && len(q.Selected) == 0:
+			ans = otherText
 		case len(q.Selected) > 0:
 			labels := make([]string, 0, len(q.Selected))
 			for _, sel := range q.Selected {
@@ -97,8 +118,8 @@ func (es *elicitationSession) SummaryPairs() []ui.Pair {
 				labels = append(labels, lbl)
 			}
 			ans = strings.Join(labels, ", ")
-			if extra := strings.TrimSpace(q.OtherText); extra != "" {
-				ans += " · " + extra
+			if otherText != "" {
+				ans += " · " + otherText
 			}
 		default:
 			continue
@@ -314,7 +335,7 @@ func naturalSchemaKeyLess(a, b string) bool {
 
 func (es *elicitationSession) BuildAcceptContent() map[string]any {
 	if !es.HasQuestions() {
-		ans := strings.TrimSpace(es.Draft)
+		ans := strings.TrimSpace(es.DraftBuf.String())
 		if len(es.TextKeys) > 0 {
 			out := make(map[string]any, len(es.TextKeys))
 			for _, k := range es.TextKeys {
@@ -326,11 +347,12 @@ func (es *elicitationSession) BuildAcceptContent() map[string]any {
 	}
 
 	content := make(map[string]any, len(es.Questions)*2)
-	for _, q := range es.Questions {
+	for i := range es.Questions {
+		q := &es.Questions[i]
 		if q.Skipped {
 			continue
 		}
-		other := strings.TrimSpace(q.OtherText)
+		other := strings.TrimSpace(q.OtherBuf.String())
 		if q.OtherKey != "" && other != "" {
 			content[q.OtherKey] = other
 		}
@@ -358,43 +380,59 @@ func (es *elicitationSession) BuildAcceptContent() map[string]any {
 	return content
 }
 
-func (es *elicitationSession) ApplyPointerAnswer(qKey string, rawVal any) {
-	for i := range es.Questions {
-		q := &es.Questions[i]
-		if q.Key != qKey {
-			continue
+func applySingleLineKeyEdit(buf *Composer, k tern.Key, recentNativeEdit time.Time) (edited bool, inserted bool) {
+	switch {
+	case k.Is("ctrl+z"):
+		return buf.Undo(), false
+	case k.Is("ctrl+y"), k.Is("ctrl+shift+z"):
+		return buf.Redo(), false
+	case k.Is("backspace"):
+		if time.Since(recentNativeEdit) < 50*time.Millisecond {
+			return false, false
 		}
-		q.Skipped = false
-		switch v := rawVal.(type) {
-		case string:
-			matched := false
-			for idx, opt := range q.Options {
-				if opt.Value == v {
-					matched = true
-					q.CursorIdx = idx
-					break
-				}
-			}
-			if matched {
-				q.Selected = []string{v}
-				q.EditingOther = false
-			} else {
-				q.OtherText = v
-				q.EditingOther = true
-			}
-		case []any:
-			var sel []string
-			for _, elem := range v {
-				if s, ok := elem.(string); ok && s != "" {
-					sel = append(sel, s)
-				}
-			}
-			q.Selected = sel
-		case []string:
-			q.Selected = slices.Clone(v)
+		buf.DeleteRange(buf.PrevChar(), buf.cursor)
+		return true, false
+	case k.Is("alt+backspace"), k.Is("ctrl+backspace"), k.Is("ctrl+w"):
+		buf.DeleteRange(buf.PrevWord(), buf.cursor)
+		return true, false
+	case k.Is("delete"):
+		if time.Since(recentNativeEdit) < 50*time.Millisecond {
+			return false, false
 		}
-		return
+		buf.DeleteRange(buf.cursor, buf.NextChar())
+		return true, false
+	case k.Is("ctrl+u"):
+		buf.Reset()
+		return true, false
+	case k.Is("left"), k.Is("ctrl+b"):
+		buf.cursor = buf.PrevChar()
+		return true, false
+	case k.Is("right"), k.Is("ctrl+f"):
+		buf.cursor = buf.NextChar()
+		return true, false
+	case k.Is("alt+left"), k.Is("ctrl+left"), k.Is("alt+b"):
+		buf.cursor = buf.PrevWord()
+		return true, false
+	case k.Is("alt+right"), k.Is("ctrl+right"), k.Is("alt+f"):
+		buf.cursor = buf.NextWord()
+		return true, false
+	case k.Is("home"), k.Is("ctrl+a"):
+		buf.cursor = 0
+		return true, false
+	case k.Is("end"), k.Is("ctrl+e"):
+		buf.cursor = len(buf.text)
+		return true, false
+	case k.Name == "paste" || (k.Text != "" && !k.Ctrl && !k.Meta):
+		if time.Since(recentNativeEdit) < 60*time.Millisecond {
+			return false, false
+		}
+		clean := strings.ReplaceAll(strings.ReplaceAll(k.Text, "\r", " "), "\n", " ")
+		if clean != "" {
+			buf.Insert(clean)
+			return true, true
+		}
 	}
+	return false, false
 }
 
 func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
@@ -407,12 +445,8 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 		case k.Is("o") && k.Ctrl && es.Req.URL != "":
 			openExternalBrowserURL(es.Req.URL)
 			return false, false
-		case k.Is("backspace"):
-			if r := []rune(es.Draft); len(r) > 0 {
-				es.Draft = string(r[:len(r)-1])
-			}
-		case k.Name == "paste" || (k.Text != "" && !k.Ctrl && !k.Meta):
-			es.Draft += strings.ReplaceAll(k.Text, "\n", " ")
+		default:
+			applySingleLineKeyEdit(&es.DraftBuf, k, es.LastNativeEdit)
 		}
 		return false, false
 	}
@@ -428,6 +462,9 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 		switch {
 		case k.Is("escape"):
 			q.EditingOther = false
+			if len(q.Options) > 0 && q.CursorIdx >= len(q.Options) {
+				q.CursorIdx = len(q.Options) - 1
+			}
 			return false, false
 		case k.Is("up"):
 			q.EditingOther = false
@@ -436,24 +473,14 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 			}
 			return false, false
 		case k.Is("enter"):
-			q.EditingOther = false
-			if es.Step+1 < len(es.Questions) {
-				es.Step++
-				return false, false
+			return es.confirmCurrentStep(q)
+		default:
+			if _, inserted := applySingleLineKeyEdit(&q.OtherBuf, k, es.LastNativeEdit); inserted {
+				q.Skipped = false
+				if !q.Multi {
+					q.Selected = nil
+				}
 			}
-			return true, true
-		case k.Is("backspace"):
-			if r := []rune(q.OtherText); len(r) > 0 {
-				q.OtherText = string(r[:len(r)-1])
-			}
-			return false, false
-		case k.Name == "paste" || (k.Text != "" && !k.Ctrl && !k.Meta):
-			q.OtherText += strings.ReplaceAll(k.Text, "\n", " ")
-			q.Skipped = false
-			if !q.Multi {
-				q.Selected = nil
-			}
-			return false, false
 		}
 		return false, false
 	}
@@ -471,6 +498,9 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 	case k.Is("right"), k.Is("tab"):
 		if es.Step+1 < len(es.Questions) {
 			es.Step++
+		} else if k.Is("tab") && q.AllowOther {
+			q.CursorIdx = len(q.Options)
+			q.EditingOther = true
 		}
 		return false, false
 
@@ -510,14 +540,7 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 		return false, false
 
 	case k.Is("s") && !q.Required:
-		q.Skipped = true
-		q.Selected = nil
-		q.OtherText = ""
-		if es.Step+1 < len(es.Questions) {
-			es.Step++
-			return false, false
-		}
-		return true, true
+		return es.skipCurrentStep(q)
 
 	case len(k.Text) == 1 && k.Text[0] >= '1' && k.Text[0] <= '9' && !k.Ctrl && !k.Alt && !k.Meta:
 		idx := int(k.Text[0] - '1')
@@ -539,7 +562,10 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 	case k.Name == "paste" && q.AllowOther && k.Text != "":
 		q.CursorIdx = len(q.Options)
 		q.EditingOther = true
-		q.OtherText += strings.ReplaceAll(k.Text, "\n", " ")
+		if time.Since(es.LastNativeEdit) >= 60*time.Millisecond {
+			clean := strings.ReplaceAll(strings.ReplaceAll(k.Text, "\r", " "), "\n", " ")
+			q.OtherBuf.Insert(clean)
+		}
 		q.Skipped = false
 		if !q.Multi {
 			q.Selected = nil
@@ -547,20 +573,38 @@ func (es *elicitationSession) HandleKey(k tern.Key) (done bool, accept bool) {
 		return false, false
 
 	case k.Is("enter"):
-		if !q.Multi && len(q.Selected) == 0 && strings.TrimSpace(q.OtherText) == "" && q.CursorIdx >= 0 && q.CursorIdx < len(q.Options) {
-			q.Selected = []string{q.Options[q.CursorIdx].Value}
-			q.Skipped = false
-		}
-		if q.Required && len(q.Selected) == 0 && strings.TrimSpace(q.OtherText) == "" {
-			return false, false
-		}
-		if es.Step+1 < len(es.Questions) {
-			es.Step++
-			return false, false
-		}
-		return true, true
+		return es.confirmCurrentStep(q)
 	}
 	return false, false
+}
+
+func (es *elicitationSession) confirmCurrentStep(q *parsedQuestion) (done bool, accept bool) {
+	otherText := strings.TrimSpace(q.OtherBuf.String())
+	if !q.Multi && len(q.Selected) == 0 && otherText == "" && q.CursorIdx >= 0 && q.CursorIdx < len(q.Options) {
+		q.Selected = []string{q.Options[q.CursorIdx].Value}
+		q.Skipped = false
+	}
+	if q.Required && len(q.Selected) == 0 && otherText == "" {
+		return false, false
+	}
+	q.EditingOther = false
+	if es.Step+1 < len(es.Questions) {
+		es.Step++
+		return false, false
+	}
+	return true, true
+}
+
+func (es *elicitationSession) skipCurrentStep(q *parsedQuestion) (done bool, accept bool) {
+	q.Skipped = true
+	q.Selected = nil
+	q.OtherBuf.Reset()
+	q.EditingOther = false
+	if es.Step+1 < len(es.Questions) {
+		es.Step++
+		return false, false
+	}
+	return true, true
 }
 
 func (es *elicitationSession) toggleChoice(q *parsedQuestion, val string) {
@@ -576,14 +620,18 @@ func (es *elicitationSession) toggleChoice(q *parsedQuestion, val string) {
 	}
 }
 
-func (a *App) buildElicitationOverlayLocked(es *elicitationSession) tern.Element {
+// buildElicitationDockPanelLocked renders an inline interactive prompt card directly
+// inside the bottom Dock slot (replacing the composer while active so typing never
+// leaks into the underlying prompt buffer and the conversation remains unobstructed).
+func (a *App) buildElicitationDockPanelLocked(es *elicitationSession) tern.Element {
 	if es.HasQuestions() {
-		return a.buildQuestionsOverlayLocked(es)
+		return a.buildQuestionsDockPanelLocked(es)
 	}
 
 	title := firstNonEmptyStr(es.Req.Title, "Input Requested")
 	msg := firstNonEmptyStr(es.Req.Message, es.Req.URL)
-	cur := len(utf16.Encode([]rune(es.Draft)))
+	cur := es.DraftBuf.CursorUTF16()
+	draftText := es.DraftBuf.String()
 
 	var body []tern.Element
 	if msg != "" {
@@ -597,34 +645,78 @@ func (a *App) buildElicitationOverlayLocked(es *elicitationSession) tern.Element
 				OnClick: func(*tern.Action) { openExternalBrowserURL(urlStr) },
 			},
 			Text:    "Open Authorization Link",
-			Icon:    "external-link",
+			Icon:    ui.IconOpen,
 			Keys:    []string{"ctrl", "o"},
 			Variant: ui.ButtonDefault,
+			Size:    ui.SizeSM,
 		})
 	}
 	if es.Req.Mode != "url" {
 		body = append(body, ui.Input{
 			Common: ui.Common{
 				Key: "ans",
+				OnFocus: func(ev *tern.Focus) {
+					if a.surface != nil {
+						_ = a.surface.Focus(ev.ID)
+					}
+				},
 				OnEdit: func(ev *tern.Edit) {
 					a.mu.Lock()
-					var tmp Composer
-					tmp.Set(es.Draft)
-					if tmp.ApplyNativeEdit(ev.From, ev.To, ev.Text, ev.Cursor, ev.Len) {
-						es.Draft = tmp.String()
+					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+						if es.DraftBuf.ApplyNativeEdit(ev.From, ev.To, ev.Text, ev.Cursor, ev.Len) {
+							if ev.From != ev.To || ev.Text != "" {
+								es.LastNativeEdit = time.Now()
+							}
+						}
 					}
 					a.mu.Unlock()
 					a.requestRedraw()
 				},
+				OnUndo: func(*tern.Undo) {
+					a.mu.Lock()
+					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+						es.DraftBuf.Undo()
+					}
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+				OnAction: map[string]func(*tern.Action){
+					"clear": func(*tern.Action) {
+						a.mu.Lock()
+						if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+							es.DraftBuf.Reset()
+						}
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
 			},
 			Field: ui.Field{
-				Text:        es.Draft,
+				Text:        draftText,
 				Cursor:      &cur,
 				Placeholder: ui.T("Type response…"),
 				Variant:     ui.InputField,
 			},
-			Clear: es.Draft != "",
+			Clear: draftText != "",
 		})
+	}
+
+	cancelBtn := ui.Button{
+		Common: ui.Common{
+			Key: "decline",
+			OnClick: func(*tern.Action) {
+				a.mu.Lock()
+				if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+					a.resolveElicitationLocked(false)
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Text:    "Decline",
+		Keys:    []string{"esc"},
+		Variant: ui.ButtonQuiet,
+		Size:    ui.SizeSM,
 	}
 
 	foot := ui.Row{
@@ -632,12 +724,16 @@ func (a *App) buildElicitationOverlayLocked(es *elicitationSession) tern.Element
 		Align:  ui.AlignCenter,
 		Gap:    ui.GapSM,
 		Children: ui.Nodes(
+			ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
+			cancelBtn,
 			ui.Button{
 				Common: ui.Common{
 					Key: "ok",
 					OnClick: func(*tern.Action) {
 						a.mu.Lock()
-						a.resolveElicitationLocked(true)
+						if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+							a.resolveElicitationLocked(true)
+						}
 						a.mu.Unlock()
 						a.requestRedraw()
 					},
@@ -647,58 +743,253 @@ func (a *App) buildElicitationOverlayLocked(es *elicitationSession) tern.Element
 				Variant: ui.ButtonPrimary,
 				Size:    ui.SizeSM,
 			},
-			ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}},
-			ui.Button{
-				Common: ui.Common{
-					Key: "cancel",
-					OnClick: func(*tern.Action) {
-						a.mu.Lock()
-						a.resolveElicitationLocked(false)
-						a.mu.Unlock()
-						a.requestRedraw()
-					},
-				},
-				Text:    "Decline",
-				Keys:    []string{"esc"},
-				Variant: ui.ButtonQuiet,
-				Size:    ui.SizeSM,
-			},
 		),
 	}
-	return ui.Overlay{
-		Common:   ui.Common{Key: "elic", Role: "tagy.questions.modal", Tone: ui.ToneInfo},
-		Anchor:   ui.AnchorCenter,
-		Size:     ui.SizeMD,
-		Modal:    true,
-		Icon:     "help-circle",
-		Head:     ui.Spans(ui.Span{T: title, S: "strong"}),
-		Foot:     foot,
-		Children: body,
-	}
+
+	return buildDockPanelCard("elic", ui.ToneInfo, ui.IconHelp, ui.Spans(ui.Span{T: title, S: "strong"}), ui.Rich{}, nil, foot, body...)
 }
 
-func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
+func (a *App) buildQuestionsDockPanelLocked(es *elicitationSession) tern.Element {
 	title := firstNonEmptyStr(es.Req.Title, "Clarifying Question")
 	if len(es.Questions) > 1 && es.Req.Title == "" {
 		title = "Clarifying Questions"
 	}
 
-	supportsQuestionsKind := a.session == nil || a.session.Caps().HasKind("questions")
+	stepIdx := max(0, min(es.Step, len(es.Questions)-1))
+	q := &es.Questions[stepIdx]
 
 	var metaRich ui.Rich
-	if !supportsQuestionsKind && len(es.Questions) > 1 {
+	if len(es.Questions) > 1 {
 		metaRich = ui.Spans(ui.Span{
-			T: fmt.Sprintf("%d / %d", min(es.Step+1, len(es.Questions)), len(es.Questions)),
+			T: fmt.Sprintf("%d / %d", stepIdx+1, len(es.Questions)),
 			S: "dim mono",
 		})
+	} else if q.Multi {
+		metaRich = ui.Spans(ui.Span{T: "multi-select", S: "dim mono"})
 	}
 
 	var body []tern.Element
-	if intro := strings.TrimSpace(es.Req.Message); intro != "" && len(es.Questions) > 1 {
-		body = append(body, ui.Text{
+	var headBlock []tern.Element
+	if intro := strings.TrimSpace(es.Req.Message); intro != "" && len(es.Questions) > 1 && stepIdx == 0 {
+		headBlock = append(headBlock, ui.Text{
 			Common: ui.Common{Key: "intro"},
 			Spans:  []ui.Span{{T: intro, S: "muted"}},
 			Wrap:   ui.WrapWord,
+		})
+	}
+
+	promptSpans := []ui.Span{{T: q.Prompt, S: "strong"}}
+	if q.Multi && len(es.Questions) > 1 {
+		promptSpans = append(promptSpans, ui.Span{T: "  · select all that apply", S: "muted"})
+	}
+	headBlock = append(headBlock, ui.Text{
+		Common: ui.Common{Key: "prompt"},
+		Spans:  promptSpans,
+		Wrap:   ui.WrapWord,
+	})
+	if q.Description != "" {
+		headBlock = append(headBlock, ui.Text{
+			Common: ui.Common{Key: "desc"},
+			Spans:  []ui.Span{{T: q.Description, S: "muted"}},
+			Wrap:   ui.WrapWord,
+		})
+	}
+	body = append(body, ui.Col{
+		Common:   ui.Common{Key: "qhead"},
+		Gap:      ui.GapXS,
+		Children: headBlock,
+	})
+
+	otherText := strings.TrimSpace(q.OtherBuf.String())
+	var optNodes []tern.Element
+	for oi, opt := range q.Options {
+		picked := slices.Contains(q.Selected, opt.Value)
+		var icon ui.IconName
+		if picked {
+			icon = ui.IconCheck
+		}
+		var hintKeys []string
+		if oi < 9 {
+			hintKeys = []string{fmt.Sprintf("%d", oi+1)}
+		}
+		var valRich ui.Rich
+		if opt.Detail == "Recommended" {
+			valRich = ui.Spans(ui.Span{T: "Recommended", S: "accent strong"})
+		} else if opt.Detail != "" {
+			valRich = ui.Spans(ui.Span{T: opt.Detail, S: "muted"})
+		}
+		lblStyle := ""
+		if picked {
+			lblStyle = "strong"
+		}
+		optNodes = append(optNodes, ui.Item{
+			Common: ui.Common{Key: fmt.Sprintf("opt%d", oi)},
+			Icon:   icon,
+			Label:  ui.Spans(ui.Span{T: opt.Label, S: lblStyle}),
+			Value:  valRich,
+			Hint:   hintKeys,
+		})
+	}
+
+	parseOptIdx := func(itemID string) (int, bool) {
+		if dot := strings.LastIndexByte(itemID, '.'); dot >= 0 {
+			itemID = itemID[dot+1:]
+		}
+		var parsed int
+		if _, err := fmt.Sscanf(itemID, "opt%d", &parsed); err != nil {
+			return 0, false
+		}
+		return parsed, true
+	}
+
+	selectedRowID := ""
+	if !q.EditingOther && q.CursorIdx >= 0 && q.CursorIdx < len(q.Options) {
+		selectedRowID = fmt.Sprintf("dock.wrap.elic.body.opts.opt%d", q.CursorIdx)
+	}
+
+	body = append(body, ui.List{
+		CommonWithoutMax: ui.CommonWithoutMax{
+			Key: "opts",
+			OnSelect: func(ev *tern.Select) {
+				oi, ok := parseOptIdx(ev.Item)
+				if !ok {
+					return
+				}
+				a.mu.Lock()
+				if len(a.elicQueue) > 0 && a.elicQueue[0] == es && stepIdx < len(es.Questions) {
+					curQ := &es.Questions[stepIdx]
+					if oi >= 0 && oi < len(curQ.Options) {
+						curQ.CursorIdx = oi
+						curQ.EditingOther = false
+						es.toggleChoice(curQ, curQ.Options[oi].Value)
+					}
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+			OnActivate: func(ev *tern.Activate) {
+				oi, ok := parseOptIdx(ev.Item)
+				if !ok {
+					return
+				}
+				a.mu.Lock()
+				if len(a.elicQueue) > 0 && a.elicQueue[0] == es && stepIdx < len(es.Questions) {
+					curQ := &es.Questions[stepIdx]
+					if oi >= 0 && oi < len(curQ.Options) {
+						curQ.CursorIdx = oi
+						curQ.EditingOther = false
+						if !curQ.Multi {
+							curQ.Selected = []string{curQ.Options[oi].Value}
+							curQ.Skipped = false
+							if done, accept := es.confirmCurrentStep(curQ); done {
+								a.resolveElicitationLocked(accept)
+							}
+						} else {
+							es.toggleChoice(curQ, curQ.Options[oi].Value)
+						}
+					}
+				}
+				a.mu.Unlock()
+				a.requestRedraw()
+			},
+		},
+		Selected: selectedRowID,
+		Max:      ui.MaxLines(8),
+		Children: optNodes,
+	})
+
+	if q.AllowOther {
+		cur16 := q.OtherBuf.CursorUTF16()
+		rawOther := q.OtherBuf.String()
+		qKey := q.Key
+		var idleKeys []string
+		if !q.EditingOther && rawOther == "" {
+			idleKeys = []string{"o"}
+		}
+		otherIcon := ui.IconPen
+		if otherText != "" && (q.Multi || len(q.Selected) == 0) {
+			otherIcon = ui.IconCheck
+		}
+		body = append(body, ui.Input{
+			Common: ui.Common{
+				Key: "other_in",
+				OnFocus: func(ev *tern.Focus) {
+					a.mu.Lock()
+					for idx := range es.Questions {
+						if es.Questions[idx].Key == qKey {
+							es.Questions[idx].CursorIdx = len(es.Questions[idx].Options)
+							es.Questions[idx].EditingOther = true
+							break
+						}
+					}
+					a.mu.Unlock()
+					if a.surface != nil {
+						_ = a.surface.Focus(ev.ID)
+					}
+					a.requestRedraw()
+				},
+				OnEdit: func(ev *tern.Edit) {
+					a.mu.Lock()
+					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+						for idx := range es.Questions {
+							if es.Questions[idx].Key == qKey {
+								cq := &es.Questions[idx]
+								cq.EditingOther = true
+								cq.CursorIdx = len(cq.Options)
+								if cq.OtherBuf.ApplyNativeEdit(ev.From, ev.To, ev.Text, ev.Cursor, ev.Len) {
+									if ev.From != ev.To || ev.Text != "" {
+										es.LastNativeEdit = time.Now()
+									}
+									cq.Skipped = false
+									if strings.TrimSpace(cq.OtherBuf.String()) != "" && !cq.Multi {
+										cq.Selected = nil
+									}
+								}
+								break
+							}
+						}
+					}
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+				OnUndo: func(*tern.Undo) {
+					a.mu.Lock()
+					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+						for idx := range es.Questions {
+							if es.Questions[idx].Key == qKey {
+								es.Questions[idx].OtherBuf.Undo()
+								break
+							}
+						}
+					}
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+				OnAction: map[string]func(*tern.Action){
+					"clear": func(*tern.Action) {
+						a.mu.Lock()
+						if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+							for idx := range es.Questions {
+								if es.Questions[idx].Key == qKey {
+									es.Questions[idx].OtherBuf.Reset()
+									break
+								}
+							}
+						}
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+			},
+			Icon:  otherIcon,
+			Keys:  idleKeys,
+			Clear: rawOther != "",
+			Field: ui.Field{
+				Text:        rawOther,
+				Cursor:      &cur16,
+				Placeholder: ui.T("Type custom answer…"),
+				Variant:     ui.InputField,
+			},
 		})
 	}
 
@@ -707,7 +998,9 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 			Key: "cancel",
 			OnClick: func(*tern.Action) {
 				a.mu.Lock()
-				a.resolveElicitationLocked(false)
+				if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
+					a.resolveElicitationLocked(false)
+				}
 				a.mu.Unlock()
 				a.requestRedraw()
 			},
@@ -718,50 +1011,46 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 		Size:    ui.SizeSM,
 	}
 
-	if supportsQuestionsKind {
-		body = append(body, a.buildNativeQuestionsWidgetLocked(es))
-		// Native `ui.Questions` renders its own progress header, `1-9` key badges,
-		// custom answer input, and Back / Skip / Submit bar; avoid duplicating a
-		// second footer bar underneath it.
-		return ui.Overlay{
-			Common:   ui.Common{Key: "elic", Role: "tagy.questions.modal", Tone: ui.ToneAccent},
-			Anchor:   ui.AnchorCenter,
-			Size:     ui.SizeLG,
-			Modal:    true,
-			Icon:     "sparkle",
-			Head:     ui.Spans(ui.Span{T: title, S: "strong"}),
-			End:      cancelBtn,
-			Children: body,
+	var hintKids []tern.Element
+	if q.EditingOther {
+		hintKids = ui.Nodes(
+			ui.Kbd{Common: ui.Common{Key: "k_up"}, Keys: []string{"↑"}},
+			ui.Text{Common: ui.Common{Key: "l_up"}, Spans: []ui.Span{{T: "choices", S: "muted"}}},
+		)
+	} else {
+		hintKids = ui.Nodes(
+			ui.Kbd{Common: ui.Common{Key: "k_nav"}, Keys: []string{"↑↓"}},
+			ui.Text{Common: ui.Common{Key: "l_nav"}, Spans: []ui.Span{{T: "navigate", S: "muted"}}},
+		)
+		if q.Multi {
+			hintKids = append(hintKids,
+				ui.Kbd{Common: ui.Common{Key: "k_sp"}, Keys: []string{"space"}},
+				ui.Text{Common: ui.Common{Key: "l_sp"}, Spans: []ui.Span{{T: "toggle", S: "muted"}}},
+			)
 		}
 	}
 
-	body = append(body, a.buildFallbackQuestionCardsLocked(es))
-
 	submitLabel := "Submit"
-	if es.Step+1 < len(es.Questions) {
+	if stepIdx+1 < len(es.Questions) {
 		submitLabel = "Next"
 	}
 
 	var footKids []tern.Element
 	footKids = append(footKids, ui.Row{
-		Common: ui.Common{Key: "hints", Role: "omp.overlay.hints"},
-		Gap:    ui.GapXS,
-		Align:  ui.AlignCenter,
-		Children: ui.Nodes(
-			ui.Kbd{Common: ui.Common{Key: "k1"}, Keys: []string{"1-9"}},
-			ui.Text{Common: ui.Common{Key: "l1"}, Spans: []ui.Span{{T: "select", S: "muted"}}},
-			ui.Kbd{Common: ui.Common{Key: "k3"}, Keys: []string{"o"}},
-			ui.Text{Common: ui.Common{Key: "l3"}, Spans: []ui.Span{{T: "other", S: "muted"}}},
-		),
+		Common:   ui.Common{Key: "hints", Role: "omp.overlay.hints"},
+		Gap:      ui.GapXS,
+		Align:    ui.AlignCenter,
+		Children: hintKids,
 	})
 	footKids = append(footKids, ui.Spacer{Common: ui.Common{Key: "sp", Grow: 1}})
-	if es.Step > 0 {
+	if stepIdx > 0 {
 		footKids = append(footKids, ui.Button{
 			Common: ui.Common{
 				Key: "back",
 				OnClick: func(*tern.Action) {
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && es.Step > 0 {
+						es.Questions[es.Step].EditingOther = false
 						es.Step--
 					}
 					a.mu.Unlock()
@@ -773,15 +1062,14 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 			Size:    ui.SizeSM,
 		})
 	}
-	footKids = append(footKids,
-		cancelBtn,
-		ui.Button{
+	if !q.Required {
+		footKids = append(footKids, ui.Button{
 			Common: ui.Common{
-				Key: "confirm",
+				Key: "skip",
 				OnClick: func(*tern.Action) {
 					a.mu.Lock()
-					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-						if done, accept := es.HandleKey(tern.Key{Name: "enter"}); done {
+					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && stepIdx < len(es.Questions) {
+						if done, accept := es.skipCurrentStep(&es.Questions[stepIdx]); done {
 							a.resolveElicitationLocked(accept)
 						}
 					}
@@ -789,287 +1077,41 @@ func (a *App) buildQuestionsOverlayLocked(es *elicitationSession) tern.Element {
 					a.requestRedraw()
 				},
 			},
-			Text:    submitLabel,
-			Keys:    []string{"enter"},
-			Variant: ui.ButtonPrimary,
+			Text:    "Skip",
+			Keys:    []string{"s"},
+			Variant: ui.ButtonQuiet,
 			Size:    ui.SizeSM,
-		},
-	)
-
-	return ui.Overlay{
-		Common:   ui.Common{Key: "elic", Role: "tagy.questions.modal", Tone: ui.ToneAccent},
-		Anchor:   ui.AnchorCenter,
-		Size:     ui.SizeLG,
-		Modal:    true,
-		Icon:     "sparkle",
-		Head:     ui.Spans(ui.Span{T: title, S: "strong"}),
-		Meta:     metaRich,
-		Foot:     ui.Row{Common: ui.Common{Key: "foot", Role: "omp.actions"}, Align: ui.AlignCenter, Gap: ui.GapSM, Wrap: true, Children: footKids},
-		Children: body,
+		})
 	}
-}
-
-func (a *App) buildNativeQuestionsWidgetLocked(es *elicitationSession) tern.Element {
-	var items []ui.Question
-	answers := make(map[string]any, len(es.Questions))
-	var otherChildren []tern.Element
-
-	for _, q := range es.Questions {
-		var choices []ui.Choice
-		for _, opt := range q.Options {
-			choices = append(choices, ui.Choice{
-				Value:  opt.Value,
-				Label:  opt.Label,
-				Detail: opt.Detail,
-			})
-		}
-		uq := ui.Question{
-			ID:          q.Key,
-			Prompt:      q.Prompt,
-			Description: q.Description,
-			Choices:     choices,
-			Multi:       q.Multi,
-			Required:    q.Required,
-		}
-		if q.AllowOther {
-			uq.Other = &ui.Other{Placeholder: "Other (type custom answer)…"}
-			cur16 := len(utf16.Encode([]rune(q.OtherText)))
-			qKey := q.Key
-			otherChildren = append(otherChildren, ui.Input{
-				Common: ui.Common{
-					Key: q.Key + ".other",
-					OnFocus: func(ev *tern.Focus) {
-						a.mu.Lock()
-						for idx := range es.Questions {
-							if es.Questions[idx].Key == qKey {
-								es.Questions[idx].EditingOther = true
-								break
-							}
-						}
-						surf := a.surface
-						a.mu.Unlock()
-						if surf != nil {
-							_ = surf.Focus(ev.ID)
-						}
-					},
-					OnEdit: func(ev *tern.Edit) {
-						a.mu.Lock()
-						for idx := range es.Questions {
-							if es.Questions[idx].Key == qKey {
-								var tmp Composer
-								tmp.Set(es.Questions[idx].OtherText)
-								if tmp.ApplyNativeEdit(ev.From, ev.To, ev.Text, ev.Cursor, ev.Len) {
-									es.Questions[idx].OtherText = tmp.String()
-									es.Questions[idx].Skipped = false
-								}
-								break
-							}
-						}
-						a.mu.Unlock()
-						a.requestRedraw()
-					},
-				},
-				Field: ui.Field{
-					Text:        q.OtherText,
-					Cursor:      &cur16,
-					Placeholder: ui.T("Specify custom answer…"),
-				},
-			})
-		}
-		items = append(items, uq)
-
-		switch {
-		case q.Multi && len(q.Selected) > 0:
-			answers[q.Key] = slices.Clone(q.Selected)
-		case !q.Multi && len(q.Selected) > 0:
-			answers[q.Key] = q.Selected[0]
-		case strings.TrimSpace(q.OtherText) != "":
-			answers[q.Key] = q.OtherText
-		}
-	}
-
-	return ui.Questions{
+	footKids = append(footKids, ui.Button{
 		Common: ui.Common{
-			Key: "qform",
-			OnChange: func(ev *tern.Change) {
+			Key: "confirm",
+			OnClick: func(*tern.Action) {
 				a.mu.Lock()
-				if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-					es.ApplyPointerAnswer(ev.Item, ev.Value)
-				}
-				a.mu.Unlock()
-				a.requestRedraw()
-			},
-			OnSelect: func(ev *tern.Select) {
-				a.mu.Lock()
-				if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-					for idx, q := range es.Questions {
-						if q.Key == ev.Item {
-							es.Step = idx
-							break
-						}
+				if len(a.elicQueue) > 0 && a.elicQueue[0] == es && stepIdx < len(es.Questions) {
+					if done, accept := es.confirmCurrentStep(&es.Questions[stepIdx]); done {
+						a.resolveElicitationLocked(accept)
 					}
 				}
 				a.mu.Unlock()
 				a.requestRedraw()
-			},
-			OnAction: map[string]func(*tern.Action){
-				"back": func(*tern.Action) {
-					a.mu.Lock()
-					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && es.Step > 0 {
-						es.Step--
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-				"next": func(*tern.Action) {
-					a.mu.Lock()
-					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-						if es.Step+1 < len(es.Questions) {
-							es.Step++
-						} else {
-							a.resolveElicitationLocked(true)
-						}
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-				"skip": func(*tern.Action) {
-					a.mu.Lock()
-					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-						if es.Step >= 0 && es.Step < len(es.Questions) {
-							es.Questions[es.Step].Skipped = true
-							es.Questions[es.Step].Selected = nil
-						}
-						if es.Step+1 < len(es.Questions) {
-							es.Step++
-						} else {
-							a.resolveElicitationLocked(true)
-						}
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-				"submit": func(ev *tern.Action) {
-					a.mu.Lock()
-					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-						if m, ok := ev.Value.(map[string]any); ok {
-							for k, v := range m {
-								es.ApplyPointerAnswer(k, v)
-							}
-						}
-						a.resolveElicitationLocked(true)
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
 			},
 		},
-		Variant:  ui.QuestionsSteps,
-		Items:    items,
-		Step:     es.Step,
-		Answers:  answers,
-		Children: otherChildren,
-	}
-}
-
-func (a *App) buildFallbackQuestionCardsLocked(es *elicitationSession) tern.Element {
-	idx := max(0, min(es.Step, len(es.Questions)-1))
-	q := &es.Questions[idx]
-
-	var rows []tern.Element
-	rows = append(rows, ui.Text{
-		Common: ui.Common{Key: "prompt"},
-		Spans:  []ui.Span{{T: q.Prompt, S: "strong"}},
-		Wrap:   ui.WrapWord,
-	})
-	if q.Description != "" {
-		rows = append(rows, ui.Text{
-			Common: ui.Common{Key: "desc"},
-			Spans:  []ui.Span{{T: q.Description, S: "muted"}},
-			Wrap:   ui.WrapWord,
-		})
-	}
-
-	var optNodes []tern.Element
-	for oi, opt := range q.Options {
-		optIdx := oi
-		optVal := opt.Value
-		picked := slices.Contains(q.Selected, optVal)
-		icon := ui.IconName("circle")
-		if q.Multi {
-			icon = "square"
-			if picked {
-				icon = "check-circle"
-			}
-		} else if picked {
-			icon = "check-circle"
-		}
-		optNodes = append(optNodes, ui.Item{
-			Common: ui.Common{
-				Key: fmt.Sprintf("opt%d", oi),
-				OnClick: func(*tern.Action) {
-					a.mu.Lock()
-					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
-						curQ := &es.Questions[idx]
-						curQ.CursorIdx = optIdx
-						curQ.EditingOther = false
-						es.toggleChoice(curQ, optVal)
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-			},
-			Icon:   icon,
-			Label:  ui.T(fmt.Sprintf("%d. %s", oi+1, opt.Label)),
-			Detail: ui.T(opt.Detail),
-		})
-	}
-	rows = append(rows, ui.List{
-		CommonWithoutMax: ui.CommonWithoutMax{Key: "opts"},
-		Selected:         fmt.Sprintf("layer.elic.fallback.opts.opt%d", q.CursorIdx),
-		Children:         optNodes,
+		Text:    submitLabel,
+		Keys:    []string{"enter"},
+		Variant: ui.ButtonPrimary,
+		Size:    ui.SizeSM,
 	})
 
-	if q.AllowOther {
-		cur16 := len(utf16.Encode([]rune(q.OtherText)))
-		qKey := q.Key
-		rows = append(rows, ui.Input{
-			Common: ui.Common{
-				Key: "other_in",
-				OnEdit: func(ev *tern.Edit) {
-					a.mu.Lock()
-					for qi := range es.Questions {
-						if es.Questions[qi].Key == qKey {
-							var tmp Composer
-							tmp.Set(es.Questions[qi].OtherText)
-							if tmp.ApplyNativeEdit(ev.From, ev.To, ev.Text, ev.Cursor, ev.Len) {
-								es.Questions[qi].OtherText = tmp.String()
-								es.Questions[qi].Skipped = false
-								if !es.Questions[qi].Multi {
-									es.Questions[qi].Selected = nil
-								}
-							}
-							break
-						}
-					}
-					a.mu.Unlock()
-					a.requestRedraw()
-				},
-			},
-			Field: ui.Field{
-				Text:        q.OtherText,
-				Cursor:      &cur16,
-				Placeholder: ui.T("Other (type custom answer)…"),
-				Variant:     ui.InputField,
-			},
-		})
-	}
-
-	return ui.Col{
-		Common:   ui.Common{Key: "fallback"},
+	foot := ui.Row{
+		Common:   ui.Common{Key: "foot", Role: "omp.actions"},
+		Align:    ui.AlignCenter,
 		Gap:      ui.GapSM,
-		Children: rows,
+		Wrap:     true,
+		Children: footKids,
 	}
+
+	return buildDockPanelCard("elic", ui.ToneAccent, "sparkle", ui.Spans(ui.Span{T: title, S: "strong"}), metaRich, cancelBtn, foot, body...)
 }
 
 func openExternalBrowserURL(rawURL string) {

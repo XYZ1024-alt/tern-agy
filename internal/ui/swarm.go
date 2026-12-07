@@ -808,7 +808,7 @@ func (a *App) buildSwarmStatusBarLocked() []tern.Element {
 	if working > 0 {
 		leadIcon = ui.Spinner{Common: ui.Common{Key: "sp", Tone: ui.ToneAccent}, Style: ui.SpinnerDots}
 	} else {
-		leadIcon = ui.Icon{Common: ui.Common{Key: "ic", Tone: ui.ToneSuccess}, Name: "check-circle"}
+		leadIcon = ui.Icon{Common: ui.Common{Key: "ic", Tone: ui.ToneSuccess}, Name: ui.IconCheck}
 	}
 
 	var rowKids []tern.Element
@@ -1162,7 +1162,7 @@ func (a *App) buildSwarmBoardOverlayLocked() tern.Element {
 		Anchor:   ui.AnchorCenter,
 		Size:     ui.SizeFull,
 		Modal:    true,
-		Icon:     "git-branch",
+		Icon:     ui.IconBranch,
 		Head:     ui.Spans(ui.Span{T: title, S: "strong"}),
 		End:      headEnd,
 		Foot:     ui.Row{Common: ui.Common{Key: "foot", Role: "omp.actions"}, Align: ui.AlignCenter, Gap: ui.GapSM, Wrap: true, Children: footKids},
@@ -1228,7 +1228,7 @@ func (a *App) buildSwarmRosterPaneLocked() tern.Element {
 		switch m.Status {
 		case "working":
 			stateGlyph = "● working"
-			icon = "zap"
+			icon = ui.IconBolt
 		case "killed":
 			stateGlyph = "× retired"
 			icon = "x-circle"
@@ -1320,7 +1320,7 @@ func (a *App) buildSwarmPostsPaneLocked() tern.Element {
 		label := fmt.Sprintf("#%d @%s", p.Seq, p.Agent)
 		icon := ui.IconName("message")
 		if p.Done {
-			icon = "check-circle"
+			icon = ui.IconCheck
 		}
 		rows = append(rows, ui.Item{
 			Common: ui.Common{Key: fmt.Sprintf("p%d", i)},
@@ -1617,7 +1617,7 @@ func (a *App) buildSwarmOverviewTabLocked() tern.Element {
 			}
 			sections = append(sections, ui.Card{
 				Common:   ui.Common{Key: fmt.Sprintf("th%d", ti)},
-				Icon:     "git-branch",
+				Icon:     ui.IconBranch,
 				Head:     ui.Spans(ui.Span{T: th.Title, S: "strong"}),
 				Meta:     ui.Spans(ui.Span{T: fmt.Sprintf("%d workers", len(th.Tasks)), S: "dim mono"}),
 				Children: workerNodes,

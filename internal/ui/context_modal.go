@@ -13,10 +13,11 @@ type contextModalState struct {
 	Open bool
 }
 
-// OpenContextModal opens the interactive Context Window inspector (`/context`
+// OpenContextModal opens the inline Context Window inspector in the Dock (`/context`
 // or clicking the context meter along the top of the composer).
 func (a *App) OpenContextModal() {
 	a.mu.Lock()
+	a.closeTransientPanelsLocked()
 	a.contextModal.Open = true
 	a.mu.Unlock()
 	a.requestRedraw()
@@ -27,7 +28,7 @@ func (a *App) handleContextModalKeyLocked(k tern.Key) bool {
 		return false
 	}
 	switch {
-	case k.Is("escape"), k.Is("q"), k.Is("enter"):
+	case k.Is("escape"), k.Is("q"):
 		a.contextModal.Open = false
 	case k.Is("c") && !a.running && len(a.turns) > 0:
 		a.contextModal.Open = false
@@ -40,7 +41,7 @@ func (a *App) handleContextModalKeyLocked(k tern.Key) bool {
 	return true
 }
 
-func (a *App) buildContextOverlayLocked() tern.Element {
+func (a *App) buildContextDockPanelLocked() tern.Element {
 	if !a.contextModal.Open {
 		return nil
 	}
@@ -56,7 +57,6 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 		sumCached  int64
 		sumThought int64
 		sumOutput  int64
-		sumTotal   int64
 		toolCalls  int
 		files      []string
 	)
@@ -79,7 +79,6 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 			sumCached += u.CachedReadTokens
 			sumThought += u.ThoughtTokens
 			sumOutput += u.OutputTokens
-			sumTotal += u.TotalTokens
 		}
 	}
 
@@ -132,56 +131,46 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 	var body []tern.Element
 	body = append(body, meterNode, statsNode)
 
-	if used == 0 && len(a.turns) == 0 {
-		body = append(body, ui.Text{
-			Common: ui.Common{Key: "idle_hint"},
-			Spans:  []ui.Span{{T: "Token usage appears after the first turn.", S: "muted"}},
-			Wrap:   ui.WrapWord,
-		})
-	} else {
-		var rows []tern.Element
-		rows = append(rows,
-			contextDetailItem("in", "Input", formatWithCommas(sumInput)),
-			contextDetailItem("cache", "Cached Reads", formatWithCommas(sumCached)),
-			contextDetailItem("think", "Reasoning", formatWithCommas(sumThought)),
-			contextDetailItem("out", "Output", formatWithCommas(sumOutput)),
-		)
-		if sumTotal > 0 {
-			rows = append(rows, contextDetailItem("tot", "Total", formatWithCommas(sumTotal)))
+	if used > 0 || len(a.turns) > 0 {
+		monoVal := func(n int64) ui.Rich {
+			return ui.Spans(ui.Span{T: formatWithCommas(n), S: "mono"})
 		}
-		body = append(body, ui.Card{
-			Common:   ui.Common{Key: "throughput"},
-			Inset:    true,
-			Head:     ui.Spans(ui.Span{T: "Session Tokens", S: "strong"}),
-			Children: ui.Nodes(ui.List{CommonWithoutMax: ui.CommonWithoutMax{Key: "list"}, Children: rows}),
-		})
+		body = append(body,
+			ui.Rule{Common: ui.Common{Key: "tok_sep"}},
+			ui.Row{
+				Common: ui.Common{Key: "throughput"},
+				Align:  ui.AlignStart,
+				Gap:    ui.GapLG,
+				Children: ui.Nodes(
+					ui.KV{
+						Common: ui.Common{Key: "kv_left", Grow: 1, Basis: ui.BasisFrac(0.5)},
+						Items: []ui.Pair{
+							{K: ui.T("Input"), V: monoVal(sumInput)},
+							{K: ui.T("Cached Reads"), V: monoVal(sumCached)},
+						},
+					},
+					ui.KV{
+						Common: ui.Common{Key: "kv_right", Grow: 1, Basis: ui.BasisFrac(0.5)},
+						Items: []ui.Pair{
+							{K: ui.T("Reasoning"), V: monoVal(sumThought)},
+							{K: ui.T("Output"), V: monoVal(sumOutput)},
+						},
+					},
+				),
+			},
+		)
 	}
 
 	if len(files) > 0 {
 		var fileSpans []ui.Span
+		fileSpans = append(fileSpans, ui.Span{T: "Referenced: ", S: "muted"})
 		for i, f := range files {
 			if i > 0 {
 				fileSpans = append(fileSpans, ui.Span{T: "  "})
 			}
 			fileSpans = append(fileSpans, ui.Span{T: "@" + f, S: "path accent"})
 		}
-		body = append(body, ui.Card{
-			Common:   ui.Common{Key: "files"},
-			Head:     ui.Spans(ui.Span{T: fmt.Sprintf("Referenced Files (%d)", len(files)), S: "strong"}),
-			Children: ui.Nodes(ui.Text{Common: ui.Common{Key: "flist"}, Spans: fileSpans, Wrap: ui.WrapWord}),
-		})
-	}
-
-	if a.swarm.Active {
-		scopeNote := "Showing coordinator context. Each @worker uses an isolated window."
-		if len(a.parentStack) > 0 && a.viewingSubagentLabel != "" {
-			scopeNote = fmt.Sprintf("Showing %s context.", a.viewingSubagentLabel)
-		}
-		body = append(body, ui.Text{
-			Common: ui.Common{Key: "swarm_note"},
-			Spans:  []ui.Span{{T: scopeNote, S: "muted"}},
-			Wrap:   ui.WrapWord,
-		})
+		body = append(body, ui.Text{Common: ui.Common{Key: "flist"}, Spans: fileSpans, Wrap: ui.WrapWord})
 	}
 
 	var footBtns []tern.Element
@@ -237,25 +226,15 @@ func (a *App) buildContextOverlayLocked() tern.Element {
 		Variant: ui.ButtonQuiet,
 	})
 
-	return ui.Overlay{
-		Common:   ui.Common{Key: "context_modal", Role: "tagy.usage.modal"},
-		Anchor:   ui.AnchorCenter,
-		Size:     ui.SizeMD,
-		Modal:    true,
-		Icon:     "layers",
-		Head:     ui.Spans(ui.Span{T: "Context Window", S: "strong"}),
-		End:      headEnd,
-		Foot:     ui.Row{Common: ui.Common{Key: "foot", Role: "omp.actions"}, Align: ui.AlignCenter, Gap: ui.GapSM, Wrap: true, Children: footBtns},
-		Children: body,
+	foot := ui.Row{
+		Common:   ui.Common{Key: "foot", Role: "omp.actions"},
+		Align:    ui.AlignCenter,
+		Gap:      ui.GapSM,
+		Wrap:     true,
+		Children: footBtns,
 	}
-}
 
-func contextDetailItem(key, label, value string) tern.Element {
-	return ui.Item{
-		Common: ui.Common{Key: key},
-		Label:  ui.T(label),
-		Value:  ui.T(value),
-	}
+	return buildDockPanelCard("context_panel", ui.ToneNeutral, "layers", ui.Spans(ui.Span{T: "Context Window", S: "strong"}), ui.Rich{}, headEnd, foot, body...)
 }
 
 func estimateModelContextLimit(modelID string) int64 {

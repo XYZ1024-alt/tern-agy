@@ -264,6 +264,7 @@ type App struct {
 	toastSeq             int
 	lastCtrlC            time.Time
 	lastNativeEdit       time.Time
+	lastNativeSend       time.Time
 	readClipboard        func(ctx context.Context, preferImage bool) (ClipboardPayload, error)
 	lastAct              Activity
 }
@@ -527,8 +528,60 @@ func (a *App) requestRedraw() {
 	}
 }
 
+func (a *App) isComposerActiveLocked() bool {
+	return len(a.permQueue) == 0 &&
+		len(a.elicQueue) == 0 &&
+		a.picker == nil &&
+		!a.prefsModal.Open &&
+		!a.usageModal.Open &&
+		!a.contextModal.Open &&
+		!a.showShortcuts &&
+		!a.swarm.BoardOpen &&
+		!a.artifactModal.Open
+}
+
+func (a *App) closeTransientPanelsLocked() {
+	a.picker = nil
+	a.prefsModal.Open = false
+	a.usageModal.Open = false
+	a.contextModal.Open = false
+	a.showShortcuts = false
+	a.completion.Close()
+}
+
+func (a *App) activeFocusTargetLocked() string {
+	if a.artifactModal.Open {
+		if a.artifactModal.Editing {
+			return "__preserve__"
+		}
+		return ""
+	}
+	if a.swarm.BoardOpen {
+		return ""
+	}
+	switch {
+	case len(a.permQueue) > 0:
+		return ""
+	case len(a.elicQueue) > 0:
+		return a.elicQueue[0].ActiveFocusTarget()
+	case a.picker != nil:
+		return "dock.wrap.picker.body.search"
+	case a.prefsModal.Open, a.usageModal.Open, a.contextModal.Open, a.showShortcuts:
+		return ""
+	default:
+		return "dock.wrap.composer.body.input"
+	}
+}
+
+// FocusSyncForTest returns the active focus target ID for deterministic unit testing.
+func (a *App) FocusSyncForTest() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.activeFocusTargetLocked()
+}
+
 func (a *App) renderLoop() {
-	focusedEditor := false
+	lastFocusTarget := "__init__"
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
@@ -553,7 +606,7 @@ func (a *App) renderLoop() {
 		view := a.BuildViewLocked()
 		act := a.computeActivityLocked()
 		isStreaming := a.running
-		wantEditorFocus := a.picker == nil && !a.showShortcuts && !a.prefsModal.Open && !a.usageModal.Open && !a.contextModal.Open && !a.swarm.BoardOpen && !a.artifactModal.Open && len(a.permQueue) == 0 && len(a.elicQueue) == 0
+		targetFocus := a.activeFocusTargetLocked()
 		a.mu.Unlock()
 
 		if a.tty != nil {
@@ -563,11 +616,9 @@ func (a *App) renderLoop() {
 			if err := a.surface.Render(view); err != nil && !errors.Is(err, tern.ErrClosed) {
 				a.logger.Warn("render failed", "err", err)
 			}
-			if wantEditorFocus && !focusedEditor {
-				_ = a.surface.Focus("dock.wrap.composer.body.input")
-				focusedEditor = true
-			} else if !wantEditorFocus {
-				focusedEditor = false
+			if targetFocus != "__preserve__" && targetFocus != lastFocusTarget {
+				_ = a.surface.Focus(targetFocus)
+				lastFocusTarget = targetFocus
 			}
 		}
 
@@ -601,7 +652,7 @@ func (a *App) probeAgyVersionIfEmpty() {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
 	defer cancel()
-	out, err := pathutil.BackgroundCommandContext(ctx, bin, "--version").Output()
+	out, err := pathutil.RunHiddenOutput(ctx, "", bin, "--version")
 	if err != nil {
 		return
 	}
@@ -1883,8 +1934,9 @@ func (a *App) drainBlockedRequestsLocked(cancelled bool) {
 	a.elicQueue = nil
 }
 
-// HandleKey routes keyboard input across modal overlays, pickers, completion
-// popups, and the multi-line composer.
+// HandleKey routes keyboard input across full-screen overlays, inline Dock
+// panels (permissions, elicitation, pickers, settings, quota, context, help),
+// caret completions, and the multi-line composer.
 func (a *App) HandleKey(k tern.Key) error {
 	a.mu.Lock()
 	defer func() {
@@ -1892,7 +1944,19 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.requestRedraw()
 	}()
 
-	// 1. Permission confirmation modal in `layer` (`y` approve, `n` deny, `a` always, `esc` cancel).
+	// 1. Full-screen `/swarm board` (`Alt+S`) 3-pane live board.
+	if a.swarm.BoardOpen {
+		a.handleSwarmBoardKeyLocked(k)
+		return nil
+	}
+
+	// 2. Full-screen Artifact Review sheet (`/artifact`, `Ctrl+R`).
+	if a.artifactModal.Open {
+		a.handleArtifactModalKeyLocked(k)
+		return nil
+	}
+
+	// 3. Inline Dock permission confirmation panel (`y` approve, `n` deny, `a` always, `esc` cancel).
 	if len(a.permQueue) > 0 {
 		switch {
 		case k.Is("y"), k.Is("enter"), k.Is("1"):
@@ -1909,8 +1973,12 @@ func (a *App) HandleKey(k tern.Key) error {
 		return nil
 	}
 
-	// 2. Structured elicitation / `ui.Questions` modal in `layer` (`/teamwork` & `/grill-me` interviews).
+	// 4. Inline Dock structured elicitation / questionnaire panel (`/teamwork` & `/grill-me` interviews).
 	if len(a.elicQueue) > 0 {
+		if k.Is("ctrl+c") {
+			go a.Interrupt()
+			return nil
+		}
 		if k.Is("ctrl+v") || k.Is("meta+v") {
 			if txt := a.ReadClipboardText(); txt != "" {
 				k = tern.Key{Name: "paste", Text: txt}
@@ -1923,50 +1991,7 @@ func (a *App) HandleKey(k tern.Key) error {
 		return nil
 	}
 
-	// 2b. Full-screen `/swarm board` (`Alt+S`) 3-pane live board.
-	if a.swarm.BoardOpen {
-		a.handleSwarmBoardKeyLocked(k)
-		return nil
-	}
-
-	// 2c. Artifact Review sheet (`/artifact`, `Ctrl+R`).
-	if a.artifactModal.Open {
-		a.handleArtifactModalKeyLocked(k)
-		return nil
-	}
-
-	// 3. Shortcuts help overlay (`?` when composer is empty, or `/help`).
-	if a.showShortcuts {
-		if k.Is("escape") || k.Is("enter") || k.Is("q") || k.Text == "?" {
-			a.showShortcuts = false
-		}
-		return nil
-	}
-
-	// 3a. Native settings sheet (`/config`).
-	if a.prefsModal.Open {
-		a.handlePrefsModalKeyLocked(k)
-		return nil
-	}
-
-	// 3b. Account quota `/usage` overlay (`r` refreshes, `esc`/`enter`/`q` closes).
-	if a.usageModal.Open {
-		switch {
-		case k.Is("escape"), k.Is("enter"), k.Is("q"):
-			a.usageModal.Open = false
-		case k.Is("r") && !a.usageModal.Loading:
-			go a.RefreshAccountUsage(true)
-		}
-		return nil
-	}
-
-	// 3c. Context Window inspector (`/context` or clicking top context meter).
-	if a.contextModal.Open {
-		a.handleContextModalKeyLocked(k)
-		return nil
-	}
-
-	// 4. Keyboard-navigable Picker (`/config`, `/model`, `/effort`, `/mode`, `/conversations`) in `layer`.
+	// 5. Inline Dock searchable Picker (`/model`, `/effort`, `/mode`, `/skills`, `/agents`, `/resume`).
 	if a.picker != nil {
 		if k.Is("ctrl+v") || k.Is("meta+v") {
 			if txt := a.ReadClipboardText(); txt != "" {
@@ -1979,6 +2004,37 @@ func (a *App) HandleKey(k tern.Key) error {
 		}
 		if onPick != nil {
 			go onPick()
+		}
+		return nil
+	}
+
+	// 6. Inline Dock settings panel (`/config`).
+	if a.prefsModal.Open {
+		a.handlePrefsModalKeyLocked(k)
+		return nil
+	}
+
+	// 7. Inline Dock account quota panel (`/usage`: `r` refreshes, `esc`/`q` closes).
+	if a.usageModal.Open {
+		switch {
+		case k.Is("escape"), k.Is("q"):
+			a.usageModal.Open = false
+		case k.Is("r") && !a.usageModal.Loading:
+			go a.RefreshAccountUsage(true)
+		}
+		return nil
+	}
+
+	// 8. Inline Dock Context Window inspector (`/context`).
+	if a.contextModal.Open {
+		a.handleContextModalKeyLocked(k)
+		return nil
+	}
+
+	// 9. Inline Dock shortcuts help panel (`?` when composer is empty, or `/help`).
+	if a.showShortcuts {
+		if k.Is("escape") || k.Is("q") || k.Text == "?" {
+			a.showShortcuts = false
 		}
 		return nil
 	}
@@ -2004,6 +2060,7 @@ func (a *App) HandleKey(k tern.Key) error {
 	case k.Is("ctrl+d") && empty:
 		return tern.ErrStop
 	case k.Is("alt+s"):
+		a.closeTransientPanelsLocked()
 		a.swarm.SyncFromDisk(a.sessionID, a.opts.BrainRoots)
 		a.swarm.BoardOpen = !a.swarm.BoardOpen
 		return nil
@@ -2032,6 +2089,7 @@ func (a *App) HandleKey(k tern.Key) error {
 		clear(a.foldOverrides)
 		return nil
 	case empty && k.Text == "?" && !k.Ctrl && !k.Alt && !k.Meta:
+		a.closeTransientPanelsLocked()
 		a.showShortcuts = true
 		return nil
 	}
@@ -2069,6 +2127,9 @@ func (a *App) HandleKey(k tern.Key) error {
 	// 6. Multi-line Composer keys.
 	switch {
 	case k.Is("enter"):
+		if time.Since(a.lastNativeSend) < 80*time.Millisecond {
+			return nil
+		}
 		text := a.composer.String()
 		if strings.TrimSpace(text) != "" || len(a.pendingImages) > 0 {
 			a.composer.Reset()
@@ -2094,6 +2155,9 @@ func (a *App) HandleKey(k tern.Key) error {
 	case k.Is("ctrl+y"), k.Is("ctrl+shift+z"):
 		a.composer.Redo()
 	case k.Is("backspace"):
+		if time.Since(a.lastNativeEdit) < 50*time.Millisecond {
+			return nil
+		}
 		if a.composer.Empty() && len(a.pendingImages) > 0 {
 			a.pendingImages = a.pendingImages[:len(a.pendingImages)-1]
 			return nil
@@ -2102,6 +2166,9 @@ func (a *App) HandleKey(k tern.Key) error {
 	case k.Is("alt+backspace"), k.Is("ctrl+backspace"), k.Is("ctrl+w"):
 		a.composer.DeleteRange(a.composer.PrevWord(), a.composer.cursor)
 	case k.Is("delete"):
+		if time.Since(a.lastNativeEdit) < 50*time.Millisecond {
+			return nil
+		}
 		a.composer.DeleteRange(a.composer.cursor, a.composer.NextChar())
 	case k.Is("alt+delete"), k.Is("ctrl+delete"), k.Is("alt+d"):
 		a.composer.DeleteRange(a.composer.cursor, a.composer.NextWord())
@@ -2138,8 +2205,14 @@ func (a *App) HandleKey(k tern.Key) error {
 			go a.HandleClipboardPaste(true)
 			return nil
 		}
+		if time.Since(a.lastNativeEdit) < 60*time.Millisecond {
+			return nil
+		}
 		a.composer.Insert(k.Text)
 	case k.Text != "" && !k.Ctrl && !k.Meta:
+		if time.Since(a.lastNativeEdit) < 60*time.Millisecond {
+			return nil
+		}
 		a.composer.Insert(k.Text)
 	default:
 		return nil
@@ -2277,6 +2350,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 
 	switch cmd {
 	case "config", "settings":
+		a.closeTransientPanelsLocked()
 		a.prefsModal.Open = true
 		return true
 
@@ -2337,6 +2411,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		return true
 
 	case "usage", "quota", "credits":
+		a.closeTransientPanelsLocked()
 		a.usageModal.Open = true
 		go a.RefreshAccountUsage(false)
 		return true
@@ -2368,6 +2443,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 	case "swarm":
 		// `/swarm board` opens the live 3-pane board locally; `/swarm <task>` forwards to `agy acp`!
 		if strings.EqualFold(arg, "board") {
+			a.closeTransientPanelsLocked()
 			a.swarm.SyncFromDisk(a.sessionID, a.opts.BrainRoots)
 			a.swarm.BoardOpen = true
 			return true
@@ -2383,6 +2459,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		return true
 
 	case "context", "ctx":
+		a.closeTransientPanelsLocked()
 		a.contextModal.Open = true
 		return true
 
@@ -2411,6 +2488,7 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		return true
 
 	case "help":
+		a.closeTransientPanelsLocked()
 		a.showShortcuts = true
 		return true
 
@@ -2578,6 +2656,7 @@ func (a *App) applyOptimisticOptionLocked(configID, value string) {
 // that typically takes ~9-13s on cold start).
 func (a *App) RefreshAccountUsage(force bool) {
 	a.mu.Lock()
+	a.closeTransientPanelsLocked()
 	a.usageModal.Open = true
 	if a.usageModal.Loading {
 		a.mu.Unlock()
@@ -2610,7 +2689,7 @@ func (a *App) RefreshAccountUsage(force bool) {
 
 	ctx, cancel := context.WithTimeout(a.ctx, 35*time.Second)
 	defer cancel()
-	out, err := pathutil.BackgroundCommandContext(ctx, bin, "usage", "--json").Output()
+	out, err := pathutil.RunHiddenOutput(ctx, "", bin, "usage", "--json")
 	if err != nil {
 		a.mu.Lock()
 		a.usageModal.Loading = false
@@ -2707,6 +2786,7 @@ func (a *App) OpenConfigPicker(configID, title string, icon ui.IconName, placeho
 		menu.Items = a.buildConfigChoicesLocked(configID)
 		menu.SelectCurrent()
 	}
+	a.closeTransientPanelsLocked()
 	a.picker = menu
 	a.mu.Unlock()
 	a.requestRedraw()
@@ -2739,14 +2819,16 @@ func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 	for _, ch := range opt.Options {
 		val := ch.Value
 		label := firstNonEmptyStr(ch.Name, ch.Value)
-		detail := ch.Description
-		if detail == "" && ch.Name != "" && ch.Name != ch.Value {
-			detail = ch.Value
+		detail := strings.TrimSpace(ch.Description)
+		var badges []string
+		if ch.Name != "" && ch.Value != "" && !strings.EqualFold(ch.Name, ch.Value) {
+			badges = append(badges, ch.Value)
 		}
 		out = append(out, PickerChoice{
 			ID:      val,
 			Label:   label,
 			Detail:  detail,
+			Badges:  badges,
 			Current: val == opt.CurrentValue,
 			OnPick: func() {
 				a.SetOptionByUser(opt.ID, val)
@@ -2767,6 +2849,7 @@ func (a *App) OpenResumePicker() {
 		Loading:     true,
 	}
 	a.mu.Lock()
+	a.closeTransientPanelsLocked()
 	a.picker = menu
 	a.mu.Unlock()
 	a.requestRedraw()
@@ -2853,7 +2936,11 @@ func (a *App) ResetToNewSession() {
 	a.artifactsStamp = 0
 	a.artifactModal = artifactModalState{}
 	a.prefsModal = prefsModalState{}
+	a.usageModal = usageModalState{}
 	a.contextModal = contextModalState{}
+	a.picker = nil
+	a.showShortcuts = false
+	a.completion.Close()
 	a.parentStack = nil
 	a.viewingSubagentLabel = ""
 	a.sessionID = ""
@@ -2990,7 +3077,7 @@ func (a *App) probeGitBranchAsync() {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 400*time.Millisecond)
 	defer cancel()
-	out, err := pathutil.BackgroundCommandContext(ctx, "git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	out, err := pathutil.RunHiddenOutput(ctx, cwd, "git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return
 	}
@@ -3056,38 +3143,20 @@ func (a *App) appendStructuredNoticeLocked(title, meta string, tone ui.Tone, chi
 	})
 }
 
-func (a *App) hasInlinePermissionCardLocked() bool {
-	if len(a.permQueue) == 0 {
+func (a *App) hasMountedPermToolLocked(toolCallID string) bool {
+	if toolCallID == "" {
 		return false
 	}
-	if a.swarm.BoardOpen || a.artifactModal.Open || a.prefsModal.Open || a.usageModal.Open || a.contextModal.Open || a.showShortcuts || a.picker != nil {
-		return false
-	}
-	tcID := a.permQueue[0].Req.ToolCall.ToolCallID
-	if tcID == "" {
-		return false
-	}
-	it, ok := a.toolIndex[tcID]
+	it, ok := a.toolIndex[toolCallID]
 	return ok && it != nil && it.Tool != nil
 }
 
 func (a *App) gitBranchLocked() string {
-	if time.Since(a.gitBranchChecked) < 10*time.Second {
-		return a.gitBranch
+	if time.Since(a.gitBranchChecked) >= 15*time.Second && strings.TrimSpace(a.cwd) != "" {
+		a.gitBranchChecked = time.Now()
+		go a.probeGitBranchAsync()
 	}
-	a.gitBranchChecked = time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	out, err := pathutil.BackgroundCommandContext(ctx, "git", "-C", a.cwd, "rev-parse", "--abbrev-ref", "HEAD").Output()
-	if err == nil {
-		b := strings.TrimSpace(string(out))
-		if b != "" && b != "HEAD" {
-			a.gitBranch = b
-			return b
-		}
-	}
-	a.gitBranch = ""
-	return ""
+	return a.gitBranch
 }
 
 func stringArg(args map[string]any, keys ...string) (string, bool) {
