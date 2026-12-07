@@ -592,3 +592,144 @@ func TestPersistedCustomTitlesPromptHistoryAndOpenResume(t *testing.T) {
 		t.Fatalf("LoadPromptHistory after PersistPromptHistory = %v, %v", hist, err)
 	}
 }
+
+func TestLogoutConcurrencyGuardAndTerminalLoginHint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	logoutEntered := make(chan struct{}, 2)
+	releaseLogout := make(chan struct{})
+	var logoutCalls atomic.Int32
+
+	loginEntered := make(chan struct{}, 2)
+	releaseLogin := make(chan struct{})
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:     ws,
+		HomeDir: home,
+		RunAgyCLI: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if slices.Equal(args, []string{"acp", "--login"}) {
+				loginEntered <- struct{}{}
+				<-releaseLogin
+				return []byte("Signed in"), nil
+			}
+			return nil, fmt.Errorf("unexpected cli args: %v", args)
+		},
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"protocolVersion": 1,
+								"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.25"},
+								"agentCapabilities": map[string]any{
+									"sessionCapabilities": map[string]any{"close": map[string]any{}},
+									"auth":                map[string]any{"logout": map[string]any{}},
+								},
+							},
+						})
+					case "session/new":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": "logout-guard-sess"},
+						})
+					case "session/close":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+					case "logout":
+						logoutCalls.Add(1)
+						go func(reqID any) {
+							logoutEntered <- struct{}{}
+							<-releaseLogout
+							send(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{}})
+						}(id)
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 2*time.Second, "session ready", func() bool {
+		return app.SessionID() == "logout-guard-sess"
+	})
+
+	// 1. Start first LogoutAccount; while it is in flight, a second concurrent LogoutAccount
+	// must return immediately without issuing a duplicate RPC.
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- app.LogoutAccount()
+	}()
+	select {
+	case <-logoutEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first LogoutAccount RPC")
+	}
+
+	if err := app.LogoutAccount(); err != nil {
+		t.Fatalf("concurrent LogoutAccount returned error: %v", err)
+	}
+	if logoutCalls.Load() != 1 {
+		t.Fatalf("expected concurrent LogoutAccount to be ignored while authInFlight, got %d RPC calls", logoutCalls.Load())
+	}
+	close(releaseLogout)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first LogoutAccount failed: %v", err)
+	}
+
+	// 2. LaunchTerminalLogin surfaces an immediate in-flight toast hint while agy acp --login runs.
+	loginDone := make(chan error, 1)
+	go func() {
+		loginDone <- app.LaunchTerminalLogin()
+	}()
+	select {
+	case <-loginEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LaunchTerminalLogin CLI call")
+	}
+	waitUntil(t, 2*time.Second, "terminal login in-flight toast visible", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		raw, _ := json.Marshal(wv.Layer)
+		return strings.Contains(string(raw), "agy acp --login")
+	})
+	close(releaseLogin)
+	if err := <-loginDone; err != nil {
+		t.Fatalf("LaunchTerminalLogin failed: %v", err)
+	}
+}

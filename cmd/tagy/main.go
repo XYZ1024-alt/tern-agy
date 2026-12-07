@@ -429,13 +429,56 @@ func ShouldAttemptTSP(agentBlockFlag bool, getenv func(string) string) bool {
 		getenv("TMUX") != ""
 }
 
+// StripTagyOnlyArgs removes tagy-internal flags (`--agent-block`, `--plain`,
+// `--open-resume`) before forwarding raw arguments to native `agy`, preserving
+// value-taking flag arguments and all arguments verbatim after `--`.
+func StripTagyOnlyArgs(args []string) []string {
+	takesValue := map[string]bool{
+		"r": true, "resume": true, "conversation": true,
+		"model": true, "effort": true, "mode": true,
+		"cwd": true, "add-dir": true, "log": true, "log-file": true,
+		"i": true, "prompt-interactive": true,
+		"agent": true, "project": true, "settings": true, "print-timeout": true,
+		"input-format": true, "output-format": true, "json-schema": true,
+		"p": true, "print": true, "prompt": true,
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			name := strings.TrimLeft(arg, "-")
+			hasEq := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+				hasEq = true
+			}
+			switch name {
+			case "agent-block", "plain", "open-resume":
+				continue
+			}
+			out = append(out, arg)
+			if !hasEq && takesValue[name] && i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
 func passthroughRawAgy(rawArgs []string) {
 	agyBin, err := pathutil.FindAgy()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agy: cannot locate real `agy` executable: %v\n", err)
 		os.Exit(127)
 	}
-	if err := execNativeAgy(agyBin, rawArgs); err != nil {
+	if err := execNativeAgy(agyBin, StripTagyOnlyArgs(rawArgs)); err != nil {
 		var exitErr interface{ ExitCode() int }
 		if errors.As(err, &exitErr) {
 			os.Exit(exitErr.ExitCode())

@@ -1445,3 +1445,151 @@ func TestParseMultiImageMessageChunkAndToolCallUpdate(t *testing.T) {
 		t.Fatalf("ExtractImages() = %+v, want 2 images", imgs)
 	}
 }
+
+func TestRelativeAddDirsResolvedAgainstCwd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	parent := t.TempDir()
+	wsDir := filepath.Join(parent, "ws")
+	sharedA := filepath.Join(parent, "shared-a")
+	sharedB := filepath.Join(parent, "shared-b")
+	for _, d := range []string{wsDir, sharedA, sharedB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noteFile := filepath.Join(sharedA, "readme.txt")
+	if err := os.WriteFile(noteFile, []byte("from-shared-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	clientInR, serverOutW := io.Pipe()
+	serverInR, clientOutW := io.Pipe()
+
+	var (
+		mu          sync.Mutex
+		newDirs     []string
+		resumeDirs  []string
+		fsReadReply string
+	)
+
+	client := acp.NewClientOverIO(ctx, clientInR, clientOutW, acp.Config{
+		Cwd:     wsDir,
+		AddDirs: []string{filepath.Join("..", "shared-a")},
+	})
+	defer client.Close()
+
+	go func() {
+		defer serverOutW.Close()
+		rd := bufio.NewReader(serverInR)
+		send := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverOutW.Write(append(b, '\n'))
+		}
+		extractDirs := func(p map[string]any) []string {
+			raw, _ := p["additionalDirectories"].([]any)
+			out := make([]string, 0, len(raw))
+			for _, item := range raw {
+				out = append(out, fmt.Sprint(item))
+			}
+			return out
+		}
+		var replyCh sync.Map
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(line, &msg) != nil {
+				continue
+			}
+			method, _ := msg["method"].(string)
+			id := msg["id"]
+			if method == "" && id != nil {
+				if v, ok := replyCh.Load(fmt.Sprint(id)); ok {
+					v.(chan map[string]any) <- msg
+				}
+				continue
+			}
+			params, _ := msg["params"].(map[string]any)
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.25"},
+						"agentCapabilities": map[string]any{
+							"sessionCapabilities": map[string]any{
+								"resume":                map[string]any{},
+								"additionalDirectories": map[string]any{},
+							},
+						},
+					},
+				})
+			case "session/new":
+				mu.Lock()
+				newDirs = extractDirs(params)
+				mu.Unlock()
+				go func(reqID any) {
+					ch := make(chan map[string]any, 1)
+					replyCh.Store("fs-rel", ch)
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      "fs-rel",
+						"method":  "fs/read_text_file",
+						"params":  map[string]any{"path": noteFile},
+					})
+					rep := <-ch
+					if res, ok := rep["result"].(map[string]any); ok {
+						mu.Lock()
+						fsReadReply, _ = res["content"].(string)
+						mu.Unlock()
+					}
+					send(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      reqID,
+						"result":  map[string]any{"sessionId": "sess-rel"},
+					})
+				}(id)
+			case "session/resume":
+				mu.Lock()
+				resumeDirs = extractDirs(params)
+				mu.Unlock()
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{"sessionId": params["sessionId"]},
+				})
+			}
+		}
+	}()
+
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if _, err := client.NewSession(ctx, wsDir); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	// AddDirectory and SetAdditionalDirectories also resolve relative paths against cfg.Cwd.
+	client.AddDirectory(filepath.Join("..", "shared-b"))
+	if _, err := client.ResumeSession(ctx, "sess-rel", wsDir); err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(newDirs, []string{sharedA}) {
+		t.Fatalf("session/new additionalDirectories = %v, want [%s]", newDirs, sharedA)
+	}
+	if fsReadReply != "from-shared-a" {
+		t.Fatalf("fs/read_text_file inside relative --add-dir got %q, want from-shared-a", fsReadReply)
+	}
+	if len(resumeDirs) != 2 || !slices.Contains(resumeDirs, sharedA) || !slices.Contains(resumeDirs, sharedB) {
+		t.Fatalf("session/resume additionalDirectories = %v, want [%s %s]", resumeDirs, sharedA, sharedB)
+	}
+}

@@ -261,6 +261,27 @@ func BuildACPArgs(cfg Config) []string {
 	return args
 }
 
+func resolveClientDir(dir, baseCwd string) string {
+	norm := pathutil.NormalizeACPPath(dir)
+	if norm == "" {
+		return ""
+	}
+	if !filepath.IsAbs(norm) {
+		if base := pathutil.NormalizeACPPath(baseCwd); base != "" {
+			if !filepath.IsAbs(base) {
+				if absBase, err := filepath.Abs(base); err == nil {
+					base = absBase
+				}
+			}
+			norm = filepath.Join(base, norm)
+		}
+		if abs, err := filepath.Abs(norm); err == nil {
+			norm = abs
+		}
+	}
+	return filepath.Clean(norm)
+}
+
 func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, stderr *ringBuffer, onEOF func() error) *Client {
 	if cfg.ClientName == "" {
 		cfg.ClientName = defaultClientName
@@ -270,11 +291,13 @@ func newClient(ctx context.Context, r io.Reader, w io.WriteCloser, cfg Config, s
 	}
 	var roots []string
 	var addDirs []string
-	if cfg.Cwd != "" {
-		roots = append(roots, pathutil.NormalizeACPPath(cfg.Cwd))
+	resolvedCwd := resolveClientDir(cfg.Cwd, "")
+	if resolvedCwd != "" {
+		cfg.Cwd = resolvedCwd
+		roots = append(roots, resolvedCwd)
 	}
 	for _, d := range cfg.AddDirs {
-		if norm := pathutil.NormalizeACPPath(d); norm != "" {
+		if norm := resolveClientDir(d, resolvedCwd); norm != "" {
 			roots = appendUniqueDir(roots, norm)
 			addDirs = appendUniqueDir(addDirs, norm)
 		}
@@ -415,9 +438,10 @@ func (c *Client) AuthMethods() []AuthMethod {
 }
 
 // AddDirectory registers an additional workspace root for both client FS
-// callbacks and ACP `additionalDirectories` session payloads.
+// callbacks and ACP `additionalDirectories` session payloads, resolving
+// relative paths against the client's working directory.
 func (c *Client) AddDirectory(dir string) {
-	norm := pathutil.NormalizeACPPath(dir)
+	norm := resolveClientDir(dir, c.cfg.Cwd)
 	if norm == "" {
 		return
 	}
@@ -428,11 +452,12 @@ func (c *Client) AddDirectory(dir string) {
 }
 
 // SetAdditionalDirectories replaces the tracked additional workspace roots and
-// grants client FS access to every directory in dirs.
+// grants client FS access to every directory in dirs, resolving relative paths
+// against the client's working directory.
 func (c *Client) SetAdditionalDirectories(dirs []string) {
 	var next []string
 	for _, d := range dirs {
-		if norm := pathutil.NormalizeACPPath(d); norm != "" {
+		if norm := resolveClientDir(d, c.cfg.Cwd); norm != "" {
 			next = appendUniqueDir(next, norm)
 			c.AllowRoot(norm)
 		}
@@ -457,12 +482,18 @@ func (c *Client) sessionAdditionalDirectories(cwd string) []string {
 	if !supported || len(dirs) == 0 {
 		return nil
 	}
+	baseCwd := cwd
+	if strings.TrimSpace(baseCwd) == "" {
+		baseCwd = c.cfg.Cwd
+	}
+	resolvedCwd := resolveClientDir(baseCwd, "")
 	var out []string
 	for _, d := range dirs {
-		if d == "" || !filepath.IsAbs(d) || pathutil.SameDir(d, cwd) {
+		resolved := resolveClientDir(d, resolvedCwd)
+		if resolved == "" || !filepath.IsAbs(resolved) || pathutil.SameDir(resolved, resolvedCwd) {
 			continue
 		}
-		out = appendUniqueDir(out, d)
+		out = appendUniqueDir(out, resolved)
 	}
 	return out
 }
@@ -580,15 +611,13 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 // it re-attaches the active session via `session/resume` without replaying
 // history so the new directory takes effect immediately.
 func (c *Client) AddSessionDirectory(ctx context.Context, sessionID, cwd, dir string) (*SessionState, error) {
-	norm := pathutil.NormalizeACPPath(dir)
+	baseCwd := cwd
+	if strings.TrimSpace(baseCwd) == "" {
+		baseCwd = c.cfg.Cwd
+	}
+	norm := resolveClientDir(dir, baseCwd)
 	if norm == "" {
 		return nil, errors.New("acp: directory path cannot be empty")
-	}
-	if !filepath.IsAbs(norm) && strings.TrimSpace(cwd) != "" {
-		norm = filepath.Join(pathutil.NormalizeACPPath(cwd), norm)
-	}
-	if abs, err := filepath.Abs(norm); err == nil {
-		norm = abs
 	}
 	c.AddDirectory(norm)
 

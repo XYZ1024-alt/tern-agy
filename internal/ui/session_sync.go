@@ -1383,6 +1383,7 @@ func (a *App) LaunchTerminalLogin() error {
 		return nil
 	}
 	a.authInFlight = true
+	a.enqueueToastLocked(ui.ToneInfo, "Launching Google sign-in via `agy acp --login` (or run it in a terminal if headless)…")
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -1409,6 +1410,21 @@ func (a *App) LaunchTerminalLogin() error {
 // LogoutAccount signs out via the ACP `logout` RPC, closing any active session
 // and surfacing auth recovery controls so the user can re-authenticate cleanly.
 func (a *App) LogoutAccount() error {
+	a.mu.Lock()
+	if a.authInFlight {
+		a.mu.Unlock()
+		return nil
+	}
+	a.authInFlight = true
+	a.mu.Unlock()
+	a.requestRedraw()
+	defer func() {
+		a.mu.Lock()
+		a.authInFlight = false
+		a.mu.Unlock()
+		a.requestRedraw()
+	}()
+
 	cl, err := a.ensureClient(a.ctx)
 	if err != nil {
 		a.pushToast("error", "Logout failed: "+truncateSingleLine(err.Error(), 90))

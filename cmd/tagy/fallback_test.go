@@ -126,3 +126,29 @@ func TestParseCLIArgsPreservesNativeValueFlags(t *testing.T) {
 		t.Fatalf("ExtraArgs = %v, want %v", cli.ExtraArgs, wantExtra)
 	}
 }
+
+func TestStripTagyOnlyArgs(t *testing.T) {
+	raw := []string{
+		"--agent-block",
+		"--settings", "/tmp/s.json",
+		"--plain",
+		"--open-resume=true",
+		"--project", "demo",
+		"--new-project",
+		"--",
+		"--agent-block",
+		"--plain",
+	}
+	got := StripTagyOnlyArgs(raw)
+	want := []string{
+		"--settings", "/tmp/s.json",
+		"--project", "demo",
+		"--new-project",
+		"--",
+		"--agent-block",
+		"--plain",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("StripTagyOnlyArgs = %v, want %v", got, want)
+	}
+}
