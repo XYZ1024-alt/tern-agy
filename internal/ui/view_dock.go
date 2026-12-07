@@ -19,6 +19,10 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 		dock = append(dock, planFull)
 	}
 
+	if swDock := a.buildSwarmDockLocked(); swDock != nil {
+		dock = append(dock, swDock)
+	}
+
 	if qNode := a.buildQueueNodeLocked(); qNode != nil {
 		dock = append(dock, qNode)
 	}
@@ -164,8 +168,10 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 					pair("Shift+Tab", "cycle mode"),
 					pair("Ctrl+V / Alt+V", "paste / image"),
 					pair("Ctrl+O", "expand traces & tools"),
+					pair("Alt+S / Alt+X", "Swarm Workspace / toggle bar"),
 					pair("!<cmd>", "local shell"),
-					pair("@file", "attach file"),
+					pair("@file / @agent", "attach file or mention worker"),
+					pair("/swarm board", "open live Swarm Workspace"),
 					pair("/model · /effort · /mode", "session config"),
 					pair("/usage · /context · /diff", "quota, context & git diff"),
 					pair("/skills · /mcp · /plugin · /agents", "skills & integrations"),
@@ -596,6 +602,34 @@ func (a *App) buildComposerExtrasLocked() tern.Element {
 		})
 	}
 
+	if a.swarm.Active {
+		swWorking := a.swarm.WorkingCount()
+		swTone := ui.ToneSuccess
+		swText := "swarm"
+		if swWorking > 0 {
+			swTone = ui.ToneAccent
+			swText = fmt.Sprintf("swarm · %d working", swWorking)
+		} else if n := a.swarm.ActiveWorkerCount(); n > 0 {
+			swText = fmt.Sprintf("swarm · %d active", n)
+		}
+		segs = append(segs, ui.Seg{
+			Common: ui.Common{
+				Key:   "swarm",
+				Tone:  swTone,
+				Title: "Open Swarm Workspace (Alt+S) · Alt+X toggles Swarm bar",
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.openSwarmWorkspaceLocked("")
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+			},
+			Icon:     ui.IconBranch,
+			Text:     swText,
+			Priority: 8,
+		})
+	}
+
 	if n := len(a.queue); n > 0 {
 		segs = append(segs, ui.Seg{
 			Common:   ui.Common{Key: "queued"},
@@ -621,6 +655,10 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 
 	if a.picker != nil {
 		layer = append(layer, a.buildPickerNodeLocked(a.picker))
+	}
+
+	if a.swarm.BoardOpen {
+		layer = append(layer, a.buildSwarmWorkspaceOverlayLocked())
 	}
 
 	for _, t := range a.toasts {

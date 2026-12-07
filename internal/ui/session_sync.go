@@ -236,6 +236,8 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.creatingSession = true
 	a.sessionID = targetSessionID
 	a.lastSessionID = ""
+	a.swarm.Reset()
+	a.swarm.SyncFromDisk(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots)
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -382,7 +384,11 @@ func (a *App) applySessionStateLocked(st *acp.SessionState) {
 		return
 	}
 	if st.SessionID != "" {
+		changedSID := a.sessionID != st.SessionID
 		a.sessionID = st.SessionID
+		if changedSID && a.swarm.InspectSessionID == "" {
+			a.swarm.SyncFromDisk(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots)
+		}
 	}
 	a.observeSessionCatalogLocked(st)
 	if len(st.ConfigOptions) > 0 {
@@ -1035,6 +1041,7 @@ func (a *App) ResetToNewSession() {
 	a.sessionID = ""
 	a.lastSessionID = ""
 	a.sessionName = ""
+	a.swarm.Reset()
 	a.usedTokens = 0
 	a.contextWindow = 0
 	a.queue = nil

@@ -85,6 +85,7 @@
 /* Spacing for tagy-specific Dock panels (width & centering come natively from Tern's `.sf-dock > .sf-col:not([data-role])`). */
 .sf-region[data-surface='tagy.chat'] :is(
 	.sf-row[data-role='tagy.dock.row'],
+	[data-role='tagy.swarm.dock'],
 	[data-role='tagy.questions'],
 	[data-role='tagy.elic.prompt'],
 	[data-role='tagy.shortcuts.hint']
@@ -194,4 +195,316 @@
 .sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.thumb.rm']:hover {
 	color: var(--t1);
 	background: var(--l2);
+}
+
+/* ============================================================================
+ * Agy-grade Swarm Dock Strip & Full-Screen Swarm Workspace (`Alt+S` / `Alt+X`)
+ * ============================================================================ */
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.dock'] {
+	width: 100%;
+	padding: 8px 12px;
+	border-radius: 12px;
+	background:
+		linear-gradient(135deg, color-mix(in oklab, var(--tagy-blue) 7%, var(--card, var(--well))), color-mix(in oklab, var(--tagy-cyan) 4%, var(--card, var(--well))));
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-blue) 22%, var(--l2));
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.dock.bar'] {
+	min-height: 26px;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.dock.workers'] {
+	padding-top: 8px;
+	margin-top: 4px;
+	box-shadow: inset 0 1px 0 var(--l1);
+	max-height: 216px;
+	overflow-y: auto;
+}
+
+/* Full-screen Swarm Workspace overlay shell */
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='tagy.swarm.workspace'] > .sf-ov-card {
+	border-radius: 14px;
+	overflow: hidden;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='tagy.swarm.workspace'] > .sf-ov-card > .sf-ov-head {
+	padding: 12px 18px;
+	box-shadow: inset 0 -1px 0 var(--l1);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-overlay[data-role='tagy.swarm.workspace'] > .sf-ov-card > .sf-ov-body {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	min-height: 0;
+	padding: 0;
+	gap: 0;
+	overflow: hidden;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.live.pill'] {
+	padding: 3px 9px;
+	border-radius: 999px;
+	background: color-mix(in oklab, var(--tagy-blue) 12%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-blue) 28%, transparent);
+	font: 11px/1.2 var(--mono);
+}
+
+/* Overview canvas */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.overview'] {
+	width: 100%;
+	max-width: 1120px;
+	margin: 0 auto;
+	padding: 20px 24px 32px;
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.hero'] {
+	padding: 20px 22px;
+	border-radius: 16px;
+	background:
+		radial-gradient(64% 90% at 88% 0%, color-mix(in oklab, var(--tagy-cyan) 10%, transparent) 0%, transparent 70%),
+		radial-gradient(56% 80% at 10% 100%, color-mix(in oklab, var(--tagy-blue) 10%, transparent) 0%, transparent 72%),
+		var(--card, var(--well));
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-blue) 22%, var(--l2));
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.hero.title'] {
+	font-size: 20px;
+	line-height: 1.28;
+	letter-spacing: -0.015em;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.hero.line'] {
+	font-size: 13.5px;
+	line-height: 1.5;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.section.head'] {
+	padding: 2px 2px 0;
+}
+
+/* Responsive 2-column Workstream Thread grid */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.threads'] {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	gap: 14px;
+	align-items: flex-start;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.threads'] > .sf-card[data-role='tagy.swarm.thread.card'] {
+	flex: 1 1 340px;
+	min-width: 0;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.swarm.thread.card'] {
+	border-radius: 14px;
+	box-shadow: inset 0 0 0 1px var(--l2);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.thread.member'],
+.sf-region[data-surface='tagy.chat'] :is(.sf-col, .sf-row)[data-role='tagy.swarm.highlight.row'],
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.attention.row'],
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.recent.row'] {
+	padding: 8px 10px;
+	border-radius: 10px;
+	cursor: pointer;
+	transition: background-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.thread.member']:hover,
+.sf-region[data-surface='tagy.chat'] :is(.sf-col, .sf-row)[data-role='tagy.swarm.highlight.row']:hover,
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.attention.row']:hover,
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.recent.row']:hover {
+	background: color-mix(in oklab, var(--t1) 5%, transparent);
+	box-shadow: inset 0 0 0 1px var(--l2);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.swarm.attention'] {
+	border-radius: 14px;
+	background: color-mix(in oklab, var(--tagy-amber) 7%, var(--card, var(--well)));
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-amber) 30%, var(--l2));
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.swarm.recent.card'] {
+	width: 100%;
+	max-width: 760px;
+	margin: 0 auto;
+	border-radius: 14px;
+}
+
+/* Screenshot Timeline Gallery */
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.shots'] {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	gap: 14px;
+	width: 100%;
+	align-items: stretch;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.shot.card'] {
+	flex: 1 1 240px;
+	max-width: 340px;
+	min-width: 0;
+	padding: 10px;
+	border-radius: 12px;
+	background: var(--card, var(--well));
+	box-shadow: inset 0 0 0 1px var(--l2);
+	cursor: pointer;
+	transition: transform 0.16s var(--out), box-shadow 0.16s var(--ease);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.shot.card']:hover {
+	transform: translateY(-1px);
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-blue) 45%, var(--l3));
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.shot.img'] :is(.sf-img-frame, .sf-img-card, img) {
+	width: 100%;
+	height: 150px;
+	object-fit: cover;
+	border-radius: 8px;
+	display: block;
+}
+
+/* Board Tab: Toolbar, Roster Sidebar, Message Stream, Quick Reply */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.board.root'] {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	min-height: 0;
+	gap: 0;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.toolbar'] {
+	padding: 9px 16px;
+	box-shadow: inset 0 -1px 0 var(--l1);
+	background: color-mix(in oklab, var(--well, var(--bg)) 55%, transparent);
+	flex: none;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.search'] {
+	width: clamp(180px, 24vw, 300px);
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.roster'] {
+	padding: 10px 10px 16px;
+	background: color-mix(in oklab, var(--well, var(--l1)) 42%, transparent);
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.roster.group'] {
+	padding: 10px 8px 3px;
+	font-size: 11px;
+	letter-spacing: 0.05em;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.roster.toggle'] {
+	padding: 8px 8px 3px;
+	font-size: 11px;
+	letter-spacing: 0.05em;
+	cursor: pointer;
+	border-radius: 8px;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.roster.toggle']:hover {
+	background: color-mix(in oklab, var(--t1) 4%, transparent);
+}
+
+.sf-region[data-surface='tagy.chat'] :is(.sf-col, .sf-row)[data-role='tagy.swarm.roster.item'],
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.agent.row'] {
+	padding: 7px 9px;
+	border-radius: 10px;
+	cursor: pointer;
+	transition: background-color 0.12s var(--ease), box-shadow 0.12s var(--ease);
+}
+
+.sf-region[data-surface='tagy.chat'] :is(.sf-col, .sf-row)[data-role='tagy.swarm.roster.item']:hover,
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.agent.row']:hover {
+	background: color-mix(in oklab, var(--t1) 5%, transparent);
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.stream'] {
+	padding: 16px 22px 20px;
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.msg'] {
+	padding: 10px 14px;
+	border-radius: 12px;
+	transition: background-color 0.12s var(--ease);
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.msg']:hover {
+	background: color-mix(in oklab, var(--t1) 3.5%, transparent);
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.msg.meta'] {
+	margin-bottom: 4px;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.msg.shot'] {
+	max-width: 280px;
+	padding: 8px;
+	border-radius: 10px;
+	background: var(--well, var(--l1));
+	box-shadow: inset 0 0 0 1px var(--l2);
+	cursor: pointer;
+}
+
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.msg.shot.img'] :is(.sf-img-frame, .sf-img-card, img) {
+	width: 100%;
+	max-height: 160px;
+	object-fit: cover;
+	border-radius: 6px;
+	display: block;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.swarm.replybar'] {
+	padding: 10px 16px 12px;
+	box-shadow: inset 0 1px 0 var(--l1);
+	background: color-mix(in oklab, var(--card, var(--bg)) 85%, transparent);
+	flex: none;
+}
+
+/* Agents Live Inspector */
+.sf-region[data-surface='tagy.chat'] [data-role='tagy.swarm.inspector'] {
+	padding: 18px 24px 28px;
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.inspector.head'] {
+	padding-bottom: 12px;
+	box-shadow: inset 0 -1px 0 var(--l1);
+}
+
+/* Screenshot Lightbox */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.lightbox'] {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	min-height: 0;
+	gap: 0;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.lightbox.stage'] {
+	flex: 1 1 auto;
+	min-height: 0;
+	padding: 18px 24px;
+	background: color-mix(in oklab, var(--well, var(--bg)) 70%, transparent);
+	box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.shot.card'] {
+		transition: none;
+	}
+	.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.shot.card']:hover {
+		transform: none;
+	}
 }

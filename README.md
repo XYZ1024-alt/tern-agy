@@ -2,7 +2,7 @@
 
 Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and Tern Surface Protocol (TSP) frontend for [Stencil Tern](https://stencil.so).
 
-`tern-agy` brings Tern's native `omp` chat experience to your installed `agy` CLI — seated glass composer, pixel-art rainbow `A` welcome lockup, top-edge context window meter, inline image thumbnails with zoom & annotation, native `ui.Questions` design interviews, streaming Markdown, folding reasoning traces, in-place tool approvals, subagent cards, and unified file diffs — while keeping 100% of your native `agy` OAuth credentials, `~/.gemini/antigravity-cli/settings.json` defaults, MCP servers, plugins, and custom `SKILL.md` skills untouched.
+`tern-agy` brings Tern's native `omp` chat experience to your installed `agy` CLI — seated glass composer, pixel-art rainbow `A` welcome lockup, top-edge context window meter, inline image thumbnails with zoom & annotation, Agy-grade live Swarm Workspace (`Overview`, `Board`, `Agents`), native `ui.Questions` design interviews, streaming Markdown, folding reasoning traces, in-place tool approvals, subagent cards, and unified file diffs — while keeping 100% of your native `agy` OAuth credentials, `~/.gemini/antigravity-cli/settings.json` defaults, MCP servers, plugins, and custom `SKILL.md` skills untouched.
 
 ![tern-agy native chat surface with inline diff and command cards in Tern](docs/preview.png)
 
@@ -27,6 +27,9 @@ Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and 
   - Paste screenshots (`Win+Shift+S`, Snipaste, browser *Copy image*), copied image files from Explorer/Finder/chat apps, workspace files (`@path`), or plain text directly with `Ctrl+V` (`Alt+V` forces image paste).
   - Renders 68×68 rounded thumbnails inside the composer (`omp.composer.chips`) with full-screen Tern `zoom` on click, right-click `Annotate` canvas support, hover `×` or `Backspace` removal, and `omp.user.images` previews in sent and resumed turns.
   - Anchored `/` command & `@file` autocomplete overlay above the composer plus `!<command>` local workspace shell execution (with Windows Job Object process-tree cleanup and `Esc` / `Ctrl+C` cancellation).
+- **Agy-Grade Live Swarm Workspace (`/swarm board`, `Alt+S`, `Alt+X`)**:
+  - Compact collapsible Swarm Dock strip (`Alt+X` hides/restores) with live active worker count, stacked avatars, and latest board update preview.
+  - Full-screen Swarm Workspace (`Alt+S` or `/swarm board` / `/swarm overview` / `/swarm agents`) with three views: **Overview** (Goal Hero, completion ring, Workstream Thread cards, Needs Attention alerts, Screenshot Timeline & Lightbox), **Board** (collapsible agent sidebar, rich `ui.Message` live stream, category & keyword search, smart folding for verbose briefs, and inline Quick Reply), and **Agents** (real-time worker `transcript.jsonl` tool trace inspector and one-click session switching).
 - **Zero-Interference Native `agy` Fidelity**:
   - Handles native `agy` client-side commands (`/usage`, `/context`, `/diff`, `/skills`, `/mcp`, `/plugin`, `/agents`, `/model`, `/effort`, `/mode`, `/resume`, `/continue`, `/fork`, `/rename`, `/add-dir`, `/new`, `/clear`, `/copy`, `/paste`, `/exit`) using lightweight inline transcript cards and root `ui.Picker` menus (zero modal bloat, zero hidden console window flashes on Windows), while passing every agent workflow (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, `/teamwork`, `/grill-me`, `/learn`, etc.) and `SKILL.md` skill 100% unmodified to `agy acp`.
   - Non-chat subcommands (`agy --version`, `agy usage`, `agy mcp`, `agy plugin`, `agy update`, `agy -p "..."`) and external terminals pass straight through to the real `agy` binary.
@@ -96,6 +99,8 @@ agy
 | `Shift+Tab` | Cycle live ACP Agent Modes (`Auto` → `Accept edits` → `Plan` → `Default`) |
 | `Tab` / `Up` / `Down` | Navigate and accept `/` command or `@file` autocomplete candidates |
 | `Ctrl+O` | Expand or collapse all reasoning traces, plans, and tool outputs |
+| `Alt+S` | Toggle the full-screen Swarm Workspace (`Overview` · `Board` · `Agents`) |
+| `Alt+X` | Hide or restore the Swarm status bar above the composer |
 | `!<command>` | Run a local shell command in the active workspace without an LLM turn |
 | `?` (when empty) | Toggle concise non-modal shortcuts & local commands hint |
 | `y` / `a` / `n` | Allow once, Always allow, or Deny an active in-place `ToolAsk` approval |
@@ -118,6 +123,7 @@ agy
 | `/rename <title>` | Rename the active conversation and terminal tab title |
 | `/add-dir <path>` | Grant the active session access to an additional workspace root directory |
 | `/diff` | Render uncommitted workspace `git diff` hunks inline via `ui.Diff` |
+| `/swarm board` · `overview` · `agents` | Open the live Swarm Workspace (`Alt+S`) directly to Board, Overview, or Agents |
 | `/skills [reload]` | Browse loaded `SKILL.md` & session skills in root `ui.Picker` (or rescan disk on `reload`) |
 | `/mcp [subcmd]` | List or manage configured MCP servers (`agy mcp`) inline |
 | `/plugin [subcmd]` | List or manage installed plugins (`agy plugin`) as an inline `ui.Table` card |
@@ -156,6 +162,9 @@ tern-agy/
         ├── view_transcript.go # Main region renderer (ui.Trace, ui.Tool, ui.Diff, ui.Agent, welcome lockup)
         ├── view_dock.go     #   Dock & Layer renderer (ui.Checklist, queue, working strip, omp.editor)
         ├── picker.go        #   Root Layer ui.Picker for /model, /effort, /mode & /resume
+        ├── swarm_store.go   #   Incremental Swarm disk sync (swarm/members/board/plan) & worker transcript tailing
+        ├── swarm_view.go    #   Agy-grade Swarm Dock strip & full-screen Overview / Board / Agents workspace
+        ├── swarm_keys.go    #   Swarm Workspace keyboard navigation, inline search & Quick Reply controller
         ├── elicitation.go   #   Unwrapped Dock ui.Questions & prompt row for ACP elicitations
         ├── completion.go    #   Anchored `/` command, SKILL.md & `@file` autocomplete
         ├── composer.go      #   UTF-16 multi-line buffer, undo/redo, history & token decorations

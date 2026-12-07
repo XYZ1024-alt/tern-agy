@@ -11,14 +11,18 @@ import (
 )
 
 // HandleKey routes keyboard input across:
-//  1. Active transcript tool permission (`ToolAsk`) shortcuts (`y`/`a`/`n`/`Enter`/`Esc`)
-//  2. Dock structured elicitation (`ui.Questions` / prompt row)
-//  3. Layer-root `ui.Picker` (`/model`, `/effort`, `/mode`, `/resume`)
-//  4. Global chords (`Ctrl+C`, `Ctrl+D`, `Ctrl+V`, `Alt+V`, `Ctrl+O`, `?` hint)
-//  5. Caret autocomplete popup (`/` commands & `@file`)
-//  6. Multi-line `Composer` editing
+//  1. Full-screen Swarm Workspace (`Alt+S` / `/swarm board`)
+//  2. Active transcript tool permission (`ToolAsk`) shortcuts (`y`/`a`/`n`/`Enter`/`Esc`)
+//  3. Dock structured elicitation (`ui.Questions` / prompt row)
+//  4. Layer-root `ui.Picker` (`/model`, `/effort`, `/mode`, `/resume`)
+//  5. Global chords (`Ctrl+C`, `Ctrl+D`, `Ctrl+V`, `Alt+V`, `Ctrl+O`, `Alt+S`, `Alt+X`, `?` hint)
+//  6. Caret autocomplete popup (`/` commands & `@file` / `@worker`)
+//  7. Multi-line `Composer` editing
 func (a *App) HandleKey(k tern.Key) error {
 	var restoreFocus bool
+	var swarmSubmitText string
+	var swarmOpenSessionID string
+	var swarmOpenSessionLabel string
 	a.mu.Lock()
 	defer func() {
 		a.mu.Unlock()
@@ -26,7 +30,37 @@ func (a *App) HandleKey(k tern.Key) error {
 		if restoreFocus {
 			a.focusComposer()
 		}
+		if swarmSubmitText != "" {
+			a.pushToast("info", "Sent message to swarm")
+			go a.SubmitPrompt(swarmSubmitText)
+		}
+		if swarmOpenSessionID != "" {
+			go a.JumpToSwarmSession(swarmOpenSessionID, swarmOpenSessionLabel)
+		}
 	}()
+
+	// 0. Full-screen Swarm Workspace overlay (`Alt+S` / `/swarm board`).
+	if a.swarm.BoardOpen {
+		if (a.swarm.SearchFocused || a.swarm.ReplyFocused) && (k.Is("ctrl+v") || k.Is("meta+v")) {
+			a.mu.Unlock()
+			txt := a.ReadClipboardText()
+			a.mu.Lock()
+			if !a.swarm.BoardOpen {
+				return nil
+			}
+			if txt != "" {
+				k = tern.Key{Name: "paste", Text: txt}
+			}
+		}
+		consumed, restore, submitTxt, openCID, openLbl := a.handleSwarmWorkspaceKeyLocked(k)
+		if consumed {
+			restoreFocus = restore
+			swarmSubmitText = submitTxt
+			swarmOpenSessionID = openCID
+			swarmOpenSessionLabel = openLbl
+			return nil
+		}
+	}
 
 	// 1. Transcript `ui.Tool` (`ToolAsk`) permission confirmation shortcuts.
 	if len(a.permQueue) > 0 {
@@ -138,6 +172,24 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.expandAll = !a.expandAll
 		clear(a.foldOverrides)
 		a.bumpViewCacheLocked()
+		return nil
+
+	case k.Is("alt+s"):
+		a.openSwarmWorkspaceLocked("")
+		return nil
+
+	case k.Is("alt+x"):
+		if a.swarm.Active {
+			a.swarm.Hidden = !a.swarm.Hidden
+			if a.swarm.Hidden {
+				a.swarm.WorkersExpanded = false
+				a.enqueueToastLocked(ui.ToneInfo, "Swarm bar hidden (Alt+X to restore)")
+			} else {
+				a.enqueueToastLocked(ui.ToneInfo, "Swarm bar restored")
+			}
+		} else {
+			a.enqueueToastLocked(ui.ToneInfo, "No active swarm bar in this conversation (press Alt+S for Swarm Workspace)")
+		}
 		return nil
 
 	case empty && k.Text == "?" && !k.Ctrl && !k.Alt && !k.Meta:

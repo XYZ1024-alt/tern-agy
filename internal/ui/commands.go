@@ -114,6 +114,20 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		a.StartAgentsCardLocked(arg)
 		return true
 
+	case "swarm":
+		switch strings.ToLower(arg) {
+		case "board", "pane":
+			a.openSwarmWorkspaceLocked(SwarmTabBoard)
+			return true
+		case "overview":
+			a.openSwarmWorkspaceLocked(SwarmTabOverview)
+			return true
+		case "agents", "workers", "roster":
+			a.openSwarmWorkspaceLocked(SwarmTabAgents)
+			return true
+		}
+		return false
+
 	case "diff":
 		a.StartWorkspaceDiffLocked("")
 		return true

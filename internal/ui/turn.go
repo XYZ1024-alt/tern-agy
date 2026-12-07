@@ -655,6 +655,12 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 	}
 
 	populateToolPresentation(e, tc, a.cwd)
+	if strings.EqualFold(e.Name, "swarm") {
+		a.swarm.ObserveToolCall(tc.Args)
+		if effSID := a.swarm.EffectiveSessionID(a.sessionID); effSID != "" {
+			a.swarm.SyncFromDisk(effSID, a.opts.HomeDir, a.opts.BrainRoots)
+		}
+	}
 	if e.IsSubagent {
 		item.Kind = ItemSubagent
 	}

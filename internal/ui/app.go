@@ -40,6 +40,7 @@ type BackendStarter func(ctx context.Context, cfg acp.Config) (*acp.Client, erro
 type Options struct {
 	Cwd             string
 	HomeDir         string
+	BrainRoots      []string
 	AddDirs         []string
 	Sandbox         bool
 	SkipPermissions bool
@@ -151,6 +152,7 @@ type App struct {
 	composer       Composer
 	completion     CompletionState
 	picker         *PickerMenu
+	swarm          SwarmState
 	showShortcuts  bool
 	toasts         []toastNotice
 	toastSeq       int
@@ -227,6 +229,7 @@ func NewApp(parent context.Context, opts Options) *App {
 		modeLabel:       prettyModeName(prefMode),
 		toolIndex:       make(map[string]*TurnItem),
 		foldOverrides:   make(map[string]bool),
+		swarm:           newSwarmState(),
 		autoFold:        true,
 		lastAct:         Activity{State: "idle"},
 	}
@@ -398,12 +401,20 @@ func (a *App) bumpViewCacheLocked() {
 func (a *App) isComposerActiveLocked() bool {
 	return len(a.permQueue) == 0 &&
 		len(a.elicQueue) == 0 &&
-		a.picker == nil
+		a.picker == nil &&
+		!a.swarm.BoardOpen
 }
 
 func (a *App) closeTransientPanelsLocked() {
 	if a.picker != nil {
 		a.picker = nil
+		a.forceFocus = true
+	}
+	if a.swarm.BoardOpen {
+		a.swarm.BoardOpen = false
+		a.swarm.SearchFocused = false
+		a.swarm.ReplyFocused = false
+		a.swarm.LightboxIndex = -1
 		a.forceFocus = true
 	}
 	a.showShortcuts = false
@@ -412,6 +423,16 @@ func (a *App) closeTransientPanelsLocked() {
 
 func (a *App) activeFocusTargetLocked() string {
 	switch {
+	case a.swarm.BoardOpen:
+		if a.swarm.Tab == SwarmTabBoard && a.swarm.LightboxIndex < 0 {
+			if a.swarm.SearchFocused {
+				return swarmSearchInputID
+			}
+			if a.swarm.ReplyFocused {
+				return swarmReplyInputID
+			}
+		}
+		return ""
 	case len(a.permQueue) > 0:
 		return ""
 	case len(a.elicQueue) > 0:
@@ -453,7 +474,8 @@ func (a *App) renderLoop() {
 			a.mu.Lock()
 			pruned := a.pruneToastsLocked(time.Now())
 			a.mu.Unlock()
-			if !pruned {
+			swarmChanged := a.pollSwarmUnlocked()
+			if !pruned && !swarmChanged {
 				continue
 			}
 		case <-a.redraw:

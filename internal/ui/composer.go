@@ -137,9 +137,19 @@ func (c *Composer) Decor() []ui.Decor {
 				cmdEnd++
 			}
 			if cmdEnd > firstNonSpace+1 && !strings.ContainsRune(string(c.text[firstNonSpace+1:cmdEnd]), '/') {
+				hlEnd := cmdEnd
+				if strings.EqualFold(string(c.text[firstNonSpace:cmdEnd]), "/swarm") {
+					rest := string(c.text[cmdEnd:])
+					for _, sub := range []string{" board", " overview", " agents", " workers"} {
+						if len(rest) >= len(sub) && strings.EqualFold(rest[:len(sub)], sub) && (len(rest) == len(sub) || unicode.IsSpace(c.text[cmdEnd+len(sub)])) {
+							hlEnd = cmdEnd + len(sub)
+							break
+						}
+					}
+				}
 				out = append(out, ui.Decor{
 					From: offsets[firstNonSpace],
-					To:   offsets[cmdEnd],
+					To:   offsets[hlEnd],
 					S:    "accent strong",
 				})
 			}

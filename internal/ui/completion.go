@@ -95,6 +95,7 @@ var LocalUICommands = []BuiltinCommandSpec{
 	{Name: "add-dir", Hint: "<path>", Description: "Allow the active session to access an additional directory", TakesArg: true},
 	{Name: "diff", Description: "Show uncommitted workspace Git changes inline"},
 	{Name: "skills", Hint: "[reload]", Description: "Browse available SKILL.md skills or reload from disk"},
+	{Name: "swarm board", Hint: "Alt+S", Description: "Open the live Swarm Workspace (Overview, Board, and Agents)"},
 	{Name: "mcp", Hint: "[subcmd]", Description: "List or manage configured MCP servers via agy mcp"},
 	{Name: "plugin", Hint: "[subcmd]", Description: "List or manage installed plugins via agy plugin"},
 	{Name: "agents", Description: "List configured custom agents via agy agents"},
@@ -193,7 +194,34 @@ func MatchCommandCompletions(prefix string, dynamic []BuiltinCommandSpec) []Comp
 func (a *App) refreshCompletionLocked(force bool) {
 	tok, start := a.composer.ActiveToken()
 	fullBuf := a.composer.String()
+	lowerBuf := strings.ToLower(fullBuf)
 	switch {
+	case strings.HasPrefix(lowerBuf, "/swarm ") && start == len("/swarm ") && !strings.ContainsAny(fullBuf[len("/swarm "):], " \t\n"):
+		q := strings.ToLower(tok)
+		subSpecs := []CompletionItem{
+			{Label: "/swarm board", Detail: "Open the live Swarm Board message stream", Hint: "Alt+S", Replacement: "board"},
+			{Label: "/swarm overview", Detail: "Open the Swarm Overview (Goal, Workstreams & Screenshots)", Hint: "Alt+S", Replacement: "overview"},
+			{Label: "/swarm agents", Detail: "Inspect Swarm agents and live worker tool traces", Hint: "Alt+S", Replacement: "agents"},
+		}
+		var items []CompletionItem
+		for _, it := range subSpecs {
+			if q == "" || strings.HasPrefix(it.Replacement, q) {
+				items = append(items, it)
+			}
+		}
+		if len(items) == 0 {
+			a.completion.Close()
+			return
+		}
+		if a.completion.Query != fullBuf {
+			a.completion.Sel = 0
+		} else {
+			a.completion.Sel = min(a.completion.Sel, len(items)-1)
+		}
+		a.completion.Kind = "command"
+		a.completion.Query = fullBuf
+		a.completion.Items = items
+
 	case start == 0 && strings.HasPrefix(tok, "/") && !strings.ContainsAny(fullBuf, " \t\n"):
 		dyn := make([]BuiltinCommandSpec, 0, len(a.commands)+len(a.localSkills))
 		for _, c := range a.commands {
@@ -231,12 +259,31 @@ func (a *App) refreshCompletionLocked(force bool) {
 		a.completion.Items = items
 
 	case strings.HasPrefix(tok, "@") && (len(tok) >= 1 || force):
-		items := a.files.Match(a.cwd, tok, func() {
+		q := strings.ToLower(strings.TrimPrefix(tok, "@"))
+		var memberItems []CompletionItem
+		if a.swarm.Active && len(a.swarm.Members) > 0 {
+			for _, m := range a.swarm.Members {
+				if m.Killed {
+					continue
+				}
+				if q != "" && !strings.Contains(strings.ToLower(m.Name), q) {
+					continue
+				}
+				memberItems = append(memberItems, CompletionItem{
+					Label:       "@" + m.Name,
+					Detail:      firstNonEmptyStr(m.Task, "Message swarm "+m.Role),
+					Hint:        "swarm · " + m.Status,
+					Replacement: "@" + m.Name + " ",
+				})
+			}
+		}
+		fileItems := a.files.Match(a.cwd, tok, func() {
 			a.mu.Lock()
 			a.refreshCompletionLocked(false)
 			a.mu.Unlock()
 			a.requestRedraw()
 		})
+		items := append(memberItems, fileItems...)
 		if len(items) == 0 {
 			a.completion.Close()
 			return
@@ -275,7 +322,11 @@ func (a *App) buildCompletionOverlayLocked() tern.Element {
 	for i, c := range a.completion.Items {
 		icon := ui.IconSparkle
 		if a.completion.Kind == "file" {
-			icon = ui.IconFileCode
+			if strings.HasPrefix(c.Label, "@") {
+				icon = ui.IconBranch
+			} else {
+				icon = ui.IconFileCode
+			}
 		} else if strings.HasPrefix(c.Label, "/") {
 			icon = ui.IconTerminal
 		}

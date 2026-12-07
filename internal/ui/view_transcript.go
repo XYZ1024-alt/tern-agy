@@ -1044,9 +1044,23 @@ func (a *App) buildSubagentNodeLocked(key string, t *ToolEntry) tern.Element {
 		collapsed = !ov
 	}
 
+	var onClick func(*tern.Action)
+	var titleTip string
+	if strings.EqualFold(t.Name, "swarm") {
+		titleTip = "Open Swarm Workspace (Alt+S)"
+		onClick = func(*tern.Action) {
+			a.mu.Lock()
+			a.openSwarmWorkspaceLocked("")
+			a.mu.Unlock()
+			a.requestRedraw()
+		}
+	}
+
 	return ui.Agent{
 		Common: ui.Common{
-			Key: key,
+			Key:     key,
+			Title:   titleTip,
+			OnClick: onClick,
 			OnToggle: func(ev *tern.Toggle) {
 				a.mu.Lock()
 				a.foldOverrides[key] = !ev.Collapsed

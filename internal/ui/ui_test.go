@@ -506,7 +506,7 @@ func TestCompletionLocalCommandsLiveACPAndSkills(t *testing.T) {
 	wantLocal := []string{
 		"model", "effort", "mode", "usage", "context",
 		"resume", "continue", "fork", "rename", "add-dir",
-		"diff", "skills", "mcp", "plugin", "agents",
+		"diff", "skills", "swarm board", "mcp", "plugin", "agents",
 		"new", "clear", "copy", "paste", "exit",
 	}
 	if len(ui.LocalUICommands) != len(wantLocal) {
@@ -1071,7 +1071,6 @@ func TestStrictEightLocalCommandsAndFullACPPassthrough(t *testing.T) {
 		"/plan refactor ui",
 		"/compact",
 		"/swarm fix tests",
-		"/swarm board",
 		"/teamwork build v2",
 		"/grill-me api design",
 		"/boost optimize",
