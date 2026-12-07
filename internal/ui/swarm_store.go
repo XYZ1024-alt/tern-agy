@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	swarmTranscriptTailBytes = 96 * 1024
-	swarmMaxRecentSteps      = 14
-	swarmMaxRecentSwarms     = 8
+	swarmTranscriptTailBytes   = 96 * 1024
+	swarmMaxRecentSteps        = 14
+	swarmMaxRecentSwarms       = 8
+	swarmMaxMentionSuggestions = 6
 )
 
 // SwarmTab identifies the top-level view inside the Swarm workspace overlay.
@@ -190,24 +191,32 @@ type SwarmState struct {
 	WorkersExpanded bool
 
 	// Full-screen workspace (`Alt+S` / `/swarm board`) UI state:
-	BoardOpen         bool
-	Tab               string // SwarmTabOverview | SwarmTabBoard | SwarmTabAgents
-	TabChosenByUser   bool
-	RosterCollapsed   bool
-	ShowRetiredRoster bool
-	Follow            bool
-	FilterMember      string
-	FilterKind        string // SwarmFilterAll | SwarmFilterUpdates | SwarmFilterBriefs | SwarmFilterDone
-	SearchQuery       string
-	SearchFocused     bool
-	ReplyDraft        string
-	ReplyFocused      bool
-	SelectedAgent     string
-	HighlightSeq      int
-	ExpandedPosts     map[int]bool
-	LightboxIndex     int // -1 when closed
-	SplitSizes        []float64
-	AgentSplitSizes   []float64
+	BoardOpen             bool
+	Tab                   string // SwarmTabOverview | SwarmTabBoard | SwarmTabAgents
+	TabChosenByUser       bool
+	RosterCollapsed       bool
+	ShowRetiredRoster     bool
+	Follow                bool
+	FilterMember          string
+	FilterKind            string // SwarmFilterAll | SwarmFilterUpdates | SwarmFilterBriefs | SwarmFilterDone
+	SearchBuf             Composer
+	SearchLastNativeEdit  time.Time
+	SearchFocused         bool
+	ReplyBuf              Composer
+	ReplyLastNativeEdit   time.Time
+	ReplyFocused          bool
+	ReplyMentionItems     []SwarmMember
+	ReplyMentionSel       int
+	ReplyMentionDismissed bool
+	SelectedAgent         string
+	HighlightSeq          int
+	ExpandedPosts         map[int]bool
+	LightboxIndex         int // -1 when closed
+	SplitSizes            []float64
+	AgentSplitSizes       []float64
+
+	// Active workspace directory allowed alongside brainRoots for board screenshots:
+	WorkspaceDir string
 
 	// Optional external swarm preview when inspecting a swarm from another session:
 	InspectSessionID string
@@ -244,7 +253,140 @@ func newSwarmState() SwarmState {
 
 // Reset clears active swarm data while keeping a clean initialized state.
 func (s *SwarmState) Reset() {
+	ws := s.WorkspaceDir
 	*s = newSwarmState()
+	s.WorkspaceDir = ws
+}
+
+// SearchQuery returns the current board search text.
+func (s *SwarmState) SearchQuery() string {
+	return s.SearchBuf.String()
+}
+
+// SetSearchQuery replaces the board search buffer with single-line text.
+func (s *SwarmState) SetSearchQuery(q string) {
+	s.SearchBuf.Set(singleLineSanitize(q))
+}
+
+// ClearSearchQuery clears the board search buffer.
+func (s *SwarmState) ClearSearchQuery() {
+	s.SearchBuf.Reset()
+}
+
+// ReplyDraft returns the current Quick Reply draft text.
+func (s *SwarmState) ReplyDraft() string {
+	return s.ReplyBuf.String()
+}
+
+// SetReplyDraft replaces the Quick Reply draft with single-line text.
+func (s *SwarmState) SetReplyDraft(draft string) {
+	s.ReplyBuf.Set(singleLineSanitize(draft))
+	s.ReplyMentionDismissed = false
+	s.CloseReplyMentions()
+}
+
+// ClearReplyDraft clears the Quick Reply draft and closes any active mention popup.
+func (s *SwarmState) ClearReplyDraft() {
+	s.ReplyBuf.Reset()
+	s.ReplyMentionDismissed = false
+	s.CloseReplyMentions()
+}
+
+// ReplyMentionsOpen reports whether the Quick Reply @worker completion list is visible.
+func (s *SwarmState) ReplyMentionsOpen() bool {
+	return len(s.ReplyMentionItems) > 0
+}
+
+// CloseReplyMentions clears the active Quick Reply @worker completion list.
+func (s *SwarmState) CloseReplyMentions() {
+	s.ReplyMentionItems = nil
+	s.ReplyMentionSel = 0
+}
+
+// RefreshReplyMentions updates active swarm member completions for the `@...`
+// token immediately preceding the Quick Reply caret.
+func (s *SwarmState) RefreshReplyMentions() {
+	if !s.ReplyFocused || s.ReplyMentionDismissed {
+		s.CloseReplyMentions()
+		return
+	}
+	tok, _ := s.ReplyBuf.ActiveToken()
+	if !strings.HasPrefix(tok, "@") || strings.ContainsAny(tok, "/\\.") {
+		s.CloseReplyMentions()
+		return
+	}
+	prefix := strings.ToLower(strings.TrimPrefix(tok, "@"))
+
+	var prevSelected string
+	if s.ReplyMentionSel >= 0 && s.ReplyMentionSel < len(s.ReplyMentionItems) {
+		prevSelected = s.ReplyMentionItems[s.ReplyMentionSel].Name
+	}
+
+	var prefixHits, subHits []SwarmMember
+	for _, m := range s.Members {
+		if m.Killed || strings.TrimSpace(m.Name) == "" {
+			continue
+		}
+		lower := strings.ToLower(m.Name)
+		switch {
+		case prefix == "" || strings.HasPrefix(lower, prefix):
+			prefixHits = append(prefixHits, m)
+		case strings.Contains(lower, prefix):
+			subHits = append(subHits, m)
+		}
+	}
+
+	matches := append(prefixHits, subHits...)
+	if len(matches) > swarmMaxMentionSuggestions {
+		matches = matches[:swarmMaxMentionSuggestions]
+	}
+	if len(matches) == 0 {
+		s.CloseReplyMentions()
+		return
+	}
+
+	s.ReplyMentionItems = matches
+	s.ReplyMentionSel = 0
+	if prevSelected != "" {
+		for i, m := range matches {
+			if strings.EqualFold(m.Name, prevSelected) {
+				s.ReplyMentionSel = i
+				break
+			}
+		}
+	}
+}
+
+// AcceptReplyMention inserts `@<name> ` for the selected mention candidate into ReplyBuf.
+func (s *SwarmState) AcceptReplyMention() bool {
+	if len(s.ReplyMentionItems) == 0 {
+		return false
+	}
+	idx := max(0, min(s.ReplyMentionSel, len(s.ReplyMentionItems)-1))
+	chosen := s.ReplyMentionItems[idx]
+	s.ReplyBuf.ReplaceActiveToken("@" + chosen.Name + " ")
+	s.CloseReplyMentions()
+	s.ReplyMentionDismissed = false
+	return true
+}
+
+// SetWorkspaceDir sets the active workspace directory permitted alongside
+// brainRoots when resolving `Screenshot:` entries from the board.
+func (s *SwarmState) SetWorkspaceDir(dir string) {
+	clean := strings.TrimSpace(dir)
+	if clean != "" {
+		clean = filepath.Clean(clean)
+	}
+	if s.WorkspaceDir != clean {
+		s.WorkspaceDir = clean
+		s.boardStamp = fileStamp{}
+	}
+}
+
+// SyncFromDiskWithWorkspace updates WorkspaceDir and syncs swarm files from disk.
+func (s *SwarmState) SyncFromDiskWithWorkspace(sessionID, homeDir string, extraBrainRoots []string, workspaceDir string) bool {
+	s.SetWorkspaceDir(workspaceDir)
+	return s.SyncFromDisk(sessionID, homeDir, extraBrainRoots)
 }
 
 // EffectiveSessionID returns the swarm session currently being tracked (either
@@ -334,7 +476,7 @@ func (s *SwarmState) MemberByName(name string) (SwarmMember, bool) {
 // FilteredPosts returns board posts matching the active member, kind, and search filters.
 func (s *SwarmState) FilteredPosts() []SwarmPost {
 	memberFilter := strings.ToLower(strings.TrimSpace(s.FilterMember))
-	query := strings.ToLower(strings.TrimSpace(s.SearchQuery))
+	query := strings.ToLower(strings.TrimSpace(s.SearchBuf.String()))
 	kindFilter := s.FilterKind
 	if kindFilter == "" {
 		kindFilter = SwarmFilterAll
@@ -500,7 +642,7 @@ func (s *SwarmState) ObserveToolCall(args map[string]any) {
 			mentions := make([]string, len(names))
 			copy(mentions, names)
 			txt := fmt.Sprintf("@%s %s", strings.Join(names, " @"), brief)
-			s.Posts = append(s.Posts, buildSwarmPost(s.LatestSeq, "coordinator", "brief", txt, time.Now().Format("15:04:05"), nil))
+			s.Posts = append(s.Posts, buildSwarmPost(s.LatestSeq, "coordinator", "brief", txt, time.Now().Format("15:04:05"), nil, ""))
 		}
 		s.reconcileDerivedFields()
 
@@ -651,7 +793,7 @@ func (s *SwarmState) SyncFromDisk(sessionID, homeDir string, extraBrainRoots []s
 
 	boardPath := filepath.Join(dir, "board.jsonl")
 	if st, ok := statStamp(boardPath); ok && st != s.boardStamp {
-		if posts, err := readBoardJSONL(boardPath, roots, s.Members); err == nil {
+		if posts, err := readBoardJSONL(boardPath, roots, s.WorkspaceDir, s.Members); err == nil {
 			s.Posts = posts
 			s.boardStamp = st
 			if len(posts) > 0 {
@@ -929,7 +1071,7 @@ func (a *App) pollSwarmUnlocked() bool {
 	if swarmDiskChanged {
 		a.mu.Lock()
 		if a.swarm.EffectiveSessionID(a.sessionID) == effSID {
-			if a.swarm.SyncFromDisk(effSID, a.opts.HomeDir, a.opts.BrainRoots) {
+			if a.swarm.SyncFromDiskWithWorkspace(effSID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd) {
 				changed = true
 			}
 		}
@@ -1265,17 +1407,17 @@ func readMembersJSON(path string) (title string, members []SwarmMember, err erro
 	return strings.TrimSpace(doc.Title), out, nil
 }
 
-func readBoardJSONL(path string, brainRoots []string, members []SwarmMember) ([]SwarmPost, error) {
+func readBoardJSONL(path string, brainRoots []string, workspaceDir string, members []SwarmMember) ([]SwarmPost, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	convByAgent := make(map[string]string, len(members))
-	for _, m := range members {
-		if m.ConversationID != "" {
-			convByAgent[strings.ToLower(m.Name)] = m.ConversationID
-		}
+	allowedDirs := make([]string, 0, len(brainRoots)+1)
+	allowedDirs = append(allowedDirs, brainRoots...)
+	if ws := strings.TrimSpace(workspaceDir); ws != "" {
+		allowedDirs = append(allowedDirs, ws)
 	}
+	_ = members
 
 	var posts []SwarmPost
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -1296,23 +1438,15 @@ func readBoardJSONL(path string, brainRoots []string, members []SwarmMember) ([]
 			continue
 		}
 		agent := firstNonEmptyStr(item.Agent, "agent")
-		var allowedDirs []string
-		if cid := convByAgent[strings.ToLower(agent)]; cid != "" {
-			for _, r := range brainRoots {
-				allowedDirs = append(allowedDirs, filepath.Join(r, cid))
-			}
-		} else {
-			allowedDirs = brainRoots
-		}
-		posts = append(posts, buildSwarmPost(item.Seq, agent, item.Kind, item.Text, item.Time, allowedDirs))
+		posts = append(posts, buildSwarmPost(item.Seq, agent, item.Kind, item.Text, item.Time, allowedDirs, workspaceDir))
 	}
 	return posts, nil
 }
 
-func buildSwarmPost(seq int, agent, kind, text, rawTime string, allowedShotDirs []string) SwarmPost {
+func buildSwarmPost(seq int, agent, kind, text, rawTime string, allowedShotDirs []string, workspaceDir string) SwarmPost {
 	mentions := extractBoardMentions(text)
 	clockTime := shortClockOrStamp(rawTime)
-	shots, displayText := extractPostScreenshots(seq, agent, clockTime, text, allowedShotDirs)
+	shots, displayText := extractPostScreenshots(seq, agent, clockTime, text, allowedShotDirs, workspaceDir)
 	lower := strings.ToLower(text)
 	done := strings.Contains(lower, "[done]")
 	blocked := !done && !strings.EqualFold(kind, "brief") && isBlockedPostText(lower)
@@ -1355,9 +1489,10 @@ func isBlockedPostText(lowerText string) bool {
 	return false
 }
 
-// extractPostScreenshots parses `Screenshot: <absolute path> | <caption>` lines
-// emitted per Antigravity's `swarm_pane` specification.
-func extractPostScreenshots(seq int, agent, clockTime, text string, allowedDirs []string) ([]SwarmScreenshot, string) {
+// extractPostScreenshots parses `Screenshot: <path> | <caption>` lines
+// emitted per Antigravity's `swarm_pane` specification, confining targets
+// strictly within `allowedDirs` after resolving symlinks.
+func extractPostScreenshots(seq int, agent, clockTime, text string, allowedDirs []string, workspaceDir string) ([]SwarmScreenshot, string) {
 	lines := strings.Split(text, "\n")
 	var shots []SwarmScreenshot
 	kept := make([]string, 0, len(lines))
@@ -1381,12 +1516,15 @@ func extractPostScreenshots(seq int, agent, clockTime, text string, allowedDirs 
 			kept = append(kept, line)
 			continue
 		}
+		if !filepath.IsAbs(normPath) {
+			if strings.TrimSpace(workspaceDir) == "" {
+				kept = append(kept, line)
+				continue
+			}
+			normPath = filepath.Join(workspaceDir, filepath.FromSlash(normPath))
+		}
 		absPath, err := filepath.Abs(normPath)
 		if err != nil {
-			kept = append(kept, line)
-			continue
-		}
-		if len(allowedDirs) > 0 && !isPathWithinAnyDir(absPath, allowedDirs) {
 			kept = append(kept, line)
 			continue
 		}
@@ -1395,23 +1533,35 @@ func extractPostScreenshots(seq int, agent, clockTime, text string, allowedDirs 
 			kept = append(kept, line)
 			continue
 		}
+		if !isPathWithinAnyDir(absPath, allowedDirs) {
+			kept = append(kept, line)
+			continue
+		}
+		resolvedPath, err := filepath.EvalSymlinks(filepath.Clean(absPath))
+		if err != nil {
+			kept = append(kept, line)
+			continue
+		}
 		shots = append(shots, SwarmScreenshot{
 			ID:       fmt.Sprintf("shot_%d_%d", seq, len(shots)),
 			Seq:      seq,
 			Agent:    agent,
 			Time:     clockTime,
-			Path:     absPath,
-			Caption:  firstNonEmptyStr(caption, filepath.Base(absPath)),
-			MimeType: imageMimeTypeForExt(filepath.Ext(absPath)),
+			Path:     resolvedPath,
+			Caption:  firstNonEmptyStr(caption, filepath.Base(resolvedPath)),
+			MimeType: imageMimeTypeForExt(filepath.Ext(resolvedPath)),
 		})
 	}
 	return shots, strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func isPathWithinAnyDir(path string, dirs []string) bool {
-	cleanPath := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil {
-		cleanPath = resolved
+	if len(dirs) == 0 {
+		return false
+	}
+	cleanPath, err := filepath.EvalSymlinks(filepath.Clean(path))
+	if err != nil {
+		return false
 	}
 	for _, dir := range dirs {
 		if strings.TrimSpace(dir) == "" {
@@ -1421,10 +1571,11 @@ func isPathWithinAnyDir(path string, dirs []string) bool {
 		if err != nil {
 			continue
 		}
-		if resolvedDir, err := filepath.EvalSymlinks(absDir); err == nil {
-			absDir = resolvedDir
+		resolvedDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			continue
 		}
-		rel, err := filepath.Rel(absDir, cleanPath)
+		rel, err := filepath.Rel(resolvedDir, cleanPath)
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
 			return true
 		}

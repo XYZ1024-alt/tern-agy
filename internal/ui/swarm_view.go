@@ -22,6 +22,7 @@ const (
 func (a *App) openSwarmWorkspaceLocked(preferredTab string) {
 	a.closeTransientPanelsLocked()
 	effSID := a.swarm.EffectiveSessionID(a.sessionID)
+	a.swarm.SetWorkspaceDir(a.cwd)
 	if effSID != "" {
 		a.swarm.SyncFromDisk(effSID, a.opts.HomeDir, a.opts.BrainRoots)
 		a.swarm.SyncWorkerTranscripts(a.opts.HomeDir, a.opts.BrainRoots, true)
@@ -36,6 +37,7 @@ func (a *App) openSwarmWorkspaceLocked(preferredTab string) {
 	a.swarm.BoardOpen = true
 	a.swarm.SearchFocused = false
 	a.swarm.ReplyFocused = false
+	a.swarm.CloseReplyMentions()
 	a.swarm.LightboxIndex = -1
 	if len(a.swarm.Screenshots) > 0 {
 		shots := slices.Clone(a.swarm.Screenshots)
@@ -47,6 +49,8 @@ func (a *App) closeSwarmWorkspaceLocked() {
 	a.swarm.BoardOpen = false
 	a.swarm.SearchFocused = false
 	a.swarm.ReplyFocused = false
+	a.swarm.CloseReplyMentions()
+	a.swarm.ReplyMentionDismissed = false
 	a.swarm.LightboxIndex = -1
 	a.forceFocus = true
 }
@@ -352,6 +356,7 @@ func (a *App) buildSwarmWorkspaceOverlayLocked() tern.Element {
 						a.swarm.InspectSessionID = ""
 						a.swarm.Reset()
 						a.swarm.BoardOpen = true
+						a.swarm.SetWorkspaceDir(a.cwd)
 						if a.sessionID != "" {
 							a.swarm.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots)
 						}
@@ -423,6 +428,7 @@ func (a *App) buildSwarmWorkspaceOverlayLocked() tern.Element {
 					a.swarm.TabChosenByUser = true
 					a.swarm.SearchFocused = false
 					a.swarm.ReplyFocused = false
+					a.swarm.CloseReplyMentions()
 					a.swarm.LightboxIndex = -1
 					if ev.Item == SwarmTabAgents {
 						a.swarm.SyncWorkerTranscripts(a.opts.HomeDir, a.opts.BrainRoots, true)
@@ -571,7 +577,7 @@ func (a *App) buildSwarmEmptyStateLocked() tern.Element {
 						a.mu.Lock()
 						a.swarm.InspectSessionID = sid
 						a.swarm.TabChosenByUser = false
-						a.swarm.SyncFromDisk(sid, a.opts.HomeDir, a.opts.BrainRoots)
+						a.swarm.SyncFromDiskWithWorkspace(sid, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 						a.swarm.SyncWorkerTranscripts(a.opts.HomeDir, a.opts.BrainRoots, true)
 						shots := slices.Clone(a.swarm.Screenshots)
 						a.mu.Unlock()
@@ -1305,7 +1311,8 @@ func (a *App) buildSwarmBoardTabLocked() tern.Element {
 
 	toolbarKids = append(toolbarKids, ui.Row{Common: ui.Common{Key: "sp", Grow: 1}})
 
-	searchCursor := utf16Len(sw.SearchQuery)
+	searchText := sw.SearchBuf.String()
+	searchCursor := sw.SearchBuf.CursorUTF16()
 	toolbarKids = append(toolbarKids,
 		ui.Input{
 			Common: ui.Common{
@@ -1315,38 +1322,48 @@ func (a *App) buildSwarmBoardTabLocked() tern.Element {
 					a.mu.Lock()
 					a.swarm.SearchFocused = true
 					a.swarm.ReplyFocused = false
+					a.swarm.CloseReplyMentions()
 					a.forceFocus = true
 					a.mu.Unlock()
 					a.requestRedraw()
 				},
 				OnEdit: func(ev *tern.Edit) {
 					a.mu.Lock()
-					if next, ok := applyUTF16StringEdit(a.swarm.SearchQuery, ev.From, ev.To, ev.Text, ev.Len); ok {
-						a.swarm.SearchQuery = next
+					if applySingleLineNativeEdit(&a.swarm.SearchBuf, ev) {
+						if ev.From != ev.To || ev.Text != "" {
+							a.swarm.SearchLastNativeEdit = time.Now()
+						}
 						a.swarm.SearchFocused = true
 						a.swarm.ReplyFocused = false
+						a.swarm.CloseReplyMentions()
 					}
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+				OnUndo: func(*tern.Undo) {
+					a.mu.Lock()
+					a.swarm.SearchBuf.Undo()
 					a.mu.Unlock()
 					a.requestRedraw()
 				},
 				OnAction: map[string]func(*tern.Action){
 					"clear": func(*tern.Action) {
 						a.mu.Lock()
-						a.swarm.SearchQuery = ""
+						a.swarm.ClearSearchQuery()
 						a.mu.Unlock()
 						a.requestRedraw()
 					},
 				},
 			},
 			Field: ui.Field{
-				Text:        sw.SearchQuery,
+				Text:        searchText,
 				Cursor:      &searchCursor,
 				Placeholder: ui.T("Filter messages…"),
 				Variant:     ui.InputField,
 			},
 			Icon:  ui.IconSearch,
 			Keys:  []string{"/"},
-			Clear: true,
+			Clear: searchText != "",
 		},
 		ui.Button{
 			Common: ui.Common{
@@ -1416,11 +1433,16 @@ func (a *App) buildSwarmBoardTabLocked() tern.Element {
 
 	// 3. Bottom Inline Quick Reply Bar (fixed key path `board_root.reply_bar.reply`)
 	replyBar := a.buildSwarmQuickReplyBarLocked()
+	boardKids := []tern.Element{toolbar, center}
+	if mentions := a.buildSwarmReplyMentionsLocked(); mentions != nil {
+		boardKids = append(boardKids, mentions)
+	}
+	boardKids = append(boardKids, replyBar)
 
 	return ui.Col{
 		Common:   ui.Common{Key: "board_root", Role: "tagy.swarm.board.root", Grow: 1},
 		Gap:      ui.GapSM,
-		Children: ui.Nodes(toolbar, center, replyBar),
+		Children: boardKids,
 	}
 }
 
@@ -1632,7 +1654,7 @@ func (a *App) buildSwarmMessageStreamLocked(vis []SwarmPost) tern.Element {
 	sw := &a.swarm
 	if len(vis) == 0 {
 		var clearKids []tern.Element
-		if sw.FilterMember != "" || sw.FilterKind != SwarmFilterAll || sw.SearchQuery != "" {
+		if sw.FilterMember != "" || sw.FilterKind != SwarmFilterAll || !sw.SearchBuf.Empty() {
 			clearKids = append(clearKids, ui.Button{
 				Common: ui.Common{
 					Key: "reset_filters",
@@ -1640,7 +1662,7 @@ func (a *App) buildSwarmMessageStreamLocked(vis []SwarmPost) tern.Element {
 						a.mu.Lock()
 						a.swarm.FilterMember = ""
 						a.swarm.FilterKind = SwarmFilterAll
-						a.swarm.SearchQuery = ""
+						a.swarm.ClearSearchQuery()
 						a.mu.Unlock()
 						a.requestRedraw()
 					},
@@ -1875,11 +1897,13 @@ func (a *App) buildSwarmMessageCardLocked(p SwarmPost, continued bool) tern.Elem
 				"reply": func(*tern.Action) {
 					a.mu.Lock()
 					prefix := "@" + agentName + " "
-					if !strings.HasPrefix(a.swarm.ReplyDraft, prefix) {
-						a.swarm.ReplyDraft = prefix + strings.TrimSpace(a.swarm.ReplyDraft)
+					curDraft := a.swarm.ReplyDraft()
+					if !strings.HasPrefix(curDraft, prefix) {
+						a.swarm.SetReplyDraft(prefix + strings.TrimSpace(curDraft))
 					}
 					a.swarm.ReplyFocused = true
 					a.swarm.SearchFocused = false
+					a.swarm.CloseReplyMentions()
 					a.forceFocus = true
 					a.mu.Unlock()
 					a.requestRedraw()
@@ -1953,12 +1977,22 @@ func (a *App) buildSwarmQuickReplyBarLocked() tern.Element {
 		}
 	}
 
-	replyCursor := utf16Len(sw.ReplyDraft)
+	replyText := sw.ReplyBuf.String()
+	replyCursor := sw.ReplyBuf.CursorUTF16()
 	placeholder := "Message swarm coordinator or @worker…"
 	if sw.FilterMember != "" {
 		placeholder = fmt.Sprintf("Message @%s or swarm…", sw.FilterMember)
 	}
-	canSend := strings.TrimSpace(sw.ReplyDraft) != ""
+	canSend := strings.TrimSpace(replyText) != ""
+
+	var ghost string
+	if sw.ReplyFocused && sw.ReplyMentionsOpen() && sw.ReplyBuf.cursor == len(sw.ReplyBuf.text) {
+		idx := max(0, min(sw.ReplyMentionSel, len(sw.ReplyMentionItems)-1))
+		cand := "@" + sw.ReplyMentionItems[idx].Name
+		if tok, _ := sw.ReplyBuf.ActiveToken(); strings.HasPrefix(strings.ToLower(cand), strings.ToLower(tok)) && len(cand) > len(tok) {
+			ghost = cand[len(tok):]
+		}
+	}
 
 	return ui.Row{
 		Common: ui.Common{Key: "reply_bar", Role: "tagy.swarm.replybar"},
@@ -1973,25 +2007,45 @@ func (a *App) buildSwarmQuickReplyBarLocked() tern.Element {
 						a.mu.Lock()
 						a.swarm.ReplyFocused = true
 						a.swarm.SearchFocused = false
+						a.swarm.RefreshReplyMentions()
 						a.forceFocus = true
 						a.mu.Unlock()
 						a.requestRedraw()
 					},
 					OnEdit: func(ev *tern.Edit) {
 						a.mu.Lock()
-						if next, ok := applyUTF16StringEdit(a.swarm.ReplyDraft, ev.From, ev.To, ev.Text, ev.Len); ok {
-							a.swarm.ReplyDraft = next
+						if applySingleLineNativeEdit(&a.swarm.ReplyBuf, ev) {
+							if ev.From != ev.To || ev.Text != "" {
+								a.swarm.ReplyLastNativeEdit = time.Now()
+							}
 							a.swarm.ReplyFocused = true
 							a.swarm.SearchFocused = false
+							a.swarm.ReplyMentionDismissed = false
+							a.swarm.RefreshReplyMentions()
 						}
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+					OnUndo: func(*tern.Undo) {
+						a.mu.Lock()
+						a.swarm.ReplyBuf.Undo()
+						a.swarm.ReplyMentionDismissed = false
+						a.swarm.RefreshReplyMentions()
 						a.mu.Unlock()
 						a.requestRedraw()
 					},
 					OnSend: func(ev *tern.Send) {
 						a.mu.Lock()
-						msg := strings.TrimSpace(firstNonEmptyStr(ev.Text, a.swarm.ReplyDraft))
+						if a.swarm.ReplyFocused && a.swarm.ReplyMentionsOpen() && (ev.Text == "" || ev.Text == a.swarm.ReplyDraft()) {
+							a.swarm.AcceptReplyMention()
+							a.forceFocus = true
+							a.mu.Unlock()
+							a.requestRedraw()
+							return
+						}
+						msg := strings.TrimSpace(firstNonEmptyStr(ev.Text, a.swarm.ReplyDraft()))
 						if msg != "" {
-							a.swarm.ReplyDraft = ""
+							a.swarm.ClearReplyDraft()
 							a.swarm.ReplyFocused = false
 						}
 						a.mu.Unlock()
@@ -2004,31 +2058,33 @@ func (a *App) buildSwarmQuickReplyBarLocked() tern.Element {
 					OnAction: map[string]func(*tern.Action){
 						"clear": func(*tern.Action) {
 							a.mu.Lock()
-							a.swarm.ReplyDraft = ""
+							a.swarm.ClearReplyDraft()
 							a.mu.Unlock()
 							a.requestRedraw()
 						},
 					},
 				},
 				Field: ui.Field{
-					Text:        sw.ReplyDraft,
+					Text:        replyText,
 					Cursor:      &replyCursor,
+					Decor:       sw.ReplyBuf.Decor(),
+					Ghost:       ghost,
 					Placeholder: ui.T(placeholder),
 					Sendable:    canSend,
 					Variant:     ui.InputField,
 				},
 				Icon:  ui.IconMessage,
 				Keys:  []string{"r"},
-				Clear: true,
+				Clear: replyText != "",
 			},
 			ui.Button{
 				Common: ui.Common{
 					Key: "send",
 					OnClick: func(*tern.Action) {
 						a.mu.Lock()
-						msg := strings.TrimSpace(a.swarm.ReplyDraft)
+						msg := strings.TrimSpace(a.swarm.ReplyDraft())
 						if msg != "" {
-							a.swarm.ReplyDraft = ""
+							a.swarm.ClearReplyDraft()
 							a.swarm.ReplyFocused = false
 						}
 						a.mu.Unlock()
@@ -2046,6 +2102,92 @@ func (a *App) buildSwarmQuickReplyBarLocked() tern.Element {
 				Disabled: disabledIf(!canSend),
 			},
 		),
+	}
+}
+
+func (a *App) buildSwarmReplyMentionsLocked() tern.Element {
+	sw := &a.swarm
+	if !sw.ReplyFocused || !sw.ReplyMentionsOpen() {
+		return nil
+	}
+
+	selIdx := max(0, min(sw.ReplyMentionSel, len(sw.ReplyMentionItems)-1))
+	rows := make([]tern.Element, 0, len(sw.ReplyMentionItems)+1)
+	rows = append(rows, ui.Row{
+		Common: ui.Common{Key: "head"},
+		Align:  ui.AlignCenter,
+		Gap:    ui.GapSM,
+		Children: ui.Nodes(
+			ui.Text{
+				Common: ui.Common{Key: "lbl", Grow: 1},
+				Spans:  []ui.Span{{T: "Mention member", S: "dim strong"}},
+			},
+			ui.Text{
+				Common: ui.Common{Key: "hint"},
+				Spans:  []ui.Span{{T: "↑↓ select · Tab/Enter insert · Esc dismiss", S: "dim"}},
+				Wrap:   ui.WrapNone,
+			},
+		),
+	})
+
+	for i, m := range sw.ReplyMentionItems {
+		idx := i
+		memberName := m.Name
+		var mark ui.Mark
+		if i == selIdx {
+			mark = ui.MarkPick
+		}
+		tone := swarmMemberTone(m)
+		rowKids := []tern.Element{
+			ui.Avatar{
+				Common:  ui.Common{Key: "av"},
+				Variant: ui.AvatarSquare,
+				Size:    ui.SizeXS,
+				Text:    strings.ToUpper(m.Name),
+				Seed:    m.Name,
+				Status:  tone,
+			},
+			ui.Text{
+				Common: ui.Common{Key: "nm"},
+				Spans:  []ui.Span{{T: "@" + m.Name, S: "strong"}},
+				Wrap:   ui.WrapNone,
+			},
+			ui.Badge{Common: ui.Common{Key: "st", Tone: tone}, Text: m.Status},
+		}
+		if detail := firstNonEmptyStr(m.Task, compactSwarmModelBadge(m.Model), m.Role); detail != "" {
+			rowKids = append(rowKids, ui.Text{
+				Common:   ui.Common{Key: "det", Grow: 1},
+				Spans:    []ui.Span{{T: truncateSingleLine(detail, 72), S: "dim"}},
+				Wrap:     ui.WrapNone,
+				Truncate: ui.TruncateEnd,
+			})
+		}
+		rows = append(rows, ui.Row{
+			Common: ui.Common{
+				Key:   "rm_" + sanitizeKey(memberName),
+				Role:  "tagy.swarm.roster.item",
+				Mark:  mark,
+				Title: "Insert @" + memberName,
+				OnClick: func(*tern.Action) {
+					a.mu.Lock()
+					a.swarm.ReplyMentionSel = idx
+					a.swarm.AcceptReplyMention()
+					a.swarm.ReplyFocused = true
+					a.forceFocus = true
+					a.mu.Unlock()
+					a.requestRedraw()
+				},
+			},
+			Align:    ui.AlignCenter,
+			Gap:      ui.GapSM,
+			Children: rowKids,
+		})
+	}
+
+	return ui.Col{
+		Common:   ui.Common{Key: "reply_mentions", Role: "tagy.swarm.mentions"},
+		Gap:      ui.GapXS,
+		Children: rows,
 	}
 }
 
@@ -2267,7 +2409,7 @@ func (a *App) buildSwarmAgentInspectorLocked() tern.Element {
 					a.mu.Lock()
 					a.swarm.Tab = SwarmTabBoard
 					a.swarm.TabChosenByUser = true
-					a.swarm.ReplyDraft = "@" + memberName + " "
+					a.swarm.SetReplyDraft("@" + memberName + " ")
 					a.swarm.ReplyFocused = true
 					a.swarm.SearchFocused = false
 					a.forceFocus = true

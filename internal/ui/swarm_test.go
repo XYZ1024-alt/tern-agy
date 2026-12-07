@@ -515,6 +515,432 @@ func TestSwarmWorkspaceTSPWiredEndToEndAndLightbox(t *testing.T) {
 	})
 }
 
+func TestSwarmSearchAndReplyComposerEditingAndNativeUTF16Sync(t *testing.T) {
+	brainRoot := t.TempDir()
+	const sid = "swarm-edit-sess-01"
+	seedDiskSwarmFixture(t, brainRoot, sid)
+
+	app, mu, prompts := startMockSwarmApp(t, sid, brainRoot)
+	app.SubmitPrompt("init")
+	waitUntil(t, 2*time.Second, "session connected", func() bool {
+		return app.SessionID() == sid
+	})
+
+	// Open Board tab directly.
+	app.SubmitPrompt("/swarm board")
+	if err := app.HandleKey(tern.Key{Name: "/", Text: "/"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Search buffer supports left/right cursor edits, Ctrl+W word delete, Undo/Redo, and native UTF-16 OnEdit/OnUndo.
+	for _, ch := range "hello world" {
+		if err := app.HandleKey(tern.Key{Name: string(ch), Text: string(ch)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Move left 5 ("hello |world") and insert "swarm ".
+	for range 5 {
+		if err := app.HandleKey(tern.Key{Name: "left"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ch := range "swarm " {
+		if err := app.HandleKey(tern.Key{Name: string(ch), Text: string(ch)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	getSearchInput := func() *tern.Node {
+		v := app.SnapshotView()
+		return findNode(v.Layer, func(n tern.Node) bool { return n.Kind == tern.KindInput && n.Props["role"] == "tagy.swarm.search" })
+	}
+	node := getSearchInput()
+	if node == nil || node.Props["text"] != "hello swarm world" {
+		t.Fatalf("expected search text 'hello swarm world', got node=%+v", node)
+	}
+
+	// Ctrl+W deletes previous word ("swarm "), then Ctrl+Z undoes, Ctrl+Y redoes.
+	if err := app.HandleKey(tern.Key{Name: "w", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getSearchInput().Props["text"]; got != "hello world" {
+		t.Fatalf("after Ctrl+W expected 'hello world', got %q", got)
+	}
+	if err := app.HandleKey(tern.Key{Name: "z", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getSearchInput().Props["text"]; got != "hello swarm world" {
+		t.Fatalf("after Ctrl+Z expected 'hello swarm world', got %q", got)
+	}
+	if err := app.HandleKey(tern.Key{Name: "y", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getSearchInput().Props["text"]; got != "hello world" {
+		t.Fatalf("after Ctrl+Y expected 'hello world', got %q", got)
+	}
+
+	// Native UTF-16 OnEdit with astral emoji (2 UTF-16 units) and OnUndo.
+	node = getSearchInput()
+	if node.Handlers.OnEdit == nil || node.Handlers.OnUndo == nil {
+		t.Fatal("expected search input to wire native OnEdit and OnUndo")
+	}
+	// Replace "hello world" (UTF-16 len 11) with "🚀ok" (UTF-16 len 4) with cursor after emoji (UTF-16 offset 2).
+	node.Handlers.OnEdit(&tern.Edit{From: 0, To: 11, Text: "🚀ok", Cursor: 2, Len: 11})
+	node = getSearchInput()
+	if node.Props["text"] != "🚀ok" {
+		t.Fatalf("expected UTF-16 native edit text '🚀ok', got %q", node.Props["text"])
+	}
+	if cur, ok := propInt(node.Props["cursor"]); !ok || cur != 2 {
+		t.Fatalf("expected UTF-16 cursor 2 after astral emoji, got %T(%#v)", node.Props["cursor"], node.Props["cursor"])
+	}
+	node.Handlers.OnUndo(&tern.Undo{})
+	if got := getSearchInput().Props["text"]; got != "hello world" {
+		t.Fatalf("expected search OnUndo to restore 'hello world', got %q", got)
+	}
+	// Escape exits Search mode and clears query.
+	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Quick Reply buffer supports mid-line cursor movement, Alt+Backspace word delete, Undo/Redo, and native OnEdit/OnUndo.
+	if err := app.HandleKey(tern.Key{Name: "r", Text: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	getReplyInput := func() *tern.Node {
+		v := app.SnapshotView()
+		return findNode(v.Layer, func(n tern.Node) bool { return n.Kind == tern.KindInput && nodeKey(n) == "reply" })
+	}
+	for _, ch := range "ship fix now" {
+		if err := app.HandleKey(tern.Key{Name: string(ch), Text: string(ch)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Move left one word (before "now") and delete "fix " with Alt+Backspace.
+	if err := app.HandleKey(tern.Key{Name: "left", Alt: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "backspace", Alt: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getReplyInput().Props["text"]; got != "ship now" {
+		t.Fatalf("after Alt+Left + Alt+Backspace expected 'ship now', got %q", got)
+	}
+	// Undo brings "fix " back.
+	if err := app.HandleKey(tern.Key{Name: "z", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getReplyInput().Props["text"]; got != "ship fix now" {
+		t.Fatalf("after reply Ctrl+Z expected 'ship fix now', got %q", got)
+	}
+
+	// Native OnEdit flattens multi-line paste to a single line and supports OnUndo.
+	replyNode := getReplyInput()
+	if replyNode.Handlers.OnEdit == nil || replyNode.Handlers.OnUndo == nil {
+		t.Fatal("expected quick reply input to wire native OnEdit and OnUndo")
+	}
+	replyNode.Handlers.OnEdit(&tern.Edit{From: 0, To: 12, Text: "line1\nline2", Cursor: 11, Len: 12})
+	if got := getReplyInput().Props["text"]; got != "line1 line2" {
+		t.Fatalf("expected single-line sanitized native edit 'line1 line2', got %q", got)
+	}
+	getReplyInput().Handlers.OnUndo(&tern.Undo{})
+	if got := getReplyInput().Props["text"]; got != "ship fix now" {
+		t.Fatalf("expected reply OnUndo to restore 'ship fix now', got %q", got)
+	}
+
+	// Submit final reply draft.
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "edited quick reply sent", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(*prompts) >= 2 && (*prompts)[len(*prompts)-1] == "ship fix now"
+	})
+}
+
+func TestSwarmQuickReplyAtWorkerAutocomplete(t *testing.T) {
+	brainRoot := t.TempDir()
+	const sid = "swarm-mention-sess-01"
+	seedDiskSwarmFixture(t, brainRoot, sid)
+
+	app, mu, prompts := startMockSwarmApp(t, sid, brainRoot)
+	app.SubmitPrompt("init")
+	waitUntil(t, 2*time.Second, "session connected", func() bool {
+		return app.SessionID() == sid
+	})
+
+	app.SubmitPrompt("/swarm board")
+	if err := app.HandleKey(tern.Key{Name: "r", Text: "r"}); err != nil {
+		t.Fatal(err)
+	}
+
+	findMentions := func() *tern.Node {
+		v := app.SnapshotView()
+		return findNode(v.Layer, func(n tern.Node) bool { return n.Props["role"] == "tagy.swarm.mentions" })
+	}
+	getReplyText := func() string {
+		v := app.SnapshotView()
+		n := findNode(v.Layer, func(n tern.Node) bool { return n.Kind == tern.KindInput && nodeKey(n) == "reply" })
+		if n == nil {
+			return ""
+		}
+		s, _ := n.Props["text"].(string)
+		return s
+	}
+
+	// 1. Typing `@` opens active-member completion and excludes retired/killed `old-profiler`.
+	if err := app.HandleKey(tern.Key{Name: "@", Text: "@"}); err != nil {
+		t.Fatal(err)
+	}
+	mNode := findMentions()
+	if mNode == nil {
+		t.Fatal("expected @ in Quick Reply to show active member completions")
+	}
+	var candidateKeys []string
+	walkNodes(mNode, func(n tern.Node) {
+		if k := nodeKey(n); strings.HasPrefix(k, "rm_") {
+			candidateKeys = append(candidateKeys, k)
+		}
+	})
+	if len(candidateKeys) != 3 {
+		t.Fatalf("expected 3 active members (coordinator, be-worker, fe-verifier), got %v", candidateKeys)
+	}
+	for _, k := range candidateKeys {
+		if strings.Contains(k, "old-profiler") {
+			t.Fatalf("retired worker old-profiler must not appear in @ completion: %v", candidateKeys)
+		}
+	}
+
+	// 2. Esc dismisses completion WITHOUT leaving Quick Reply bar!
+	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
+		t.Fatal(err)
+	}
+	if findMentions() != nil {
+		t.Fatal("expected Esc to dismiss @worker completion")
+	}
+	if !strings.HasSuffix(app.FocusSyncForTest(), ".reply") {
+		t.Fatalf("expected Esc to keep focus inside Quick Reply bar, got %q", app.FocusSyncForTest())
+	}
+
+	// 3. Pressing Tab re-opens completion; Down then Up cycles selection cleanly; Down + Tab inserts `@be-worker `.
+	if err := app.HandleKey(tern.Key{Name: "tab"}); err != nil {
+		t.Fatal(err)
+	}
+	if findMentions() == nil {
+		t.Fatal("expected Tab to re-open @worker completion")
+	}
+	// Active order from sortMembers: coordinator (0), be-worker (1), fe-verifier (2).
+	// Up from 0 wraps to 2 (fe-verifier), Down wraps back to 0, Down moves to 1 (be-worker).
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "tab"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getReplyText(); got != "@be-worker " {
+		t.Fatalf("expected Tab completion to insert '@be-worker ', got %q", got)
+	}
+	if findMentions() != nil {
+		t.Fatal("expected completion strip to close after accepting")
+	}
+	if !strings.HasSuffix(app.FocusSyncForTest(), ".reply") {
+		t.Fatalf("expected focus to remain on Quick Reply after Tab insert, got %q", app.FocusSyncForTest())
+	}
+	// Ctrl+Z undoes completion insertion, Ctrl+Y redoes it cleanly.
+	if err := app.HandleKey(tern.Key{Name: "z", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getReplyText(); got != "@" {
+		t.Fatalf("expected Ctrl+Z after completion to restore '@', got %q", got)
+	}
+	if err := app.HandleKey(tern.Key{Name: "y", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getReplyText(); got != "@be-worker " {
+		t.Fatalf("expected Ctrl+Y to restore '@be-worker ', got %q", got)
+	}
+
+	// 4. Typing `and @fe` filters to `fe-verifier`; Enter accepts completion WITHOUT submitting prompt!
+	for _, ch := range "and @fe" {
+		if err := app.HandleKey(tern.Key{Name: string(ch), Text: string(ch)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if findMentions() == nil {
+		t.Fatal("expected @fe to open filtered @worker completion")
+	}
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getReplyText(); got != "@be-worker and @fe-verifier " {
+		t.Fatalf("expected Enter completion to insert '@fe-verifier ', got %q", got)
+	}
+	mu.Lock()
+	promptCount := len(*prompts)
+	mu.Unlock()
+	if promptCount != 1 {
+		t.Fatalf("Enter during @worker completion must not submit prompt yet (got %d prompts)", promptCount)
+	}
+
+	// 5. Append message text and press Enter to actually send to ACP.
+	for _, ch := range "sync up" {
+		if err := app.HandleKey(tern.Key{Name: string(ch), Text: string(ch)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.HandleKey(tern.Key{Name: "enter"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "completed reply submitted to ACP", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(*prompts) >= 2 && (*prompts)[len(*prompts)-1] == "@be-worker and @fe-verifier sync up"
+	})
+}
+
+func TestSwarmScreenshotWorkspaceWhitelistAndTraversalGuard(t *testing.T) {
+	brainRoot := t.TempDir()
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	const sid = "swarm-shot-ws-01"
+
+	tinyPNG := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+		0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+		0x42, 0x60, 0x82,
+	}
+
+	swarmDir := filepath.Join(brainRoot, sid, ".system_generated", "swarm")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brainShot := filepath.Join(brainRoot, "worker-1", "brain_shot.png")
+	if err := os.MkdirAll(filepath.Dir(brainShot), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(brainShot, tinyPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsShot := filepath.Join(wsDir, "docs", "ws_shot.png")
+	if err := os.MkdirAll(filepath.Dir(wsShot), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsShot, tinyPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideShot := filepath.Join(outsideDir, "secret.png")
+	if err := os.WriteFile(outsideShot, tinyPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a relative traversal path that attempts to climb out of wsDir into outsideDir.
+	relEscape, err := filepath.Rel(wsDir, outsideShot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	traversalPath := filepath.Join(wsDir, relEscape)
+
+	lines := []string{
+		"Screenshot: " + brainShot + " | Brain capture",
+		"Screenshot: " + wsShot + " | Workspace absolute capture",
+		"Screenshot: docs/ws_shot.png | Workspace relative capture",
+		"Screenshot: " + outsideShot + " | Outside rejected",
+		"Screenshot: " + traversalPath + " | Traversal rejected",
+	}
+
+	// If symlink creation is permitted in this environment, verify symlinks pointing
+	// outside the workspace are strictly rejected via EvalSymlinks.
+	symlinkShot := filepath.Join(wsDir, "docs", "escape_link.png")
+	if os.Symlink(outsideShot, symlinkShot) == nil {
+		lines = append(lines, "Screenshot: "+symlinkShot+" | Symlink escape rejected")
+	}
+
+	if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(`{
+		"title": "Screenshot Whitelist Test",
+		"members": {
+			"worker-1": {"conversation_id":"worker-1","role":"worker","phase":"RUNNING","wake_mode":"working","killed":false}
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	postLine, err := json.Marshal(map[string]any{
+		"seq":   1,
+		"agent": "worker-1",
+		"kind":  "",
+		"text":  strings.Join(lines, "\n"),
+		"time":  "2026-12-07 20:00:00",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(swarmDir, "board.jsonl"), append(postLine, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Without WorkspaceDir, backward-compatible SyncFromDisk allows ONLY brainRoots.
+	var state ui.SwarmState
+	if !state.SyncFromDisk(sid, t.TempDir(), []string{brainRoot}) {
+		t.Fatal("expected initial SyncFromDisk to report changes")
+	}
+	if len(state.Screenshots) != 1 || state.Screenshots[0].Caption != "Brain capture" {
+		t.Fatalf("expected only brainRoot screenshot without WorkspaceDir, got %+v", state.Screenshots)
+	}
+
+	// 2. With WorkspaceDir configured, SyncFromDiskWithWorkspace allows both brainRoots AND workspaceDir,
+	// while still rejecting outside paths, `..` traversal, and escaping symlinks.
+	if !state.SyncFromDiskWithWorkspace(sid, t.TempDir(), []string{brainRoot}, wsDir) {
+		t.Fatal("expected SyncFromDiskWithWorkspace to rescan board when WorkspaceDir changes")
+	}
+	if len(state.Screenshots) != 3 {
+		t.Fatalf("expected 3 safe screenshots (brain + workspace abs + workspace rel), got %d: %+v", len(state.Screenshots), state.Screenshots)
+	}
+	wantCaptions := map[string]bool{
+		"Brain capture":              true,
+		"Workspace absolute capture": true,
+		"Workspace relative capture": true,
+	}
+	for _, sh := range state.Screenshots {
+		if !wantCaptions[sh.Caption] {
+			t.Fatalf("unexpected screenshot admitted: %+v", sh)
+		}
+	}
+}
+
+func propInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case float64:
+		return int(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return int(n), err == nil
+	default:
+		return 0, false
+	}
+}
+
+func nodeKey(n tern.Node) string {
+	k, _ := n.Props["key"].(string)
+	return k
+}
+
 func findNode(el tern.Element, pred func(tern.Node) bool) *tern.Node {
 	var found *tern.Node
 	walkNodes(el, func(n tern.Node) {

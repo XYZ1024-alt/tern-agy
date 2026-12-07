@@ -286,40 +286,13 @@ func buildUsageCardWithState(cardKey string, report *UsageReport, tierName strin
 	if strings.TrimSpace(tierName) != "" {
 		metaRich = ui.Spans(ui.Span{T: strings.TrimSpace(tierName), S: "muted"})
 	}
-	var endEl tern.Element
-	if onRefresh != nil || refreshing {
-		btnLabel := "Refresh"
-		var disabled ui.Disabled
-		var clickHandler func(*tern.Action)
-		if refreshing {
-			btnLabel = "Refreshing"
-			disabled = ui.Off
-		} else if onRefresh != nil {
-			clickHandler = func(*tern.Action) {
-				onRefresh()
-			}
-		}
-		endEl = ui.Button{
-			Common: ui.Common{
-				Key:     "refresh",
-				Title:   "Refresh account quota",
-				OnClick: clickHandler,
-			},
-			Text:     btnLabel,
-			Icon:     ui.IconRepeat,
-			Variant:  ui.ButtonQuiet,
-			Size:     ui.SizeSM,
-			Busy:     refreshing,
-			Disabled: disabled,
-		}
-	}
 
 	return ui.Card{
 		Common:   ui.Common{Key: cardKey, Role: "tagy.notice.usage"},
 		Icon:     ui.IconGauge,
 		Head:     ui.Spans(ui.Span{T: "Account Quota Usage", S: "strong"}),
 		Meta:     metaRich,
-		End:      endEl,
+		End:      buildRefreshNoticeButton("Refresh account quota", refreshing, refreshing, onRefresh),
 		Children: body,
 	}
 }
@@ -766,21 +739,269 @@ func (a *App) ReloadLocalSkills() {
 	a.pushToast("success", fmt.Sprintf("Reloaded %d Agent Skills", len(skills)))
 }
 
+// MCPServerEntry represents one configured MCP server parsed from `agy mcp list`.
+type MCPServerEntry struct {
+	Name    string
+	Type    string
+	Status  string
+	Enabled bool
+	Target  string
+}
+
+// ParseMCPListOutput parses the tabular output of `agy mcp list`, supporting
+// both the 4-column (`NAME TYPE STATUS COMMAND/URL`) format emitted by current
+// `agy` builds and 3-column (`NAME STATUS COMMAND`) variants. Returns ok=true
+// for valid empty or tabular server lists and ok=false for non-list responses.
+func ParseMCPListOutput(raw string) ([]MCPServerEntry, bool) {
+	cleaned := strings.TrimSpace(stripANSICodes(raw))
+	if cleaned == "" {
+		return nil, true
+	}
+
+	var lines []string
+	for _, rawLine := range strings.Split(cleaned, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || isTableDividerLine(line) {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return nil, true
+	}
+	if len(lines) == 1 {
+		lower := strings.ToLower(lines[0])
+		if strings.HasPrefix(lower, "no ") && (strings.Contains(lower, "mcp") || strings.Contains(lower, "server")) {
+			return nil, true
+		}
+		return nil, false
+	}
+
+	nameIdx, typeIdx, statusIdx, targetIdx := 0, -1, 1, 2
+	expectedCols := 3
+	dataLines := lines
+
+	headerCols := splitCLIColumns(lines[0])
+	if looksLikeCLIHeaderRow(headerCols) {
+		nameIdx, typeIdx, statusIdx, targetIdx = -1, -1, -1, -1
+		for i, col := range headerCols {
+			switch strings.ToLower(strings.TrimSpace(col)) {
+			case "name", "server", "id":
+				if nameIdx < 0 {
+					nameIdx = i
+				}
+			case "type", "transport":
+				if typeIdx < 0 {
+					typeIdx = i
+				}
+			case "status", "state":
+				if statusIdx < 0 {
+					statusIdx = i
+				}
+			case "command/url", "command", "url", "target", "endpoint", "details":
+				if targetIdx < 0 {
+					targetIdx = i
+				}
+			}
+		}
+		if nameIdx < 0 {
+			return nil, false
+		}
+		expectedCols = len(headerCols)
+		dataLines = lines[1:]
+		if len(dataLines) == 0 {
+			return nil, true
+		}
+	} else {
+		// Headerless fallback: accept only when the first row looks like a valid server row.
+		firstCols := splitCLIColumns(lines[0])
+		if len(firstCols) < 2 {
+			return nil, false
+		}
+		if len(firstCols) >= 4 && isKnownMCPTransport(firstCols[1]) {
+			nameIdx, typeIdx, statusIdx, targetIdx = 0, 1, 2, 3
+			expectedCols = 4
+		} else if _, isStatus := cliStatusBadgeTone(firstCols[1]); isStatus {
+			nameIdx, typeIdx, statusIdx, targetIdx = 0, -1, 1, 2
+			expectedCols = 3
+		} else {
+			return nil, false
+		}
+	}
+
+	entries := make([]MCPServerEntry, 0, len(dataLines))
+	for _, line := range dataLines {
+		cols := splitCLIFixedColumns(line, expectedCols)
+		if nameIdx >= len(cols) {
+			continue
+		}
+		name := strings.TrimSpace(cols[nameIdx])
+		if name == "" {
+			continue
+		}
+		var typ, status, target string
+		if typeIdx >= 0 && typeIdx < len(cols) {
+			typ = strings.TrimSpace(cols[typeIdx])
+		}
+		if statusIdx >= 0 && statusIdx < len(cols) {
+			status = strings.TrimSpace(cols[statusIdx])
+		}
+		if targetIdx >= 0 && targetIdx < len(cols) {
+			target = strings.TrimSpace(cols[targetIdx])
+		}
+		entries = append(entries, MCPServerEntry{
+			Name:    name,
+			Type:    typ,
+			Status:  status,
+			Enabled: isMCPEntryEnabled(status),
+			Target:  target,
+		})
+	}
+	if len(entries) == 0 {
+		return nil, false
+	}
+	return entries, true
+}
+
+func isKnownMCPTransport(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "stdio", "http", "https", "sse", "streamable-http", "ws":
+		return true
+	}
+	return false
+}
+
+func isMCPEntryEnabled(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "disabled", "inactive", "stopped", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func splitCLIFixedColumns(line string, expectedCols int) []string {
+	if expectedCols <= 1 {
+		return []string{strings.TrimSpace(line)}
+	}
+	if strings.Contains(line, "\t") {
+		var cols []string
+		for _, p := range strings.Split(line, "\t") {
+			if t := strings.TrimSpace(p); t != "" {
+				cols = append(cols, t)
+			}
+		}
+		if len(cols) >= 2 {
+			return collapseTrailingCols(cols, expectedCols, " ")
+		}
+	}
+	if strings.Contains(line, "│") || strings.Contains(line, "|") {
+		sep := "|"
+		if strings.Contains(line, "│") {
+			sep = "│"
+		}
+		var cols []string
+		for _, p := range strings.Split(line, sep) {
+			if t := strings.TrimSpace(p); t != "" {
+				cols = append(cols, t)
+			}
+		}
+		if len(cols) >= 2 {
+			return collapseTrailingCols(cols, expectedCols, " ")
+		}
+	}
+
+	// Parse tabwriter-style columns separated by 2+ spaces, preserving the entire
+	// final column verbatim (including single or multiple spaces inside commands).
+	var cols []string
+	n := len(line)
+	pos := 0
+	for len(cols) < expectedCols-1 {
+		for pos < n && line[pos] == ' ' {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		start := pos
+		spaces := 0
+		foundSep := false
+		for pos < n {
+			if line[pos] == ' ' {
+				spaces++
+				if spaces >= 2 {
+					cols = append(cols, strings.TrimSpace(line[start:pos-spaces+1]))
+					pos++
+					foundSep = true
+					break
+				}
+			} else {
+				spaces = 0
+			}
+			pos++
+		}
+		if !foundSep {
+			cols = append(cols, strings.TrimSpace(line[start:]))
+			return cols
+		}
+	}
+	for pos < n && line[pos] == ' ' {
+		pos++
+	}
+	if pos < n {
+		cols = append(cols, strings.TrimSpace(line[pos:]))
+	}
+	if len(cols) < expectedCols-1 {
+		// Fallback when tight column widths leave only a single space between leading columns.
+		return splitWhitespacePrefixCols(line, expectedCols)
+	}
+	return cols
+}
+
+func splitWhitespacePrefixCols(line string, expectedCols int) []string {
+	var cols []string
+	rest := strings.TrimSpace(line)
+	for len(cols) < expectedCols-1 && rest != "" {
+		idx := strings.IndexAny(rest, " \t")
+		if idx < 0 {
+			cols = append(cols, rest)
+			return cols
+		}
+		cols = append(cols, rest[:idx])
+		rest = strings.TrimSpace(rest[idx:])
+	}
+	if rest != "" {
+		cols = append(cols, rest)
+	}
+	return cols
+}
+
+func collapseTrailingCols(cols []string, maxCols int, joiner string) []string {
+	if len(cols) <= maxCols {
+		return cols
+	}
+	out := make([]string, maxCols)
+	copy(out, cols[:maxCols-1])
+	out[maxCols-1] = strings.Join(cols[maxCols-1:], joiner)
+	return out
+}
+
 // StartMCPCardLocked immediately mounts an inline loading card in 0ms and runs
 // `agy mcp <args>` (defaulting to `agy mcp list`) in the background.
 func (a *App) StartMCPCardLocked(rawArgs string) string {
-	fields := strings.Fields(rawArgs)
-	if len(fields) == 0 {
-		fields = []string{"list"}
-	}
-	cliArgs := append([]string{"mcp"}, fields...)
-	itemID, ok := a.beginNoticeRefreshLocked("", func(id string) tern.Element {
+	return a.StartMCPCardWithReplaceLocked("", rawArgs)
+}
+
+// StartMCPCardWithReplaceLocked mounts or replaces an inline MCP card in place
+// and executes `agy mcp <args>` asynchronously.
+func (a *App) StartMCPCardWithReplaceLocked(replaceItemID, rawArgs string) string {
+	itemID, ok := a.beginNoticeRefreshLocked(replaceItemID, func(id string) tern.Element {
 		return buildLoadingNoticeCard(id, "tagy.notice.cli", ui.IconPlug, "MCP Servers", "", "Querying configured MCP servers…")
 	})
 	if !ok {
 		return ""
 	}
-	go a.runAgyInfoCardInto(itemID, "MCP Servers", ui.IconPlug, "No MCP servers configured.", cliArgs...)
+	go a.fetchAndReplaceMCPCard(itemID, rawArgs)
 	return itemID
 }
 
@@ -791,6 +1012,224 @@ func (a *App) ShowMCPCard(rawArgs string) {
 	a.StartMCPCardLocked(rawArgs)
 	a.mu.Unlock()
 	a.requestRedraw()
+}
+
+func (a *App) fetchAndReplaceMCPCard(itemID, rawArgs string) {
+	fields, parseErr := splitCommandArgs(rawArgs)
+	if parseErr != nil {
+		a.mu.Lock()
+		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+			return buildErrorNoticeCard(id, "tagy.notice.cli", ui.IconPlug, "MCP Servers", "Invalid /mcp arguments: "+parseErr.Error(), func() {
+				a.mu.Lock()
+				a.StartMCPCardWithReplaceLocked(id, "")
+				a.mu.Unlock()
+				a.requestRedraw()
+			})
+		})
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
+	isList := len(fields) == 0 || (len(fields) == 1 && strings.EqualFold(fields[0], "list"))
+	if isList {
+		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+		defer cancel()
+
+		out, err := a.execAgyCLI(ctx, false, "mcp", "list")
+		cleaned := strings.TrimSpace(stripANSICodes(string(out)))
+		if err == nil {
+			if entries, ok := ParseMCPListOutput(cleaned); ok {
+				a.renderMCPListCardInto(itemID, entries)
+				return
+			}
+		}
+		if err != nil && cleaned == "" {
+			errText := fmt.Sprintf("Failed to run agy mcp list: %v", err)
+			a.mu.Lock()
+			a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+				return buildErrorNoticeCard(id, "tagy.notice.cli", ui.IconPlug, "MCP Servers", errText, func() {
+					a.mu.Lock()
+					a.StartMCPCardWithReplaceLocked(id, "")
+					a.mu.Unlock()
+					a.requestRedraw()
+				})
+			})
+			a.mu.Unlock()
+			a.requestRedraw()
+			return
+		}
+		a.renderInfoResultInto(itemID, "MCP Servers", ui.IconPlug, "No MCP servers configured.", cleaned, err, func(id string) {
+			a.mu.Lock()
+			a.StartMCPCardWithReplaceLocked(id, "")
+			a.mu.Unlock()
+			a.requestRedraw()
+		})
+		return
+	}
+
+	cliArgs := append([]string{"mcp"}, fields...)
+	// For mutating subcommands (`add`, `remove`, `enable`, `disable`), Refresh
+	// loads the current server list instead of re-running the mutation.
+	refreshArgs := ""
+	switch strings.ToLower(fields[0]) {
+	case "add", "remove", "enable", "disable":
+		refreshArgs = ""
+	default:
+		refreshArgs = rawArgs
+	}
+	a.runAgyInfoCardWithRefreshInto(itemID, "MCP Servers", ui.IconPlug, "No MCP servers configured.", cliArgs, func(id string) {
+		a.mu.Lock()
+		a.StartMCPCardWithReplaceLocked(id, refreshArgs)
+		a.mu.Unlock()
+		a.requestRedraw()
+	})
+}
+
+func (a *App) renderMCPListCardInto(itemID string, entries []MCPServerEntry) {
+	snapshot := slices.Clone(entries)
+	a.mu.Lock()
+	a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		return buildMCPListCard(id, snapshot, false, "",
+			func() {
+				a.refreshMCPListInPlace(id, snapshot)
+			},
+			func(serverName string, enable bool) {
+				a.toggleMCPServerInPlace(id, snapshot, serverName, enable)
+			},
+		)
+	})
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func (a *App) refreshMCPListInPlace(itemID string, current []MCPServerEntry) {
+	a.mu.Lock()
+	rid, ok := a.beginNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		return buildMCPListCard(id, current, true, "", nil, nil)
+	})
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	a.requestRedraw()
+	go a.fetchAndReplaceMCPCard(rid, "")
+}
+
+func (a *App) toggleMCPServerInPlace(itemID string, current []MCPServerEntry, serverName string, enable bool) {
+	a.mu.Lock()
+	rid, ok := a.beginNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		return buildMCPListCard(id, current, true, serverName, nil, nil)
+	})
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	a.requestRedraw()
+
+	go func() {
+		action := "disable"
+		pastVerb := "Disabled"
+		if enable {
+			action = "enable"
+			pastVerb = "Enabled"
+		}
+		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+		out, err := a.execAgyCLI(ctx, false, "mcp", action, serverName)
+		cancel()
+
+		if err != nil {
+			msg := strings.TrimSpace(stripANSICodes(string(out)))
+			if msg == "" {
+				msg = err.Error()
+			}
+			a.pushToast("error", fmt.Sprintf("Failed to %s MCP server %s: %s", action, serverName, truncateSingleLine(msg, 120)))
+		} else {
+			a.pushToast("success", fmt.Sprintf("%s MCP server %s", pastVerb, serverName))
+		}
+		a.fetchAndReplaceMCPCard(rid, "")
+	}()
+}
+
+func buildMCPListCard(cardKey string, entries []MCPServerEntry, refreshing bool, busyTarget string, onRefresh func(), onToggle func(name string, enable bool)) tern.Element {
+	enabledCount := 0
+	for _, srv := range entries {
+		if srv.Enabled {
+			enabledCount++
+		}
+	}
+	meta := fmt.Sprintf("%d configured", len(entries))
+	if len(entries) > 0 {
+		meta = fmt.Sprintf("%d configured · %d enabled", len(entries), enabledCount)
+	}
+
+	var body []tern.Element
+	if len(entries) == 0 {
+		body = append(body, ui.Text{
+			Common: ui.Common{Key: "empty"},
+			Spans:  []ui.Span{{T: "No MCP servers configured.", S: "muted"}},
+		})
+	} else {
+		for i, srv := range entries {
+			if i > 0 {
+				body = append(body, ui.Rule{Common: ui.Common{Key: fmt.Sprintf("rule_%d", i)}})
+			}
+			srvName := srv.Name
+			statusText := firstNonEmptyStr(srv.Status, "enabled")
+			if !srv.Enabled && srv.Status == "" {
+				statusText = "disabled"
+			}
+			statusTone, okTone := cliStatusBadgeTone(statusText)
+			if !okTone {
+				if srv.Enabled {
+					statusTone = ui.ToneSuccess
+				} else {
+					statusTone = ui.ToneMuted
+				}
+			}
+
+			headKids := []tern.Element{
+				ui.Text{
+					Common: ui.Common{Key: "name"},
+					Spans:  []ui.Span{{T: srvName, S: "mono strong"}},
+					Wrap:   ui.WrapNone,
+				},
+			}
+			if srv.Type != "" {
+				headKids = append(headKids, ui.Badge{
+					Common: ui.Common{Key: "type", Tone: ui.ToneInfo},
+					Text:   srv.Type,
+				})
+			}
+			headKids = append(headKids, ui.Badge{
+				Common: ui.Common{Key: "status", Tone: statusTone},
+				Text:   statusText,
+			})
+
+			body = append(body, buildToggleableNoticeRow(
+				fmt.Sprintf("mcp_%d_%s", i, sanitizeKey(srvName)),
+				"",
+				headKids,
+				srv.Target,
+				"dim mono",
+				srv.Enabled,
+				"MCP server",
+				srvName,
+				refreshing,
+				busyTarget,
+				onToggle,
+			))
+		}
+	}
+
+	return ui.Card{
+		Common:   ui.Common{Key: cardKey, Role: "tagy.notice.cli"},
+		Icon:     ui.IconPlug,
+		Head:     ui.Spans(ui.Span{T: "MCP Servers", S: "strong"}),
+		Meta:     ui.Spans(ui.Span{T: meta, S: "muted"}),
+		End:      buildRefreshNoticeButton("Refresh MCP servers", refreshing && busyTarget == "", refreshing, onRefresh),
+		Children: body,
+	}
 }
 
 type agyPluginListEntry struct {
@@ -805,7 +1244,13 @@ type agyPluginListEntry struct {
 // StartPluginCardLocked immediately mounts an inline loading card in 0ms and runs
 // `agy plugin` in the background, swapping the card in place on completion.
 func (a *App) StartPluginCardLocked(rawArgs string) string {
-	itemID, ok := a.beginNoticeRefreshLocked("", func(id string) tern.Element {
+	return a.StartPluginCardWithReplaceLocked("", rawArgs)
+}
+
+// StartPluginCardWithReplaceLocked mounts or replaces an inline plugin card in
+// place and runs `agy plugin <args>` asynchronously.
+func (a *App) StartPluginCardWithReplaceLocked(replaceItemID, rawArgs string) string {
+	itemID, ok := a.beginNoticeRefreshLocked(replaceItemID, func(id string) tern.Element {
 		return buildLoadingNoticeCard(id, "tagy.notice.plugins", ui.IconPuzzle, "Installed Plugins", "", "Loading installed plugins…")
 	})
 	if !ok {
@@ -816,7 +1261,7 @@ func (a *App) StartPluginCardLocked(rawArgs string) string {
 }
 
 // ShowPluginCard executes `agy plugin list --json` (or forwards management subcommands
-// like `enable` / `disable` / `install`) and renders a native `ui.Table` or output card.
+// like `enable` / `disable` / `install`) and renders an interactive inline card.
 func (a *App) ShowPluginCard(rawArgs string) {
 	a.mu.Lock()
 	a.StartPluginCardLocked(rawArgs)
@@ -825,7 +1270,22 @@ func (a *App) ShowPluginCard(rawArgs string) {
 }
 
 func (a *App) fetchAndReplacePluginCard(itemID, rawArgs string) {
-	fields := strings.Fields(rawArgs)
+	fields, parseErr := splitCommandArgs(rawArgs)
+	if parseErr != nil {
+		a.mu.Lock()
+		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+			return buildErrorNoticeCard(id, "tagy.notice.plugins", ui.IconPuzzle, "Installed Plugins", "Invalid /plugin arguments: "+parseErr.Error(), func() {
+				a.mu.Lock()
+				a.StartPluginCardWithReplaceLocked(id, "")
+				a.mu.Unlock()
+				a.requestRedraw()
+			})
+		})
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
 	isList := len(fields) == 0 || (len(fields) == 1 && strings.EqualFold(fields[0], "list"))
 
 	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
@@ -836,7 +1296,7 @@ func (a *App) fetchAndReplacePluginCard(itemID, rawArgs string) {
 		if err == nil {
 			var entries []agyPluginListEntry
 			if json.Unmarshal(bytes.TrimSpace(out), &entries) == nil {
-				a.renderPluginTableCardInto(itemID, entries)
+				a.renderPluginListCardInto(itemID, entries)
 				return
 			}
 		}
@@ -846,78 +1306,300 @@ func (a *App) fetchAndReplacePluginCard(itemID, rawArgs string) {
 		fields = []string{"list"}
 	}
 	cliArgs := append([]string{"plugin"}, fields...)
-	a.runAgyInfoCardInto(itemID, "Installed Plugins", ui.IconPuzzle, "No plugins installed.", cliArgs...)
+	refreshArgs := ""
+	switch strings.ToLower(fields[0]) {
+	case "enable", "disable", "install", "uninstall", "import":
+		refreshArgs = ""
+	default:
+		refreshArgs = rawArgs
+	}
+	a.runAgyInfoCardWithRefreshInto(itemID, "Installed Plugins", ui.IconPuzzle, "No plugins installed.", cliArgs, func(id string) {
+		a.mu.Lock()
+		a.StartPluginCardWithReplaceLocked(id, refreshArgs)
+		a.mu.Unlock()
+		a.requestRedraw()
+	})
 
 	switch strings.ToLower(fields[0]) {
 	case "enable", "disable", "install", "uninstall", "import":
-		a.mu.Lock()
-		cwd, homeDir := a.cwd, a.opts.HomeDir
-		a.mu.Unlock()
-		skills := DiscoverLocalSkills(cwd, homeDir)
-		a.mu.Lock()
-		a.localSkills = skills
-		a.mu.Unlock()
-		a.requestRedraw()
+		a.reloadLocalSkillsSilent()
 	}
 }
 
-func (a *App) renderPluginTableCardInto(itemID string, entries []agyPluginListEntry) {
-	var body tern.Element
+func (a *App) reloadLocalSkillsSilent() {
+	a.mu.Lock()
+	cwd, homeDir := a.cwd, a.opts.HomeDir
+	a.mu.Unlock()
+	skills := DiscoverLocalSkills(cwd, homeDir)
+	a.mu.Lock()
+	a.localSkills = skills
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func (a *App) renderPluginListCardInto(itemID string, entries []agyPluginListEntry) {
+	snapshot := slices.Clone(entries)
+	a.mu.Lock()
+	a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		return buildPluginListCard(id, snapshot, false, "",
+			func() {
+				a.refreshPluginListInPlace(id, snapshot)
+			},
+			func(pluginName string, enable bool) {
+				a.togglePluginInPlace(id, snapshot, pluginName, enable)
+			},
+		)
+	})
+	a.mu.Unlock()
+	a.requestRedraw()
+}
+
+func (a *App) refreshPluginListInPlace(itemID string, current []agyPluginListEntry) {
+	a.mu.Lock()
+	rid, ok := a.beginNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		return buildPluginListCard(id, current, true, "", nil, nil)
+	})
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	a.requestRedraw()
+	go func() {
+		a.fetchAndReplacePluginCard(rid, "")
+		a.reloadLocalSkillsSilent()
+	}()
+}
+
+func (a *App) togglePluginInPlace(itemID string, current []agyPluginListEntry, pluginName string, enable bool) {
+	a.mu.Lock()
+	rid, ok := a.beginNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		return buildPluginListCard(id, current, true, pluginName, nil, nil)
+	})
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	a.requestRedraw()
+
+	go func() {
+		action := "disable"
+		pastVerb := "Disabled"
+		if enable {
+			action = "enable"
+			pastVerb = "Enabled"
+		}
+		ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+		out, err := a.execAgyCLI(ctx, false, "plugin", action, pluginName)
+		cancel()
+
+		if err != nil {
+			msg := strings.TrimSpace(stripANSICodes(string(out)))
+			if msg == "" {
+				msg = err.Error()
+			}
+			a.pushToast("error", fmt.Sprintf("Failed to %s plugin %s: %s", action, pluginName, truncateSingleLine(msg, 120)))
+		} else {
+			a.pushToast("success", fmt.Sprintf("%s plugin %s", pastVerb, pluginName))
+		}
+		a.reloadLocalSkillsSilent()
+		a.fetchAndReplacePluginCard(rid, "")
+	}()
+}
+
+func buildPluginListCard(cardKey string, entries []agyPluginListEntry, refreshing bool, busyTarget string, onRefresh func(), onToggle func(name string, enable bool)) tern.Element {
+	enabledCount := 0
+	for _, p := range entries {
+		if p.Enabled {
+			enabledCount++
+		}
+	}
 	meta := fmt.Sprintf("%d installed", len(entries))
+	if len(entries) > 0 {
+		meta = fmt.Sprintf("%d installed · %d enabled", len(entries), enabledCount)
+	}
+
+	var body []tern.Element
 	if len(entries) == 0 {
-		body = ui.Text{
+		body = append(body, ui.Text{
 			Common: ui.Common{Key: "empty"},
 			Spans:  []ui.Span{{T: "No plugins installed.", S: "muted"}},
-		}
+		})
 	} else {
-		cols := []ui.Column{
-			{ID: "name", Head: ui.T("Plugin"), Mono: true},
-			{ID: "status", Head: ui.T("Status")},
-			{ID: "version", Head: ui.T("Version"), Mono: true},
-			{ID: "source", Head: ui.T("Source"), Grow: 1},
-		}
-		rows := make([]ui.TableRow, 0, len(entries))
 		for i, p := range entries {
+			if i > 0 {
+				body = append(body, ui.Rule{Common: ui.Common{Key: fmt.Sprintf("rule_%d", i)}})
+			}
+			pluginName := p.Name
 			statusText := "disabled"
 			statusTone := ui.ToneMuted
 			if p.Enabled {
 				statusText = "enabled"
 				statusTone = ui.ToneSuccess
 			}
-			src := p.Source
-			if len(p.Skills) > 0 {
-				src = joinNonEmptyStr(" · ", src, "skills: "+strings.Join(p.Skills, ", "))
-			}
-			rows = append(rows, ui.TableRow{
-				ID:    firstNonEmptyStr(p.Name, fmt.Sprintf("p%d", i)),
-				Title: p.Path,
-				Cells: map[string]ui.Cell{
-					"name":    ui.T(p.Name),
-					"status":  ui.BadgeCell{Text: statusText, Tone: statusTone},
-					"version": ui.T(firstNonEmptyStr(p.Version, "—")),
-					"source":  ui.T(firstNonEmptyStr(src, "local")),
+
+			headKids := []tern.Element{
+				ui.Text{
+					Common: ui.Common{Key: "name"},
+					Spans:  []ui.Span{{T: pluginName, S: "mono strong"}},
+					Wrap:   ui.WrapNone,
 				},
-			})
-		}
-		body = ui.Table{
-			Common: ui.Common{Key: "tbl"},
-			Cols:   cols,
-			Rows:   rows,
+				ui.Badge{
+					Common: ui.Common{Key: "status", Tone: statusTone},
+					Text:   statusText,
+				},
+			}
+			if ver := strings.TrimSpace(p.Version); ver != "" {
+				headKids = append(headKids, ui.Text{
+					Common: ui.Common{Key: "ver"},
+					Spans:  []ui.Span{{T: ver, S: "dim mono"}},
+					Wrap:   ui.WrapNone,
+				})
+			}
+			if src := strings.TrimSpace(p.Source); src != "" {
+				headKids = append(headKids, ui.Text{
+					Common: ui.Common{Key: "src"},
+					Spans:  []ui.Span{{T: "· " + src, S: "muted"}},
+					Wrap:   ui.WrapNone,
+				})
+			}
+
+			detail := ""
+			if len(p.Skills) > 0 {
+				detail = "skills: " + strings.Join(p.Skills, ", ")
+			}
+			body = append(body, buildToggleableNoticeRow(
+				fmt.Sprintf("plugin_%d_%s", i, sanitizeKey(pluginName)),
+				p.Path,
+				headKids,
+				detail,
+				"dim",
+				p.Enabled,
+				"plugin",
+				pluginName,
+				refreshing,
+				busyTarget,
+				onToggle,
+			))
 		}
 	}
 
-	a.mu.Lock()
-	a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
-		return ui.Card{
-			Common:   ui.Common{Key: id, Role: "tagy.notice.plugins"},
-			Icon:     ui.IconPuzzle,
-			Head:     ui.Spans(ui.Span{T: "Installed Plugins", S: "strong"}),
-			Meta:     ui.Spans(ui.Span{T: meta, S: "muted"}),
-			Children: ui.Nodes(body),
+	return ui.Card{
+		Common:   ui.Common{Key: cardKey, Role: "tagy.notice.plugins"},
+		Icon:     ui.IconPuzzle,
+		Head:     ui.Spans(ui.Span{T: "Installed Plugins", S: "strong"}),
+		Meta:     ui.Spans(ui.Span{T: meta, S: "muted"}),
+		End:      buildRefreshNoticeButton("Refresh installed plugins", refreshing && busyTarget == "", refreshing, onRefresh),
+		Children: body,
+	}
+}
+
+func buildToggleableNoticeRow(
+	rowKey, rowTitle string,
+	headKids []tern.Element,
+	detail, detailStyle string,
+	enabled bool,
+	noun, targetName string,
+	refreshing bool,
+	busyTarget string,
+	onToggle func(name string, enable bool),
+) tern.Element {
+	infoKids := []tern.Element{
+		ui.Row{
+			Common:   ui.Common{Key: "head"},
+			Align:    ui.AlignCenter,
+			Gap:      ui.GapXS,
+			Wrap:     true,
+			Children: headKids,
+		},
+	}
+	if strings.TrimSpace(detail) != "" {
+		infoKids = append(infoKids, ui.Text{
+			Common: ui.Common{Key: "detail"},
+			Spans:  []ui.Span{{T: detail, S: detailStyle}},
+			Wrap:   ui.WrapWord,
+		})
+	}
+
+	nextEnable := !enabled
+	toggleText := "Disable"
+	toggleVariant := ui.ButtonQuiet
+	toggleTitle := fmt.Sprintf("Disable %s %s", noun, targetName)
+	if !enabled {
+		toggleText = "Enable"
+		toggleVariant = ui.ButtonDefault
+		toggleTitle = fmt.Sprintf("Enable %s %s", noun, targetName)
+	}
+	isRowBusy := busyTarget != "" && busyTarget == targetName
+	var toggleClick func(*tern.Action)
+	var toggleDisabled ui.Disabled
+	if refreshing || isRowBusy || onToggle == nil {
+		toggleDisabled = ui.Off
+	} else {
+		toggleClick = func(*tern.Action) {
+			onToggle(targetName, nextEnable)
 		}
-	})
-	a.mu.Unlock()
-	a.requestRedraw()
+	}
+
+	return ui.Row{
+		Common: ui.Common{
+			Key:   rowKey,
+			Role:  "tagy.notice.item",
+			Title: rowTitle,
+		},
+		Align: ui.AlignCenter,
+		Gap:   ui.GapSM,
+		Children: ui.Nodes(
+			ui.Col{
+				Common:   ui.Common{Key: "info", Grow: 1},
+				Gap:      ui.GapNone,
+				Children: infoKids,
+			},
+			ui.Button{
+				Common: ui.Common{
+					Key:     "toggle",
+					Title:   toggleTitle,
+					OnClick: toggleClick,
+				},
+				Text:     toggleText,
+				Variant:  toggleVariant,
+				Size:     ui.SizeSM,
+				Busy:     isRowBusy,
+				Disabled: toggleDisabled,
+			},
+		),
+	}
+}
+
+func buildRefreshNoticeButton(title string, busy bool, disabled bool, onRefresh func()) tern.Element {
+	if onRefresh == nil && !busy && !disabled {
+		return nil
+	}
+	label := "Refresh"
+	if busy {
+		label = "Refreshing"
+	}
+	var dis ui.Disabled
+	var click func(*tern.Action)
+	if busy || disabled || onRefresh == nil {
+		dis = ui.Off
+	} else {
+		click = func(*tern.Action) {
+			onRefresh()
+		}
+	}
+	return ui.Button{
+		Common: ui.Common{
+			Key:     "refresh",
+			Title:   title,
+			OnClick: click,
+		},
+		Text:     label,
+		Icon:     ui.IconRepeat,
+		Variant:  ui.ButtonQuiet,
+		Size:     ui.SizeSM,
+		Busy:     busy,
+		Disabled: dis,
+	}
 }
 
 // StartAgentsCardLocked immediately mounts an inline loading card in 0ms and runs
@@ -944,23 +1626,26 @@ func (a *App) ShowAgentsCard(rawArgs string) {
 }
 
 func (a *App) runAgyInfoCardInto(itemID, title string, icon ui.IconName, emptyMsg string, cliArgs ...string) {
+	a.runAgyInfoCardWithRefreshInto(itemID, title, icon, emptyMsg, cliArgs, nil)
+}
+
+func (a *App) runAgyInfoCardWithRefreshInto(itemID, title string, icon ui.IconName, emptyMsg string, cliArgs []string, onRefresh func(id string)) {
 	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
 	defer cancel()
 
 	out, err := a.execAgyCLI(ctx, false, cliArgs...)
 	cleaned := strings.TrimSpace(stripANSICodes(string(out)))
 
-	var body tern.Element
-	var metaRich ui.Rich
-	tone := ui.Tone("")
-
-	switch {
-	case err != nil && cleaned == "":
+	if err != nil && cleaned == "" {
 		errText := fmt.Sprintf("Failed to run agy %s: %v", strings.Join(cliArgs, " "), err)
 		argsCopy := slices.Clone(cliArgs)
 		a.mu.Lock()
 		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
 			return buildErrorNoticeCard(id, "tagy.notice.cli", icon, title, errText, func() {
+				if onRefresh != nil {
+					onRefresh(id)
+					return
+				}
 				a.mu.Lock()
 				rid, ok := a.beginNoticeRefreshLocked(id, func(cid string) tern.Element {
 					return buildLoadingNoticeCard(cid, "tagy.notice.cli", icon, title, "", "Retrying…")
@@ -968,14 +1653,25 @@ func (a *App) runAgyInfoCardInto(itemID, title string, icon ui.IconName, emptyMs
 				a.mu.Unlock()
 				if ok {
 					a.requestRedraw()
-					go a.runAgyInfoCardInto(rid, title, icon, emptyMsg, argsCopy...)
+					go a.runAgyInfoCardWithRefreshInto(rid, title, icon, emptyMsg, argsCopy, nil)
 				}
 			})
 		})
 		a.mu.Unlock()
 		a.requestRedraw()
 		return
-	case err != nil:
+	}
+
+	a.renderInfoResultInto(itemID, title, icon, emptyMsg, cleaned, err, onRefresh)
+}
+
+func (a *App) renderInfoResultInto(itemID, title string, icon ui.IconName, emptyMsg, cleaned string, cmdErr error, onRefresh func(id string)) {
+	var body tern.Element
+	var metaRich ui.Rich
+	tone := ui.Tone("")
+
+	switch {
+	case cmdErr != nil:
 		tone = ui.ToneWarning
 		body = ui.Code{
 			Common: ui.Common{Key: "err_out"},
@@ -1016,11 +1712,18 @@ func (a *App) runAgyInfoCardInto(itemID, title string, icon ui.IconName, emptyMs
 
 	a.mu.Lock()
 	a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+		var endEl tern.Element
+		if onRefresh != nil {
+			endEl = buildRefreshNoticeButton("Refresh "+title, false, false, func() {
+				onRefresh(id)
+			})
+		}
 		return ui.Card{
 			Common:   ui.Common{Key: id, Role: "tagy.notice.cli", Tone: tone},
 			Icon:     icon,
 			Head:     ui.Spans(ui.Span{T: title, S: "strong"}),
 			Meta:     metaRich,
+			End:      endEl,
 			Children: ui.Nodes(body),
 		}
 	})
@@ -1028,72 +1731,398 @@ func (a *App) runAgyInfoCardInto(itemID, title string, icon ui.IconName, emptyMs
 	a.requestRedraw()
 }
 
+const (
+	diffModeAll      = "all"
+	diffModeStaged   = "staged"
+	diffModeUnstaged = "unstaged"
+	diffModeCustom   = "custom"
+)
+
+// WorkspaceDiffSpec describes a validated, tokenized `/diff [args]` query.
+type WorkspaceDiffSpec struct {
+	Mode        string
+	RawArgs     string
+	GitArgs     []string
+	Label       string
+	Custom      bool
+	ShowUntrack bool
+}
+
+// ParseWorkspaceDiffArgs tokenizes and validates user-supplied `/diff [args]`
+// without invoking any shell, rejecting flags that write files or invoke
+// external commands.
+func ParseWorkspaceDiffArgs(rawArgs string) (WorkspaceDiffSpec, error) {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		return WorkspaceDiffSpec{
+			Mode:        diffModeAll,
+			Label:       "All",
+			ShowUntrack: true,
+		}, nil
+	}
+	tokens, err := splitCommandArgs(trimmed)
+	if err != nil {
+		return WorkspaceDiffSpec{}, err
+	}
+	if len(tokens) == 0 {
+		return WorkspaceDiffSpec{
+			Mode:        diffModeAll,
+			Label:       "All",
+			ShowUntrack: true,
+		}, nil
+	}
+
+	var gitArgs []string
+	sawStaged := false
+	sawUnstaged := false
+	sawCustom := false
+	afterDoubleDash := false
+
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		if !afterDoubleDash && tok == "--" {
+			afterDoubleDash = true
+			gitArgs = append(gitArgs, tok)
+			sawCustom = true
+			continue
+		}
+		if !afterDoubleDash {
+			lower := strings.ToLower(tok)
+			if isBlockedGitDiffFlag(tok) {
+				return WorkspaceDiffSpec{}, fmt.Errorf("disallowed git diff option %q", tok)
+			}
+			switch lower {
+			case "--staged", "--cached":
+				if !sawStaged {
+					gitArgs = append(gitArgs, "--cached")
+				}
+				sawStaged = true
+				continue
+			case "--unstaged", "--working":
+				sawUnstaged = true
+				continue
+			}
+		}
+		sawCustom = true
+		gitArgs = append(gitArgs, tok)
+	}
+
+	if sawStaged && sawUnstaged {
+		return WorkspaceDiffSpec{}, errors.New("cannot combine --staged and --unstaged")
+	}
+
+	switch {
+	case !sawCustom && sawStaged:
+		return WorkspaceDiffSpec{
+			Mode:        diffModeStaged,
+			RawArgs:     "--staged",
+			GitArgs:     []string{"--cached"},
+			Label:       "Staged",
+			ShowUntrack: false,
+		}, nil
+	case !sawCustom && sawUnstaged:
+		return WorkspaceDiffSpec{
+			Mode:        diffModeUnstaged,
+			RawArgs:     "--unstaged",
+			Label:       "Unstaged",
+			ShowUntrack: true,
+		}, nil
+	default:
+		return WorkspaceDiffSpec{
+			Mode:        diffModeCustom,
+			RawArgs:     trimmed,
+			GitArgs:     gitArgs,
+			Label:       truncateSingleLine(trimmed, 42),
+			Custom:      true,
+			ShowUntrack: false,
+		}, nil
+	}
+}
+
+func isBlockedGitDiffFlag(flag string) bool {
+	if !strings.HasPrefix(flag, "-") {
+		return false
+	}
+	if flag == "-O" || strings.HasPrefix(flag, "-O") {
+		return true
+	}
+	lower := strings.ToLower(flag)
+	return lower == "--output" || strings.HasPrefix(lower, "--output=") ||
+		lower == "--ext-diff" || lower == "--textconv" ||
+		lower == "--no-index" ||
+		lower == "--exec" || strings.HasPrefix(lower, "--exec=") ||
+		lower == "--upload-pack" || strings.HasPrefix(lower, "--upload-pack=")
+}
+
+// splitCommandArgs tokenizes an argument string into argv tokens supporting
+// single and double quotes while preserving Windows backslash paths verbatim.
+func splitCommandArgs(raw string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	quote := byte(0)
+
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && ch == '\\' && i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\\') {
+				i++
+				cur.WriteByte(raw[i])
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+
+		switch ch {
+		case ' ', '\t', '\r', '\n':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case '"', '\'':
+			quote = ch
+			inToken = true
+		default:
+			cur.WriteByte(ch)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, errors.New("unterminated quote in arguments")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
 // StartWorkspaceDiffLocked immediately mounts an inline loading card in 0ms and runs
 // `git diff` via `pathutil.RunHiddenOutput` in the background, swapping the card in place.
 func (a *App) StartWorkspaceDiffLocked(replaceItemID string) string {
+	return a.StartWorkspaceDiffWithArgsLocked(replaceItemID, "")
+}
+
+// StartWorkspaceDiffWithArgsLocked mounts or replaces an inline Workspace Changes
+// card in place and executes a validated `git diff` query asynchronously.
+func (a *App) StartWorkspaceDiffWithArgsLocked(replaceItemID, rawArgs string) string {
+	loadingMeta := truncateSingleLine(strings.TrimSpace(rawArgs), 42)
 	itemID, ok := a.beginNoticeRefreshLocked(replaceItemID, func(id string) tern.Element {
-		return buildLoadingNoticeCard(id, "tagy.notice.diff", ui.IconDiff, "Workspace Changes", "", "Inspecting workspace Git changes…")
+		return buildLoadingNoticeCard(id, "tagy.notice.diff", ui.IconDiff, "Workspace Changes", loadingMeta, "Inspecting workspace Git changes…")
 	})
 	if !ok {
 		return ""
 	}
-	go a.fetchAndReplaceWorkspaceDiff(itemID)
+	go a.fetchAndReplaceWorkspaceDiff(itemID, rawArgs)
 	return itemID
 }
 
 // ShowWorkspaceDiff runs `git diff` in the active workspace via `pathutil.RunHiddenOutput`
 // and renders per-file collapsible `ui.Diff` cards inline in the transcript.
 func (a *App) ShowWorkspaceDiff() {
+	a.ShowWorkspaceDiffWithArgs("")
+}
+
+// ShowWorkspaceDiffWithArgs runs `git diff` with optional validated user arguments
+// (e.g., `--staged`, `--unstaged`, `HEAD~1`, `main`, or file paths) and renders
+// an interactive inline transcript card.
+func (a *App) ShowWorkspaceDiffWithArgs(rawArgs string) {
 	a.mu.Lock()
-	a.StartWorkspaceDiffLocked("")
+	a.StartWorkspaceDiffWithArgsLocked("", rawArgs)
 	a.mu.Unlock()
 	a.requestRedraw()
 }
 
-func (a *App) fetchAndReplaceWorkspaceDiff(itemID string) {
+func (a *App) buildDiffCardEndControls(itemID string, spec WorkspaceDiffSpec, rawArgs string) tern.Element {
+	activeTab := spec.Mode
+	if spec.Custom {
+		activeTab = ""
+	}
+	return ui.Row{
+		Common: ui.Common{Key: "diff_actions"},
+		Align:  ui.AlignCenter,
+		Gap:    ui.GapXS,
+		Children: ui.Nodes(
+			ui.Tabs{
+				Common: ui.Common{
+					Key: "diff_mode",
+					OnSelect: func(ev *tern.Select) {
+						var nextArgs string
+						switch ev.Item {
+						case diffModeStaged:
+							nextArgs = "--staged"
+						case diffModeUnstaged:
+							nextArgs = "--unstaged"
+						default:
+							nextArgs = ""
+						}
+						a.mu.Lock()
+						a.StartWorkspaceDiffWithArgsLocked(itemID, nextArgs)
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+				Variant: ui.TabsSegmented,
+				Active:  activeTab,
+				Items: []ui.Tab{
+					{ID: diffModeAll, Label: ui.T("All")},
+					{ID: diffModeStaged, Label: ui.T("Staged")},
+					{ID: diffModeUnstaged, Label: ui.T("Unstaged")},
+				},
+			},
+			ui.Button{
+				Common: ui.Common{
+					Key:   "refresh",
+					Title: "Refresh workspace diff",
+					OnClick: func(*tern.Action) {
+						a.mu.Lock()
+						a.StartWorkspaceDiffWithArgsLocked(itemID, rawArgs)
+						a.mu.Unlock()
+						a.requestRedraw()
+					},
+				},
+				Text:    "Refresh",
+				Icon:    ui.IconRepeat,
+				Variant: ui.ButtonQuiet,
+				Size:    ui.SizeSM,
+			},
+		),
+	}
+}
+
+func (a *App) fetchAndReplaceWorkspaceDiff(itemID, rawArgs string) {
+	spec, specErr := ParseWorkspaceDiffArgs(rawArgs)
+	if specErr != nil {
+		a.mu.Lock()
+		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+			return ui.Card{
+				Common: ui.Common{Key: id, Role: "tagy.notice.diff", Tone: ui.ToneError},
+				Icon:   ui.IconDiff,
+				Head:   ui.Spans(ui.Span{T: "Workspace Changes", S: "strong"}),
+				End:    a.buildDiffCardEndControls(id, WorkspaceDiffSpec{Mode: diffModeCustom, Custom: true}, ""),
+				Children: ui.Nodes(
+					ui.Text{
+						Common: ui.Common{Key: "err_txt"},
+						Spans:  []ui.Span{{T: "Invalid /diff arguments: " + specErr.Error(), S: "error"}},
+						Wrap:   ui.WrapWord,
+					},
+				),
+			}
+		})
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
 	a.mu.Lock()
 	cwd := a.cwd
 	a.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 	defer cancel()
 
-	diffOut, err := pathutil.RunHiddenOutput(ctx, "", "git", "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false", "diff", "HEAD")
-	if err != nil {
-		diffOut, _ = pathutil.RunHiddenOutput(ctx, "", "git", "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false", "diff")
+	runGit := func(args ...string) ([]byte, error) {
+		full := append([]string{"--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false"}, args...)
+		out, err := pathutil.RunHiddenOutput(ctx, "", "git", full...)
+		if err != nil && len(bytes.TrimSpace(out)) == 0 {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+				return exitErr.Stderr, err
+			}
+		}
+		return out, err
 	}
-	statusOut, _ := pathutil.RunHiddenOutput(ctx, "", "git", "--no-optional-locks", "-C", cwd, "-c", "core.fsmonitor=false", "status", "--short")
+
+	var diffOut []byte
+	var diffErr error
+
+	switch spec.Mode {
+	case diffModeAll:
+		diffOut, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv", "HEAD")
+		if diffErr != nil {
+			// Distinguish an unborn HEAD (brand-new repo with zero commits) from a non-repo error.
+			if _, revErr := runGit("rev-parse", "--is-inside-work-tree"); revErr == nil {
+				stagedOut, _ := runGit("diff", "--no-ext-diff", "--no-textconv", "--cached")
+				unstagedOut, _ := runGit("diff", "--no-ext-diff", "--no-textconv")
+				diffOut = bytes.TrimSpace(append(bytes.TrimSpace(stagedOut), append([]byte("\n"), bytes.TrimSpace(unstagedOut)...)...))
+				diffErr = nil
+			}
+		}
+	case diffModeStaged:
+		diffOut, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv", "--cached")
+	case diffModeUnstaged:
+		diffOut, diffErr = runGit("diff", "--no-ext-diff", "--no-textconv")
+	default:
+		gitCmdArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv"}, spec.GitArgs...)
+		diffOut, diffErr = runGit(gitCmdArgs...)
+	}
+
+	if diffErr != nil {
+		errDetail := strings.TrimSpace(stripANSICodes(string(diffOut)))
+		if errDetail == "" {
+			errDetail = diffErr.Error()
+		}
+		a.mu.Lock()
+		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
+			return ui.Card{
+				Common: ui.Common{Key: id, Role: "tagy.notice.diff", Tone: ui.ToneError},
+				Icon:   ui.IconDiff,
+				Head:   ui.Spans(ui.Span{T: "Workspace Changes", S: "strong"}),
+				Meta:   ui.Spans(ui.Span{T: spec.Label, S: "muted"}),
+				End:    a.buildDiffCardEndControls(id, spec, rawArgs),
+				Children: ui.Nodes(
+					ui.Text{
+						Common: ui.Common{Key: "err_txt"},
+						Spans:  []ui.Span{{T: truncateSingleLine(errDetail, 240), S: "error"}},
+						Wrap:   ui.WrapWord,
+					},
+				),
+			}
+		})
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
+	var shortStat string
+	if spec.ShowUntrack {
+		if statusOut, sErr := runGit("status", "--short"); sErr == nil {
+			shortStat = strings.TrimSpace(string(statusOut))
+		}
+	}
 
 	patch := strings.TrimSpace(string(diffOut))
-	shortStat := strings.TrimSpace(string(statusOut))
-	if patch == "" && shortStat == "" {
+	untracked := extractUntrackedStatusPaths(shortStat)
+	if patch == "" && len(untracked) == 0 && (spec.Mode != diffModeAll || shortStat == "") {
+		emptyMsg := "Working tree is clean."
+		switch spec.Mode {
+		case diffModeStaged:
+			emptyMsg = "No staged changes."
+		case diffModeUnstaged:
+			emptyMsg = "No unstaged changes."
+		case diffModeCustom:
+			emptyMsg = fmt.Sprintf("No differences for %s.", spec.Label)
+		}
+		cleanMeta := joinNonEmptyStr(" · ", spec.Label, "clean")
 		a.mu.Lock()
 		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
 			return ui.Card{
 				Common: ui.Common{Key: id, Role: "tagy.notice.diff"},
 				Icon:   ui.IconDiff,
 				Head:   ui.Spans(ui.Span{T: "Workspace Changes", S: "strong"}),
-				Meta:   ui.Spans(ui.Span{T: "clean", S: "muted"}),
-				End: ui.Button{
-					Common: ui.Common{
-						Key:   "refresh",
-						Title: "Refresh workspace diff",
-						OnClick: func(*tern.Action) {
-							a.mu.Lock()
-							a.StartWorkspaceDiffLocked(id)
-							a.mu.Unlock()
-							a.requestRedraw()
-						},
-					},
-					Text:    "Refresh",
-					Icon:    ui.IconRepeat,
-					Variant: ui.ButtonQuiet,
-					Size:    ui.SizeSM,
-				},
+				Meta:   ui.Spans(ui.Span{T: cleanMeta, S: "muted"}),
+				End:    a.buildDiffCardEndControls(id, spec, rawArgs),
 				Children: ui.Nodes(
 					ui.Text{
 						Common: ui.Common{Key: "clean"},
-						Spans:  []ui.Span{{T: "Working tree is clean.", S: "muted"}},
+						Spans:  []ui.Span{{T: emptyMsg, S: "muted"}},
 					},
 				),
 			}
@@ -1104,7 +2133,6 @@ func (a *App) fetchAndReplaceWorkspaceDiff(itemID string) {
 	}
 
 	fileDiffs := splitGitDiffByFile(patch)
-	untracked := extractUntrackedStatusPaths(shortStat)
 
 	var children []tern.Element
 	totalAdded, totalRemoved := 0, 0
@@ -1148,7 +2176,14 @@ func (a *App) fetchAndReplaceWorkspaceDiff(itemID string) {
 		})
 	}
 
-	if len(children) == 0 && shortStat != "" {
+	if len(children) == 0 && patch != "" {
+		children = append(children, ui.Code{
+			Common: ui.Common{Key: "raw_diff"},
+			Lang:   "text",
+			Text:   limitLines(patch, 80),
+			Wrap:   true,
+		})
+	} else if len(children) == 0 && shortStat != "" {
 		children = append(children, ui.Code{
 			Common: ui.Common{Key: "status"},
 			Lang:   "text",
@@ -1157,6 +2192,9 @@ func (a *App) fetchAndReplaceWorkspaceDiff(itemID string) {
 	}
 
 	var metaParts []string
+	if spec.Label != "" {
+		metaParts = append(metaParts, spec.Label)
+	}
 	if len(fileDiffs) > 0 {
 		noun := "files"
 		if len(fileDiffs) == 1 {
@@ -1173,26 +2211,11 @@ func (a *App) fetchAndReplaceWorkspaceDiff(itemID string) {
 	a.mu.Lock()
 	a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
 		return ui.Card{
-			Common: ui.Common{Key: id, Role: "tagy.notice.diff"},
-			Icon:   ui.IconDiff,
-			Head:   ui.Spans(ui.Span{T: "Workspace Changes", S: "strong"}),
-			Meta:   ui.Spans(ui.Span{T: metaStr, S: "muted"}),
-			End: ui.Button{
-				Common: ui.Common{
-					Key:   "refresh",
-					Title: "Refresh workspace diff",
-					OnClick: func(*tern.Action) {
-						a.mu.Lock()
-						a.StartWorkspaceDiffLocked(id)
-						a.mu.Unlock()
-						a.requestRedraw()
-					},
-				},
-				Text:    "Refresh",
-				Icon:    ui.IconRepeat,
-				Variant: ui.ButtonQuiet,
-				Size:    ui.SizeSM,
-			},
+			Common:   ui.Common{Key: id, Role: "tagy.notice.diff"},
+			Icon:     ui.IconDiff,
+			Head:     ui.Spans(ui.Span{T: "Workspace Changes", S: "strong"}),
+			Meta:     ui.Spans(ui.Span{T: metaStr, S: "muted"}),
+			End:      a.buildDiffCardEndControls(id, spec, rawArgs),
 			Children: children,
 		}
 	})

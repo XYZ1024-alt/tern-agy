@@ -43,8 +43,8 @@ func (a *App) handleSwarmWorkspaceKeyLocked(k tern.Key) (consumed bool, restoreC
 	if sw.SearchFocused {
 		switch {
 		case k.Is("escape"):
-			if sw.SearchQuery != "" {
-				sw.SearchQuery = ""
+			if !sw.SearchBuf.Empty() {
+				sw.ClearSearchQuery()
 			}
 			sw.SearchFocused = false
 			a.forceFocus = true
@@ -52,50 +52,72 @@ func (a *App) handleSwarmWorkspaceKeyLocked(k tern.Key) (consumed bool, restoreC
 			sw.SearchFocused = false
 			a.forceFocus = true
 		case k.Is("ctrl+c"):
-			sw.SearchQuery = ""
+			sw.ClearSearchQuery()
 			sw.SearchFocused = false
 			a.forceFocus = true
-		case k.Is("backspace"):
-			sw.SearchQuery = popLastRune(sw.SearchQuery)
-		case k.Is("ctrl+u"), k.Is("meta+backspace"):
-			sw.SearchQuery = ""
-		case k.Name == "paste" && k.Text != "":
-			sw.SearchQuery += filterSingleLineText(k.Text)
-		case k.Text != "" && !k.Ctrl && !k.Alt && !k.Meta:
-			sw.SearchQuery += filterSingleLineText(k.Text)
+		default:
+			applySingleLineKeyEdit(&sw.SearchBuf, k, sw.SearchLastNativeEdit)
 		}
 		return true, false, "", "", ""
 	}
 
-	// 3. Inline Board Quick Reply input focus mode.
+	// 3. Inline Board Quick Reply input focus mode (with lightweight @worker completion).
 	if sw.ReplyFocused {
+		if sw.ReplyMentionsOpen() {
+			switch {
+			case k.Is("up"), k.Is("ctrl+p"):
+				n := len(sw.ReplyMentionItems)
+				sw.ReplyMentionSel = (sw.ReplyMentionSel - 1 + n) % n
+				return true, false, "", "", ""
+			case k.Is("down"), k.Is("ctrl+n"):
+				n := len(sw.ReplyMentionItems)
+				sw.ReplyMentionSel = (sw.ReplyMentionSel + 1) % n
+				return true, false, "", "", ""
+			case k.Is("tab"), k.Is("enter"):
+				sw.AcceptReplyMention()
+				return true, false, "", "", ""
+			case k.Is("escape"):
+				sw.CloseReplyMentions()
+				sw.ReplyMentionDismissed = true
+				return true, false, "", "", ""
+			}
+		}
+
 		switch {
 		case k.Is("escape"):
+			sw.CloseReplyMentions()
+			sw.ReplyMentionDismissed = false
 			sw.ReplyFocused = false
 			a.forceFocus = true
 		case k.Is("ctrl+c"):
-			if sw.ReplyDraft != "" {
-				sw.ReplyDraft = ""
+			if !sw.ReplyBuf.Empty() {
+				sw.ClearReplyDraft()
 			} else {
+				sw.CloseReplyMentions()
+				sw.ReplyMentionDismissed = false
 				sw.ReplyFocused = false
 				a.forceFocus = true
 			}
 		case k.Is("enter"):
-			msg := strings.TrimSpace(sw.ReplyDraft)
+			msg := strings.TrimSpace(sw.ReplyBuf.String())
 			if msg != "" {
-				sw.ReplyDraft = ""
+				sw.ClearReplyDraft()
 				sw.ReplyFocused = false
 				a.forceFocus = true
 				return true, false, msg, "", ""
 			}
-		case k.Is("backspace"):
-			sw.ReplyDraft = popLastRune(sw.ReplyDraft)
-		case k.Is("ctrl+u"), k.Is("meta+backspace"):
-			sw.ReplyDraft = ""
-		case k.Name == "paste" && k.Text != "":
-			sw.ReplyDraft += filterSingleLineText(k.Text)
-		case k.Text != "" && !k.Ctrl && !k.Alt && !k.Meta:
-			sw.ReplyDraft += filterSingleLineText(k.Text)
+		case k.Is("tab"):
+			sw.ReplyMentionDismissed = false
+			sw.RefreshReplyMentions()
+		default:
+			prev := sw.ReplyBuf.String()
+			prevCursor := sw.ReplyBuf.cursor
+			if edited, _ := applySingleLineKeyEdit(&sw.ReplyBuf, k, sw.ReplyLastNativeEdit); edited {
+				if sw.ReplyBuf.String() != prev || sw.ReplyBuf.cursor != prevCursor {
+					sw.ReplyMentionDismissed = false
+					sw.RefreshReplyMentions()
+				}
+			}
 		}
 		return true, false, "", "", ""
 	}
@@ -108,9 +130,9 @@ func (a *App) handleSwarmWorkspaceKeyLocked(k tern.Key) (consumed bool, restoreC
 
 	case k.Is("escape"):
 		switch {
-		case sw.Tab == SwarmTabBoard && (sw.FilterMember != "" || sw.SearchQuery != "" || sw.FilterKind != SwarmFilterAll):
+		case sw.Tab == SwarmTabBoard && (sw.FilterMember != "" || !sw.SearchBuf.Empty() || sw.FilterKind != SwarmFilterAll):
 			sw.FilterMember = ""
-			sw.SearchQuery = ""
+			sw.ClearSearchQuery()
 			sw.FilterKind = SwarmFilterAll
 			sw.HighlightSeq = 0
 		default:
@@ -175,9 +197,11 @@ func (a *App) handleSwarmWorkspaceKeyLocked(k tern.Key) (consumed bool, restoreC
 			sw.TabChosenByUser = true
 			sw.ReplyFocused = true
 			sw.SearchFocused = false
-			if sw.ReplyDraft == "" && sw.FilterMember != "" {
-				sw.ReplyDraft = "@" + sw.FilterMember + " "
+			if sw.ReplyBuf.Empty() && sw.FilterMember != "" {
+				sw.SetReplyDraft("@" + sw.FilterMember + " ")
 			}
+			sw.ReplyMentionDismissed = false
+			sw.RefreshReplyMentions()
 			a.forceFocus = true
 		}
 
@@ -244,55 +268,20 @@ func (a *App) stepSelectedSwarmAgentLocked(delta int) {
 	}
 }
 
-func utf16Len(s string) int {
-	return len(utf16.Encode([]rune(s)))
+func applySingleLineNativeEdit(buf *Composer, ev *tern.Edit) bool {
+	if ev == nil {
+		return false
+	}
+	insertText := ev.Text
+	cursor16 := ev.Cursor
+	if strings.ContainsAny(insertText, "\r\n") {
+		insertText = singleLineSanitize(insertText)
+		cursor16 = ev.From + len(utf16.Encode([]rune(insertText)))
+	}
+	return buf.ApplyNativeEdit(ev.From, ev.To, insertText, cursor16, ev.Len)
 }
 
-func applyUTF16StringEdit(cur string, from16, to16 int, insertText string, expectedLen int) (string, bool) {
-	runes := []rune(cur)
-	if expectedLen != len(utf16.Encode(runes)) {
-		return cur, false
-	}
-	from := runeOffsetFromUTF16(runes, from16)
-	to := runeOffsetFromUTF16(runes, to16)
-	if to < from {
-		from, to = to, from
-	}
-	clean := filterSingleLineText(insertText)
-	next := make([]rune, 0, len(runes)-(to-from)+len([]rune(clean)))
-	next = append(next, runes[:from]...)
-	next = append(next, []rune(clean)...)
-	next = append(next, runes[to:]...)
-	return string(next), true
-}
-
-func runeOffsetFromUTF16(runes []rune, u16 int) int {
-	if u16 <= 0 {
-		return 0
-	}
-	acc := 0
-	for i, r := range runes {
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if acc+w > u16 {
-			return i
-		}
-		acc += w
-	}
-	return len(runes)
-}
-
-func popLastRune(s string) string {
-	r := []rune(s)
-	if len(r) == 0 {
-		return ""
-	}
-	return string(r[:len(r)-1])
-}
-
-func filterSingleLineText(s string) string {
+func singleLineSanitize(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
