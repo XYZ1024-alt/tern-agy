@@ -1177,6 +1177,8 @@ func (a *App) ResetToNewSession() {
 	a.usedTokens = 0
 	a.contextWindow = 0
 	a.queue = nil
+	a.urgentPrompt = nil
+	a.urgentCancelDone = nil
 	a.pendingImages = nil
 	a.localCmdCancel = nil
 	a.running = false
