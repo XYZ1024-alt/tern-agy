@@ -119,6 +119,10 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		a.StartAgentsCardLocked(arg)
 		return true
 
+	case "task", "tasks":
+		go a.OpenTasksModal()
+		return true
+
 	case "swarm":
 		switch strings.ToLower(arg) {
 		case "board", "pane":

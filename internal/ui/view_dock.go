@@ -178,7 +178,7 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 					pair("/swarm board", "open live Swarm Workspace"),
 					pair("/model · /effort · /mode", "session config"),
 					pair("/usage · /context · /diff", "quota, context & git diff"),
-					pair("/skills · /mcp · /plugin · /agents", "skills & integrations"),
+					pair("/skills · /mcp · /plugin · /agents · /tasks", "skills, tasks & integrations"),
 					pair("/resume · /continue · /fork · /new · /exit", "session control"),
 				},
 			},
@@ -669,6 +669,12 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 
 	if a.swarm.BoardOpen {
 		layer = append(layer, a.buildSwarmWorkspaceOverlayLocked())
+	}
+
+	if a.tasksModal.Open {
+		if tOv := a.buildTasksOverlayLocked(); tOv != nil {
+			layer = append(layer, tOv)
+		}
 	}
 
 	for _, t := range a.toasts {
