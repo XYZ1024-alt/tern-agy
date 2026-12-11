@@ -239,20 +239,12 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 			a.lastAct = Activity{State: "done"}
 		}
 
-		var nextTurn *ConversationTurn
-		var nextItem *queuedPrompt
-		if !aborted {
-			nextTurn, nextItem = a.dequeueNextEntryLocked()
-		}
+		nextTurn, nextItem, cancelDone := a.dequeueNextTurnLocked(!aborted)
 		a.mu.Unlock()
 		a.requestRedraw()
 		go a.probeGitBranchAsync()
 
-		if nextItem != nil && nextItem.IsBang {
-			go a.RunBangShellCommand(nextItem.Text)
-		} else if nextTurn != nil && nextItem != nil {
-			go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
-		}
+		a.launchDequeuedTurn(nextTurn, nextItem, cancelDone)
 	}()
 }
 

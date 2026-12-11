@@ -169,6 +169,7 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 				Layout: ui.KVInline,
 				Items: []ui.Pair{
 					pair("Enter / Shift+Enter", "send / newline"),
+					pair("Alt+M", "interrupt & send immediately"),
 					pair("Shift+Tab", "cycle mode"),
 					pair("Ctrl+V / Alt+V", "paste / image"),
 					pair("Ctrl+O", "expand traces & tools"),
@@ -334,7 +335,7 @@ func (a *App) buildComposerNodeLocked() tern.Element {
 
 	placeholder := "Ask Antigravity anything…"
 	if a.running {
-		placeholder = "Queue a follow-up…"
+		placeholder = "Queue a follow-up (Alt+M to interrupt & send)…"
 	}
 
 	editor := ui.Editor{

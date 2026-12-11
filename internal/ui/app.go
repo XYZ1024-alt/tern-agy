@@ -158,6 +158,8 @@ type App struct {
 	seqCounter      int
 
 	queue             []queuedPrompt
+	urgentPrompt      *queuedPrompt
+	urgentCancelDone  chan struct{}
 	pendingImages     []ImageAttachment
 	blobCache         map[string]string
 	refreshingNotices map[string]bool

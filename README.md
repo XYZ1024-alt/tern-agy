@@ -95,6 +95,7 @@ agy
 | Shortcut | Action |
 | --- | --- |
 | `Enter` | Send message (queues while a turn is running) |
+| `Alt+M` | Interrupt active turn and send immediately (or promote first queued prompt) |
 | `Shift+Enter` / `Alt+Enter` | Insert newline |
 | `Ctrl+V` / `Alt+V` | Paste text, workspace `@file` paths, copied image files, or clipboard screenshots |
 | `Backspace` (when empty) | Remove the last attached image in composer |
