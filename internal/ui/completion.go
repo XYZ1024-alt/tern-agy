@@ -106,6 +106,7 @@ var LocalUICommands = []BuiltinCommandSpec{
 	{Name: "mcp", Hint: "[subcmd]", Description: "List or manage configured MCP servers via agy mcp"},
 	{Name: "plugin", Hint: "[subcmd]", Description: "List or manage installed plugins via agy plugin"},
 	{Name: "agents", Description: "List configured custom agents via agy agents"},
+	{Name: "tasks", Description: "Open the Task Manager panel to monitor background shell tasks and logs"},
 	{Name: "new", Description: "Start a fresh conversation keeping your active model and mode"},
 	{Name: "clear", Description: "Clear transcript and start a fresh conversation"},
 	{Name: "copy", Hint: "[n]", Description: "Copy the latest assistant response to the clipboard"},

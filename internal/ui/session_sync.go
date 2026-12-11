@@ -314,6 +314,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.sessionID = targetSessionID
 	a.lastSessionID = ""
 	a.swarm.Reset()
+	a.tasksModal = tasksModalState{}
 	a.swarm.SyncFromDiskWithWorkspace(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 	a.mu.Unlock()
 	a.requestRedraw()
@@ -1173,6 +1174,7 @@ func (a *App) ResetToNewSession() {
 	a.lastSessionID = ""
 	a.sessionName = ""
 	a.swarm.Reset()
+	a.tasksModal = tasksModalState{}
 	a.swarm.SetWorkspaceDir(a.cwd)
 	a.usedTokens = 0
 	a.contextWindow = 0
