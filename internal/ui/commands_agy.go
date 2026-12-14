@@ -600,6 +600,8 @@ func (a *App) ShowContextCard() {
 		tokenSummary = fmt.Sprintf("%s / %s tokens", formatWithCommas(used), formatWithCommas(win))
 	} else if used > 0 {
 		tokenSummary = fmt.Sprintf("%s tokens", formatWithCommas(used))
+	} else if a.compactedPendingUsage {
+		tokenSummary = "Compacted · updates on next turn"
 	}
 
 	pair := func(k, v, style string) ui.Pair {

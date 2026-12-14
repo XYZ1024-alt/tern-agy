@@ -294,11 +294,15 @@ func (a *App) buildWorkingLineLocked() tern.Element {
 		return nil
 	}
 	turnKey := "cur"
+	workingLabel := "Thinking…"
 	if len(a.turns) > 0 {
 		last := a.turns[len(a.turns)-1]
 		turnKey = last.ID
 		if len(last.Items) > 0 {
 			return nil
+		}
+		if last.IsCompact {
+			workingLabel = "Compacting conversation…"
 		}
 	}
 	var workingAge float64
@@ -313,7 +317,7 @@ func (a *App) buildWorkingLineLocked() tern.Element {
 			ui.Spinner{Common: ui.Common{Key: "spinner", Tone: ui.ToneAccent}, Style: ui.SpinnerStarburst},
 			ui.Elapsed{Common: ui.Common{Key: "elapsed"}, Age: workingAge, Format: ui.ElapsedShort},
 			ui.Text{Common: ui.Common{Key: "sep", Role: "omp.working.sep"}, Text: "·"},
-			ui.Shimmer{Common: ui.Common{Key: "label", Role: "omp.working.label"}, Text: "Thinking…"},
+			ui.Shimmer{Common: ui.Common{Key: "label", Role: "omp.working.label"}, Text: workingLabel},
 			ui.Row{Common: ui.Common{Key: "fill", Grow: 1}},
 		),
 	}

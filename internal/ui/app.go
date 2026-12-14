@@ -138,8 +138,9 @@ type App struct {
 	modeValue   string
 	modeLabel   string
 
-	usedTokens    int64
-	contextWindow int64
+	usedTokens            int64
+	contextWindow         int64
+	compactedPendingUsage bool
 
 	turns           []*ConversationTurn
 	toolIndex       map[string]*TurnItem

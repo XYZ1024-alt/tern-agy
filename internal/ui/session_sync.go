@@ -306,6 +306,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.plan = nil
 	a.usedTokens = 0
 	a.contextWindow = 0
+	a.compactedPendingUsage = false
 	a.sessionName = ""
 	a.replaying = true
 	a.creatingSession = true
@@ -496,8 +497,11 @@ func (a *App) applySessionStateLocked(st *acp.SessionState) {
 	if st.SessionID != "" {
 		changedSID := a.sessionID != st.SessionID
 		a.sessionID = st.SessionID
-		if changedSID && a.swarm.InspectSessionID == "" {
-			a.swarm.SyncFromDiskWithWorkspace(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
+		if changedSID {
+			a.compactedPendingUsage = false
+			if a.swarm.InspectSessionID == "" {
+				a.swarm.SyncFromDiskWithWorkspace(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
+			}
 		}
 	}
 	a.observeSessionCatalogLocked(st)
@@ -1176,6 +1180,7 @@ func (a *App) ResetToNewSession() {
 	a.swarm.SetWorkspaceDir(a.cwd)
 	a.usedTokens = 0
 	a.contextWindow = 0
+	a.compactedPendingUsage = false
 	a.queue = nil
 	a.pendingImages = nil
 	a.localCmdCancel = nil
