@@ -2,16 +2,19 @@ package ui
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
@@ -35,37 +38,105 @@ type SessionTask struct {
 	StepIndex  int
 }
 
-type tasksModalState struct {
-	Open          bool
-	SelectedIndex int
-	Tasks         []SessionTask
-	Signature     string
-	LastRefreshed time.Time
+type cachedTaskMessage struct {
+	stamp     fileStamp
+	fileName  string
+	sender    string
+	kind      string
+	title     string
+	command   string
+	stepIndex int
+	timestamp time.Time
+	content   string
+	msgTitle  string
+	status    string
+	logPath   string
 }
 
-const maxTaskLogTailBytes = 32 * 1024
+type cachedTranscriptTask struct {
+	shortID   string
+	fullID    string
+	stepIndex int
+	createdAt time.Time
+	command   string
+	title     string
+	logPath   string
+	cancelled bool
+}
+
+type cachedTaskLog struct {
+	stamp fileStamp
+	text  string
+	size  int64
+	mod   time.Time
+}
+
+type tasksModalState struct {
+	Open             bool
+	SelectedID       string
+	Tasks            []SessionTask
+	Signature        string
+	LastRefreshed    time.Time
+	watchedSessionID string
+	watchedBrainDir  string
+	msgCache         map[string]cachedTaskMessage
+	transcriptStamp  fileStamp
+	transcriptOffset int64
+	transcriptTasks  map[string]*cachedTranscriptTask
+	logCache         map[string]cachedTaskLog
+}
+
+type liveTaskToolSnapshot struct {
+	ID        string
+	Name      string
+	Title     string
+	Command   string
+	Target    string
+	Output    string
+	Status    string
+	StartedAt time.Time
+	EndedAt   time.Time
+}
+
+const (
+	maxTaskLogTailBytes   = 32 * 1024
+	tasksModalLogScrollID = "layer.tasks_modal.split.right"
+)
 
 var (
 	reBackgroundTaskID   = regexp.MustCompile(`(?i)background task with task id:\s*([^\s\r\n]+)`)
-	reTaskLogPath        = regexp.MustCompile(`(?i)(?:Task logs are available at|Log):\s*([^\r\n]+)`)
+	reTaskLogPath        = regexp.MustCompile(`(?im)(?:Task logs are available at:\s*([^\r\n]+)|^Log:\s*((?:file:///|/|\\|[A-Za-z]:[/\\])[^\r\n]+))`)
 	reTaskNumSuffix      = regexp.MustCompile(`task-(\d+)$`)
 	reManageTaskID       = regexp.MustCompile(`Task:\s*([^\s\r\n]+)`)
 	reManageTaskStatus   = regexp.MustCompile(`(?m)^Status:\s*([A-Z_]+)`)
 	reManageTaskKilled   = regexp.MustCompile(`Task\s+"([^"]+)"\s+cancell?ed`)
 	reTranscriptTaskDesc = regexp.MustCompile(`(?m)^Task Description:\s*(.+)$`)
+	reTaskExitCode       = regexp.MustCompile(`(?i)command exited with code\s+(-?\d+)`)
 )
 
-// OpenTasksModal opens the interactive Background Tasks inspector (`/tasks`).
+func (a *App) resetTasksModalLocked() {
+	a.tasksModal = tasksModalState{}
+}
+
+// OpenTasksModal opens the interactive Background Tasks inspector (`/tasks`)
+// and refreshes task state off-lock.
 func (a *App) OpenTasksModal() {
 	a.mu.Lock()
 	a.closeTransientPanelsLocked()
-	a.syncTasksLocked()
 	a.tasksModal.Open = true
-	if a.tasksModal.SelectedIndex >= len(a.tasksModal.Tasks) {
-		a.tasksModal.SelectedIndex = 0
-	}
 	a.mu.Unlock()
+	a.pollTasksUnlocked(true)
 	a.requestRedraw()
+}
+
+func (a *App) scrollTasksLog(by string) {
+	a.mu.Lock()
+	sf := a.surface
+	open := a.tasksModal.Open
+	a.mu.Unlock()
+	if open && sf != nil && !sf.Closed() {
+		_ = sf.Scroll(tasksModalLogScrollID, by)
+	}
 }
 
 func locateSessionBrainDir(sessionID, homeDir string, extraBrainRoots []string) string {
@@ -85,141 +156,235 @@ func locateSessionBrainDir(sessionID, homeDir string, extraBrainRoots []string) 
 	return ""
 }
 
-func isPathWithinDir(path, dir string) bool {
-	if path == "" || dir == "" {
+func isSafeTaskLogPath(path, tasksDir string) bool {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(tasksDir) == "" {
 		return false
 	}
-	absDir, err := filepath.Abs(dir)
+	if !isPathWithinAnyDir(path, []string{tasksDir}) {
+		return false
+	}
+	resolvedPath, err := filepath.EvalSymlinks(filepath.Clean(path))
 	if err != nil {
 		return false
 	}
-	absPath, err := filepath.Abs(path)
+	resolvedDir, err := filepath.EvalSymlinks(filepath.Clean(tasksDir))
 	if err != nil {
 		return false
 	}
-	if evalDir, eErr := filepath.EvalSymlinks(absDir); eErr == nil {
-		absDir = evalDir
-	}
-	if evalPath, eErr := filepath.EvalSymlinks(absPath); eErr == nil {
-		absPath = evalPath
-	}
-	rel, err := filepath.Rel(absDir, absPath)
-	if err != nil {
+	rel, err := filepath.Rel(resolvedDir, resolvedPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return false
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	info, err := os.Stat(resolvedPath)
+	return err == nil && info.Mode().IsRegular()
 }
 
-// syncTasksLocked refreshes the session's background tasks from live tool calls
-// and the session brain directory (`.system_generated/tasks/`, `messages/`, and
-// `logs/transcript.jsonl`). Returns true when the visible task list or logs changed.
-func (a *App) syncTasksLocked() bool {
-	byID := make(map[string]*SessionTask)
-	orderKey := func(id string) string {
-		return strings.ToLower(strings.TrimSpace(id))
-	}
-	upsert := func(rawID string) *SessionTask {
-		shortID, fullID := splitTaskID(rawID, a.sessionID)
-		if shortID == "" {
-			return nil
-		}
-		k := orderKey(shortID)
-		t, ok := byID[k]
-		if !ok {
-			t = &SessionTask{
-				ID:        shortID,
-				FullID:    fullID,
-				Kind:      "shell",
-				Status:    "running",
-				StepIndex: parseTaskStepIndex(shortID),
-			}
-			byID[k] = t
-		} else if t.FullID == "" && fullID != "" {
-			t.FullID = fullID
-		}
-		return t
-	}
+type mergedSessionTask struct {
+	task      *SessionTask
+	candLog   string
+	statusAt  time.Time
+	resultAt  time.Time
+	synthetic bool
+}
 
-	// 1. Live in-memory tool calls in `a.turns`.
+// pollTasksUnlocked refreshes background task state using lock-free disk I/O
+// with stat caching and incremental transcript reads, acquiring `a.mu` only to
+// read snapshots and publish updated results.
+func (a *App) pollTasksUnlocked(force bool) bool {
+	a.mu.Lock()
+	if !force && !a.tasksModal.Open {
+		a.mu.Unlock()
+		return false
+	}
+	sid := a.sessionID
+	homeDir := a.opts.HomeDir
+	brainRoots := slices.Clone(a.opts.BrainRoots)
+
+	var liveTools []liveTaskToolSnapshot
 	for _, turn := range a.turns {
 		for _, it := range turn.Items {
 			if it == nil || it.Tool == nil {
 				continue
 			}
 			te := it.Tool
-			nameLower := strings.ToLower(strings.TrimSpace(te.Name))
+			liveTools = append(liveTools, liveTaskToolSnapshot{
+				ID:        te.ID,
+				Name:      te.Name,
+				Title:     te.Title,
+				Command:   te.Command,
+				Target:    te.Target,
+				Output:    te.Output,
+				Status:    te.Status,
+				StartedAt: te.StartedAt,
+				EndedAt:   te.EndedAt,
+			})
+		}
+	}
 
-			switch {
-			case nameLower == "manage_task" || strings.HasSuffix(nameLower, ":manage_task"):
-				a.applyManageTaskToolOutput(te, upsert)
+	prevWatchedSID := a.tasksModal.watchedSessionID
+	prevBrainDir := a.tasksModal.watchedBrainDir
+	msgCache := make(map[string]cachedTaskMessage, len(a.tasksModal.msgCache))
+	transcriptTasks := make(map[string]*cachedTranscriptTask, len(a.tasksModal.transcriptTasks))
+	logCache := make(map[string]cachedTaskLog, len(a.tasksModal.logCache))
+	transcriptStamp := a.tasksModal.transcriptStamp
+	transcriptOffset := a.tasksModal.transcriptOffset
+	if prevWatchedSID == sid {
+		for k, v := range a.tasksModal.msgCache {
+			msgCache[k] = v
+		}
+		for k, v := range a.tasksModal.transcriptTasks {
+			cp := *v
+			transcriptTasks[k] = &cp
+		}
+		for k, v := range a.tasksModal.logCache {
+			logCache[k] = v
+		}
+	} else {
+		prevBrainDir = ""
+		transcriptStamp = fileStamp{}
+		transcriptOffset = 0
+	}
+	a.mu.Unlock()
+
+	brainDir := ""
+	if prevWatchedSID == sid && prevBrainDir != "" {
+		if info, err := os.Stat(prevBrainDir); err == nil && info.IsDir() {
+			brainDir = prevBrainDir
+		}
+	}
+	if brainDir == "" {
+		brainDir = locateSessionBrainDir(sid, homeDir, brainRoots)
+	}
+
+	byID := make(map[string]*mergedSessionTask)
+	orderKey := func(id string) string {
+		return strings.ToLower(strings.TrimSpace(id))
+	}
+	upsert := func(rawID string) *mergedSessionTask {
+		shortID, fullID := splitTaskID(rawID, sid)
+		if shortID == "" {
+			return nil
+		}
+		k := orderKey(shortID)
+		m, ok := byID[k]
+		if !ok {
+			m = &mergedSessionTask{
+				task: &SessionTask{
+					ID:        shortID,
+					FullID:    fullID,
+					Kind:      "shell",
+					Status:    "running",
+					StepIndex: parseTaskStepIndex(shortID),
+				},
+			}
+			byID[k] = m
+		} else if m.task.FullID == "" && fullID != "" {
+			m.task.FullID = fullID
+		}
+		return m
+	}
+
+	setStatusAt := func(m *mergedSessionTask, status string, at time.Time) {
+		if m == nil || status == "" {
+			return
+		}
+		if !m.statusAt.IsZero() && !at.IsZero() && at.Before(m.statusAt) {
+			return
+		}
+		m.task.Status = status
+		if !at.IsZero() {
+			m.statusAt = at
+		}
+	}
+	setResultAt := func(m *mergedSessionTask, result string, at time.Time) {
+		result = strings.TrimSpace(result)
+		if m == nil || result == "" {
+			return
+		}
+		if !m.resultAt.IsZero() && !at.IsZero() && at.Before(m.resultAt) {
+			return
+		}
+		m.task.ResultText = result
+		if !at.IsZero() {
+			m.resultAt = at
+		}
+	}
+
+	var deferredSyntheticSchedules []liveTaskToolSnapshot
+
+	// 1. Live in-memory tool call snapshots.
+	for _, te := range liveTools {
+		nameLower := strings.ToLower(strings.TrimSpace(te.Name))
+		switch {
+		case nameLower == "manage_task" || strings.HasSuffix(nameLower, ":manage_task"):
+			applyManageTaskSnapshot(te, upsert, setStatusAt)
+			continue
+
+		case nameLower == "schedule" || strings.HasSuffix(nameLower, ":schedule"):
+			taskID := extractTaskIDFromText(te.Output)
+			if taskID == "" {
+				deferredSyntheticSchedules = append(deferredSyntheticSchedules, te)
 				continue
+			}
+			m := upsert(taskID)
+			if m == nil {
+				continue
+			}
+			t := m.task
+			t.Kind = "schedule"
+			if t.Title == "" {
+				t.Title = firstNonEmptyStr(te.Title, "Scheduled task")
+			}
+			if t.Command == "" {
+				t.Command = firstNonEmptyStr(te.Command, te.Target)
+			}
+			if t.StartedAt.IsZero() {
+				t.StartedAt = te.StartedAt
+			}
+			if te.EndedAt.After(t.UpdatedAt) {
+				t.UpdatedAt = te.EndedAt
+			}
+			if te.Status == "failed" {
+				setStatusAt(m, "failed", te.EndedAt)
+			} else if te.Status == "cancelled" {
+				setStatusAt(m, "cancelled", te.EndedAt)
+			}
+			setResultAt(m, te.Output, te.EndedAt)
 
-			case nameLower == "schedule" || strings.HasSuffix(nameLower, ":schedule"):
-				taskID := extractTaskIDFromText(te.Output)
-				if taskID == "" {
-					taskID = "schedule-" + te.ID
-				}
-				t := upsert(taskID)
-				if t == nil {
-					continue
-				}
-				t.Kind = "schedule"
-				if t.Title == "" {
-					t.Title = firstNonEmptyStr(te.Title, "Scheduled task")
-				}
-				if t.Command == "" {
-					t.Command = firstNonEmptyStr(te.Command, te.Target)
-				}
-				if t.StartedAt.IsZero() {
-					t.StartedAt = te.StartedAt
-				}
-				if te.EndedAt.After(t.UpdatedAt) {
-					t.UpdatedAt = te.EndedAt
-				}
-				if te.Status == "failed" {
-					t.Status = "failed"
-				} else if te.Status == "cancelled" {
-					t.Status = "cancelled"
-				}
-				if t.ResultText == "" && strings.TrimSpace(te.Output) != "" {
-					t.ResultText = strings.TrimSpace(te.Output)
-				}
-
-			default:
-				taskID := extractTaskIDFromText(te.Output)
-				if taskID == "" {
-					continue
-				}
-				t := upsert(taskID)
-				if t == nil {
-					continue
-				}
-				if nameLower == "run_workflow" || strings.HasSuffix(nameLower, ":run_workflow") {
-					t.Kind = "workflow"
-				} else {
-					t.Kind = "shell"
-				}
-				if t.Title == "" {
-					t.Title = firstNonEmptyStr(te.Title, truncateSingleLine(te.Command, 72))
-				}
-				if t.Command == "" {
-					t.Command = strings.TrimSpace(te.Command)
-				}
-				if logPath := extractLogPathFromText(te.Output); logPath != "" && t.LogPath == "" {
-					t.LogPath = logPath
-				}
-				if t.StartedAt.IsZero() {
-					t.StartedAt = te.StartedAt
-				}
-				if te.StartedAt.After(t.UpdatedAt) {
-					t.UpdatedAt = te.StartedAt
-				}
+		default:
+			taskID := extractTaskIDFromText(te.Output)
+			if taskID == "" {
+				continue
+			}
+			m := upsert(taskID)
+			if m == nil {
+				continue
+			}
+			t := m.task
+			if nameLower == "run_workflow" || strings.HasSuffix(nameLower, ":run_workflow") {
+				t.Kind = "workflow"
+			} else {
+				t.Kind = "shell"
+			}
+			if t.Title == "" {
+				t.Title = firstNonEmptyStr(te.Title, truncateSingleLine(te.Command, 72))
+			}
+			if t.Command == "" {
+				t.Command = strings.TrimSpace(te.Command)
+			}
+			if lp := extractLogPathFromText(te.Output); lp != "" && m.candLog == "" {
+				m.candLog = lp
+			}
+			if t.StartedAt.IsZero() {
+				t.StartedAt = te.StartedAt
+			}
+			if te.StartedAt.After(t.UpdatedAt) {
+				t.UpdatedAt = te.StartedAt
 			}
 		}
 	}
 
 	// 2. Disk sources inside `<brainRoot>/<sessionID>/.system_generated/`.
-	brainDir := locateSessionBrainDir(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots)
 	tasksDir := ""
 	if brainDir != "" {
 		sysDir := filepath.Join(brainDir, ".system_generated")
@@ -235,14 +400,18 @@ func (a *App) syncTasksLocked() bool {
 				if !strings.HasSuffix(strings.ToLower(name), ".log") {
 					continue
 				}
-				shortID := strings.TrimSuffix(name, filepath.Ext(name))
-				t := upsert(shortID)
-				if t == nil {
+				fullPath := filepath.Join(tasksDir, name)
+				if !isSafeTaskLogPath(fullPath, tasksDir) {
 					continue
 				}
-				fullPath := filepath.Join(tasksDir, name)
-				t.LogPath = fullPath
-				if info, iErr := ent.Info(); iErr == nil {
+				shortID := strings.TrimSuffix(name, filepath.Ext(name))
+				m := upsert(shortID)
+				if m == nil {
+					continue
+				}
+				m.candLog = fullPath
+				t := m.task
+				if info, iErr := os.Stat(fullPath); iErr == nil {
 					t.LogSize = info.Size()
 					if info.ModTime().After(t.UpdatedAt) {
 						t.UpdatedAt = info.ModTime()
@@ -254,115 +423,173 @@ func (a *App) syncTasksLocked() bool {
 			}
 		}
 
-		// 2b. `.system_generated/messages/*.json` (completion / cancel notifications)
+		// 2b. `.system_generated/messages/*.json` with stat caching and chronological ordering.
 		msgDir := filepath.Join(sysDir, "messages")
+		seenMsgFiles := make(map[string]bool)
+		var parsedMsgs []cachedTaskMessage
 		if entries, err := os.ReadDir(msgDir); err == nil {
 			for _, ent := range entries {
-				if ent.IsDir() || strings.EqualFold(ent.Name(), "read.json") {
+				name := ent.Name()
+				if ent.IsDir() || strings.EqualFold(name, "read.json") || !strings.HasSuffix(strings.ToLower(name), ".json") {
 					continue
 				}
-				if !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+				seenMsgFiles[name] = true
+				fullPath := filepath.Join(msgDir, name)
+				st, ok := statStamp(fullPath)
+				if !ok {
 					continue
 				}
-				raw, rErr := os.ReadFile(filepath.Join(msgDir, ent.Name()))
-				if rErr != nil {
-					continue
-				}
-				var msg struct {
-					Sender        string `json:"sender"`
-					Timestamp     string `json:"timestamp"`
-					Content       string `json:"content"`
-					RenderDetails struct {
-						MessageTitle string `json:"messageTitle"`
-					} `json:"renderDetails"`
-					SourceMetadata struct {
-						Tool struct {
-							StepIndex int `json:"stepIndex"`
-							ToolCall  struct {
-								Name          string `json:"name"`
-								ArgumentsJSON string `json:"argumentsJson"`
-							} `json:"toolCall"`
-						} `json:"tool"`
-					} `json:"sourceMetadata"`
-				}
-				if json.Unmarshal(raw, &msg) != nil {
-					continue
-				}
-				senderShort, _ := splitTaskID(msg.Sender, a.sessionID)
-				if !isTaskLikeID(senderShort) {
-					continue
-				}
-				t := upsert(msg.Sender)
-				if t == nil {
-					continue
-				}
-				if msg.SourceMetadata.Tool.ToolCall.Name == "schedule" {
-					t.Kind = "schedule"
-				} else if msg.SourceMetadata.Tool.ToolCall.Name == "run_workflow" {
-					t.Kind = "workflow"
-				}
-				if msg.SourceMetadata.Tool.StepIndex > 0 && t.StepIndex == 0 {
-					t.StepIndex = msg.SourceMetadata.Tool.StepIndex
-				}
-				if msg.SourceMetadata.Tool.ToolCall.ArgumentsJSON != "" {
-					var args map[string]any
-					if json.Unmarshal([]byte(msg.SourceMetadata.Tool.ToolCall.ArgumentsJSON), &args) == nil {
-						if sum, _ := args["toolSummary"].(string); sum != "" && t.Title == "" {
-							t.Title = strings.TrimSpace(sum)
-						}
-						if cmd, _ := args["CommandLine"].(string); cmd != "" && t.Command == "" {
-							t.Command = strings.TrimSpace(cmd)
-						}
-						if desc, _ := args["Description"].(string); desc != "" && t.Title == "" {
-							t.Title = strings.TrimSpace(desc)
-						}
-						if prompt, _ := args["Prompt"].(string); prompt != "" && t.Command == "" {
-							t.Command = strings.TrimSpace(prompt)
-						}
+				if cached, hit := msgCache[name]; hit && cached.stamp == st {
+					if cached.sender != "" {
+						parsedMsgs = append(parsedMsgs, cached)
 					}
+					continue
 				}
-				if t.Title == "" && strings.TrimSpace(msg.RenderDetails.MessageTitle) != "" {
-					t.Title = strings.TrimSpace(msg.RenderDetails.MessageTitle)
+				parsed := parseTaskMessageFile(fullPath, name, st, sid)
+				msgCache[name] = parsed
+				if parsed.sender != "" {
+					parsedMsgs = append(parsedMsgs, parsed)
 				}
-				if ts, pErr := time.Parse(time.RFC3339Nano, msg.Timestamp); pErr == nil && ts.After(t.UpdatedAt) {
-					t.UpdatedAt = ts
-				}
-				if msg.Content != "" {
-					t.ResultText = strings.TrimSpace(msg.Content)
-					if logPath := extractLogPathFromText(msg.Content); logPath != "" && t.LogPath == "" {
-						t.LogPath = logPath
-					}
-					if st := inferTaskStatusFromMessage(msg.Content, msg.RenderDetails.MessageTitle); st != "" {
-						t.Status = st
-					}
-				}
+			}
+		}
+		for k := range msgCache {
+			if !seenMsgFiles[k] {
+				delete(msgCache, k)
 			}
 		}
 
-		// 2c. `.system_generated/logs/transcript.jsonl` fallback for tasks whose
-		// title/command/status wasn't populated by live turns or completion messages.
-		needTranscript := false
-		for _, t := range byID {
-			if t.Title == "" || t.Command == "" {
-				needTranscript = true
-				break
+		sort.Slice(parsedMsgs, func(i, j int) bool {
+			if !parsedMsgs[i].timestamp.Equal(parsedMsgs[j].timestamp) {
+				return parsedMsgs[i].timestamp.Before(parsedMsgs[j].timestamp)
 			}
+			return parsedMsgs[i].fileName < parsedMsgs[j].fileName
+		})
+
+		for _, pm := range parsedMsgs {
+			m := upsert(pm.sender)
+			if m == nil {
+				continue
+			}
+			t := m.task
+			if pm.kind != "" {
+				t.Kind = pm.kind
+			}
+			if pm.stepIndex > 0 && t.StepIndex == 0 {
+				t.StepIndex = pm.stepIndex
+			}
+			if pm.title != "" && t.Title == "" {
+				t.Title = pm.title
+			}
+			if pm.command != "" && t.Command == "" {
+				t.Command = pm.command
+			}
+			if pm.timestamp.After(t.UpdatedAt) {
+				t.UpdatedAt = pm.timestamp
+			}
+			if pm.logPath != "" && m.candLog == "" {
+				m.candLog = pm.logPath
+			}
+			setResultAt(m, pm.content, pm.timestamp)
+			setStatusAt(m, pm.status, pm.timestamp)
 		}
-		if needTranscript || len(byID) == 0 {
-			enrichTasksFromTranscript(filepath.Join(sysDir, "logs", "transcript.jsonl"), upsert)
+
+		// 2c. Incremental `.system_generated/logs/transcript.jsonl` scan (stat-cached, arbitrary line length).
+		transcriptPath := filepath.Join(sysDir, "logs", "transcript.jsonl")
+		transcriptStamp, transcriptOffset = syncTranscriptTasksCache(transcriptPath, sid, transcriptStamp, transcriptOffset, transcriptTasks)
+		for _, ct := range transcriptTasks {
+			m := upsert(firstNonEmptyStr(ct.fullID, ct.shortID))
+			if m == nil {
+				continue
+			}
+			t := m.task
+			if ct.stepIndex > 0 && t.StepIndex == 0 {
+				t.StepIndex = ct.stepIndex
+			}
+			if !ct.createdAt.IsZero() {
+				if t.StartedAt.IsZero() {
+					t.StartedAt = ct.createdAt
+				}
+				if ct.createdAt.After(t.UpdatedAt) {
+					t.UpdatedAt = ct.createdAt
+				}
+			}
+			if ct.command != "" && t.Command == "" {
+				t.Command = ct.command
+			}
+			if ct.title != "" && t.Title == "" {
+				t.Title = ct.title
+			}
+			if ct.logPath != "" && m.candLog == "" {
+				m.candLog = ct.logPath
+			}
+			if ct.cancelled {
+				setStatusAt(m, "cancelled", ct.createdAt)
+			}
 		}
 	}
 
-	// 3. Finalize titles, read bounded log tails (restricted to session tasksDir),
-	// and build sorted slice.
+	// 2d. Add synthetic `schedule-<toolID>` entries only when no real `task-*`
+	// schedule entry matches the same prompt/command.
+	for _, te := range deferredSyntheticSchedules {
+		cmd := strings.TrimSpace(firstNonEmptyStr(te.Command, te.Target))
+		if hasMatchingRealScheduleTask(byID, cmd, te.Title) {
+			continue
+		}
+		m := upsert("schedule-" + te.ID)
+		if m == nil {
+			continue
+		}
+		m.synthetic = true
+		t := m.task
+		t.Kind = "schedule"
+		if t.Title == "" {
+			t.Title = firstNonEmptyStr(te.Title, "Scheduled task")
+		}
+		if t.Command == "" {
+			t.Command = cmd
+		}
+		if t.StartedAt.IsZero() {
+			t.StartedAt = te.StartedAt
+		}
+		if te.EndedAt.After(t.UpdatedAt) {
+			t.UpdatedAt = te.EndedAt
+		}
+		if te.Status == "failed" {
+			setStatusAt(m, "failed", te.EndedAt)
+		} else if te.Status == "cancelled" {
+			setStatusAt(m, "cancelled", te.EndedAt)
+		}
+		setResultAt(m, te.Output, te.EndedAt)
+	}
+
+	// 3. Validate log paths strictly against `tasksDir`, read stat-cached bounded
+	// log tails, finalize titles, and sort.
+	seenLogPaths := make(map[string]bool)
 	out := make([]SessionTask, 0, len(byID))
-	for _, t := range byID {
-		if t.LogPath != "" && tasksDir != "" && isPathWithinDir(t.LogPath, tasksDir) {
-			if txt, sz, mod, err := readTaskLogTail(t.LogPath, maxTaskLogTailBytes); err == nil {
-				t.LogText = txt
-				t.LogSize = sz
-				if mod.After(t.UpdatedAt) {
-					t.UpdatedAt = mod
+	for _, m := range byID {
+		t := m.task
+		if m.candLog != "" && isSafeTaskLogPath(m.candLog, tasksDir) {
+			t.LogPath = m.candLog
+			seenLogPaths[t.LogPath] = true
+			if st, ok := statStamp(t.LogPath); ok {
+				if cached, hit := logCache[t.LogPath]; hit && cached.stamp == st {
+					t.LogText = cached.text
+					t.LogSize = cached.size
+					if cached.mod.After(t.UpdatedAt) {
+						t.UpdatedAt = cached.mod
+					}
+				} else if txt, sz, mod, err := readTaskLogTail(t.LogPath, maxTaskLogTailBytes); err == nil {
+					logCache[t.LogPath] = cachedTaskLog{
+						stamp: st,
+						text:  txt,
+						size:  sz,
+						mod:   mod,
+					}
+					t.LogText = txt
+					t.LogSize = sz
+					if mod.After(t.UpdatedAt) {
+						t.UpdatedAt = mod
+					}
 				}
 			}
 		}
@@ -374,6 +601,11 @@ func (a *App) syncTasksLocked() bool {
 			}
 		}
 		out = append(out, *t)
+	}
+	for p := range logCache {
+		if !seenLogPaths[p] {
+			delete(logCache, p)
+		}
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -396,107 +628,267 @@ func (a *App) syncTasksLocked() bool {
 		fmt.Fprintf(&sig, "%s|%s|%d|%d|%d;", t.ID, t.Status, t.LogSize, len(t.LogText), t.UpdatedAt.UnixNano())
 	}
 	nextSig := sig.String()
-	changed := nextSig != a.tasksModal.Signature || len(out) != len(a.tasksModal.Tasks)
 
+	a.mu.Lock()
+	if a.sessionID != sid {
+		a.mu.Unlock()
+		return false
+	}
+	changed := nextSig != a.tasksModal.Signature || len(out) != len(a.tasksModal.Tasks)
 	a.tasksModal.Tasks = out
 	a.tasksModal.Signature = nextSig
 	a.tasksModal.LastRefreshed = time.Now()
-	if a.tasksModal.SelectedIndex >= len(out) {
-		a.tasksModal.SelectedIndex = max(0, len(out)-1)
-	}
+	a.tasksModal.watchedSessionID = sid
+	a.tasksModal.watchedBrainDir = brainDir
+	a.tasksModal.msgCache = msgCache
+	a.tasksModal.transcriptStamp = transcriptStamp
+	a.tasksModal.transcriptOffset = transcriptOffset
+	a.tasksModal.transcriptTasks = transcriptTasks
+	a.tasksModal.logCache = logCache
+	a.syncSelectedTaskIDLocked()
+	a.mu.Unlock()
 	return changed
 }
 
-func (a *App) applyManageTaskToolOutput(te *ToolEntry, upsert func(string) *SessionTask) {
+func (a *App) syncSelectedTaskIDLocked() int {
+	tasks := a.tasksModal.Tasks
+	if len(tasks) == 0 {
+		a.tasksModal.SelectedID = ""
+		return -1
+	}
+	if a.tasksModal.SelectedID != "" {
+		for i, t := range tasks {
+			if strings.EqualFold(t.ID, a.tasksModal.SelectedID) {
+				a.tasksModal.SelectedID = t.ID
+				return i
+			}
+		}
+	}
+	a.tasksModal.SelectedID = tasks[0].ID
+	return 0
+}
+
+func hasMatchingRealScheduleTask(byID map[string]*mergedSessionTask, cmd, title string) bool {
+	normCmd := strings.ToLower(strings.TrimSpace(cmd))
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+	for _, m := range byID {
+		if m == nil || m.synthetic || m.task == nil || m.task.Kind != "schedule" {
+			continue
+		}
+		if normCmd != "" && strings.EqualFold(strings.TrimSpace(m.task.Command), normCmd) {
+			return true
+		}
+		if normTitle != "" && strings.EqualFold(strings.TrimSpace(m.task.Title), normTitle) {
+			return true
+		}
+	}
+	return false
+}
+
+func applyManageTaskSnapshot(te liveTaskToolSnapshot, upsert func(string) *mergedSessionTask, setStatusAt func(*mergedSessionTask, string, time.Time)) {
 	out := strings.TrimSpace(te.Output)
 	if out == "" {
 		return
 	}
-	if m := reManageTaskKilled.FindStringSubmatch(out); len(m) > 1 {
-		if t := upsert(m[1]); t != nil {
-			t.Status = "cancelled"
-			if te.EndedAt.After(t.UpdatedAt) {
-				t.UpdatedAt = te.EndedAt
+	if km := reManageTaskKilled.FindStringSubmatch(out); len(km) > 1 {
+		if m := upsert(km[1]); m != nil {
+			setStatusAt(m, "cancelled", te.EndedAt)
+			if te.EndedAt.After(m.task.UpdatedAt) {
+				m.task.UpdatedAt = te.EndedAt
 			}
 		}
 		return
 	}
-	if m := reManageTaskID.FindStringSubmatch(out); len(m) > 1 {
-		if t := upsert(m[1]); t != nil {
+	if im := reManageTaskID.FindStringSubmatch(out); len(im) > 1 {
+		if m := upsert(im[1]); m != nil {
 			if sm := reManageTaskStatus.FindStringSubmatch(out); len(sm) > 1 {
-				t.Status = normalizeTaskStatus(sm[1])
+				setStatusAt(m, normalizeTaskStatus(sm[1]), te.EndedAt)
 			}
-			if lp := extractLogPathFromText(out); lp != "" && t.LogPath == "" {
-				t.LogPath = lp
+			if lp := extractLogPathFromText(out); lp != "" && m.candLog == "" {
+				m.candLog = lp
 			}
-			if te.EndedAt.After(t.UpdatedAt) {
-				t.UpdatedAt = te.EndedAt
+			if te.EndedAt.After(m.task.UpdatedAt) {
+				m.task.UpdatedAt = te.EndedAt
 			}
 		}
 	}
 }
 
-func enrichTasksFromTranscript(path string, upsert func(string) *SessionTask) {
+func parseTaskMessageFile(fullPath, fileName string, st fileStamp, sessionID string) cachedTaskMessage {
+	res := cachedTaskMessage{
+		stamp:     st,
+		fileName:  fileName,
+		timestamp: time.Unix(0, st.modNano),
+	}
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		return res
+	}
+	var msg struct {
+		Sender        string `json:"sender"`
+		Timestamp     string `json:"timestamp"`
+		Content       string `json:"content"`
+		RenderDetails struct {
+			MessageTitle string `json:"messageTitle"`
+		} `json:"renderDetails"`
+		SourceMetadata struct {
+			Tool struct {
+				StepIndex int `json:"stepIndex"`
+				ToolCall  struct {
+					Name          string `json:"name"`
+					ArgumentsJSON string `json:"argumentsJson"`
+				} `json:"toolCall"`
+			} `json:"tool"`
+		} `json:"sourceMetadata"`
+	}
+	if json.Unmarshal(raw, &msg) != nil {
+		return res
+	}
+	senderShort, _ := splitTaskID(msg.Sender, sessionID)
+	if !isTaskLikeID(senderShort) {
+		return res
+	}
+	res.sender = msg.Sender
+	res.stepIndex = msg.SourceMetadata.Tool.StepIndex
+	switch msg.SourceMetadata.Tool.ToolCall.Name {
+	case "schedule":
+		res.kind = "schedule"
+	case "run_workflow":
+		res.kind = "workflow"
+	}
+	if msg.SourceMetadata.Tool.ToolCall.ArgumentsJSON != "" {
+		var args map[string]any
+		if json.Unmarshal([]byte(msg.SourceMetadata.Tool.ToolCall.ArgumentsJSON), &args) == nil {
+			if sum, _ := args["toolSummary"].(string); strings.TrimSpace(sum) != "" {
+				res.title = strings.TrimSpace(sum)
+			}
+			if cmd, _ := args["CommandLine"].(string); strings.TrimSpace(cmd) != "" {
+				res.command = strings.TrimSpace(cmd)
+			}
+			if desc, _ := args["Description"].(string); strings.TrimSpace(desc) != "" && res.title == "" {
+				res.title = strings.TrimSpace(desc)
+			}
+			if prompt, _ := args["Prompt"].(string); strings.TrimSpace(prompt) != "" && res.command == "" {
+				res.command = strings.TrimSpace(prompt)
+			}
+		}
+	}
+	if res.title == "" && strings.TrimSpace(msg.RenderDetails.MessageTitle) != "" {
+		res.title = strings.TrimSpace(msg.RenderDetails.MessageTitle)
+	}
+	if ts, pErr := time.Parse(time.RFC3339Nano, msg.Timestamp); pErr == nil {
+		res.timestamp = ts
+	}
+	res.msgTitle = strings.TrimSpace(msg.RenderDetails.MessageTitle)
+	res.content = strings.TrimSpace(msg.Content)
+	if res.content != "" {
+		res.logPath = extractLogPathFromText(res.content)
+		res.status = inferTaskStatusFromMessage(res.content, res.msgTitle)
+	}
+	return res
+}
+
+func syncTranscriptTasksCache(path, sessionID string, prevStamp fileStamp, prevOffset int64, cache map[string]*cachedTranscriptTask) (fileStamp, int64) {
+	st, ok := statStamp(path)
+	if !ok {
+		clear(cache)
+		return fileStamp{}, 0
+	}
+	if st == prevStamp && prevOffset > 0 {
+		return prevStamp, prevOffset
+	}
+	offset := prevOffset
+	if st.size < offset {
+		offset = 0
+		clear(cache)
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return
+		return prevStamp, prevOffset
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.Contains(line, "background task with task id:") && !strings.Contains(line, "was canceled") && !strings.Contains(line, "cancelled.") {
-			continue
-		}
-		var row struct {
-			StepIndex int    `json:"step_index"`
-			Status    string `json:"status"`
-			CreatedAt string `json:"created_at"`
-			Content   string `json:"content"`
-		}
-		if json.Unmarshal([]byte(line), &row) != nil {
-			continue
-		}
-		if m := reBackgroundTaskID.FindStringSubmatch(row.Content); len(m) > 1 {
-			t := upsert(m[1])
-			if t == nil {
-				continue
-			}
-			if row.StepIndex > 0 && t.StepIndex == 0 {
-				t.StepIndex = row.StepIndex
-			}
-			if ts, pErr := time.Parse(time.RFC3339, row.CreatedAt); pErr == nil {
-				if t.StartedAt.IsZero() {
-					t.StartedAt = ts
-				}
-				if ts.After(t.UpdatedAt) {
-					t.UpdatedAt = ts
-				}
-			}
-			if dm := reTranscriptTaskDesc.FindStringSubmatch(row.Content); len(dm) > 1 {
-				desc := strings.TrimSpace(dm[1])
-				if t.Command == "" {
-					t.Command = desc
-				}
-				if t.Title == "" {
-					t.Title = truncateSingleLine(desc, 72)
-				}
-			}
-			if lp := extractLogPathFromText(row.Content); lp != "" && t.LogPath == "" {
-				t.LogPath = lp
-			}
-			if strings.EqualFold(row.Status, "DONE") && t.Status == "running" {
-				t.Status = "completed"
-			}
-		}
-		if km := reManageTaskKilled.FindStringSubmatch(row.Content); len(km) > 1 {
-			if t := upsert(km[1]); t != nil {
-				t.Status = "cancelled"
-			}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			offset = 0
+			clear(cache)
+			_, _ = f.Seek(0, io.SeekStart)
 		}
 	}
+
+	needleBg := []byte("background task with task id:")
+	needleCancel1 := []byte("was canceled")
+	needleCancel2 := []byte("cancelled")
+	needleCancel3 := []byte("canceled")
+
+	rd := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, readErr := rd.ReadBytes('\n')
+		if len(line) > 0 {
+			if readErr == nil || line[len(line)-1] == '\n' {
+				offset += int64(len(line))
+			} else {
+				// Partial trailing line at EOF: retry on the next tick.
+				break
+			}
+			if bytes.Contains(line, needleBg) || bytes.Contains(line, needleCancel1) || bytes.Contains(line, needleCancel2) || bytes.Contains(line, needleCancel3) {
+				var row struct {
+					StepIndex int    `json:"step_index"`
+					CreatedAt string `json:"created_at"`
+					Content   string `json:"content"`
+				}
+				if json.Unmarshal(bytes.TrimSpace(line), &row) == nil {
+					if m := reBackgroundTaskID.FindStringSubmatch(row.Content); len(m) > 1 {
+						shortID, fullID := splitTaskID(m[1], sessionID)
+						if shortID != "" {
+							k := strings.ToLower(shortID)
+							ct, exists := cache[k]
+							if !exists {
+								ct = &cachedTranscriptTask{shortID: shortID, fullID: fullID}
+								cache[k] = ct
+							} else if ct.fullID == "" && fullID != "" {
+								ct.fullID = fullID
+							}
+							if row.StepIndex > 0 && ct.stepIndex == 0 {
+								ct.stepIndex = row.StepIndex
+							}
+							if ts, pErr := time.Parse(time.RFC3339Nano, row.CreatedAt); pErr == nil && ct.createdAt.IsZero() {
+								ct.createdAt = ts
+							}
+							if dm := reTranscriptTaskDesc.FindStringSubmatch(row.Content); len(dm) > 1 {
+								desc := strings.TrimSpace(dm[1])
+								if ct.command == "" {
+									ct.command = desc
+								}
+								if ct.title == "" {
+									ct.title = truncateSingleLine(desc, 72)
+								}
+							}
+							if lp := extractLogPathFromText(row.Content); lp != "" && ct.logPath == "" {
+								ct.logPath = lp
+							}
+						}
+					}
+					if km := reManageTaskKilled.FindStringSubmatch(row.Content); len(km) > 1 {
+						shortID, fullID := splitTaskID(km[1], sessionID)
+						if shortID != "" {
+							k := strings.ToLower(shortID)
+							ct, exists := cache[k]
+							if !exists {
+								ct = &cachedTranscriptTask{shortID: shortID, fullID: fullID}
+								cache[k] = ct
+							}
+							ct.cancelled = true
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return st, offset
 }
 
 func splitTaskID(raw, sessionID string) (shortID, fullID string) {
@@ -541,10 +933,13 @@ func extractTaskIDFromText(s string) string {
 
 func extractLogPathFromText(s string) string {
 	m := reTaskLogPath.FindStringSubmatch(s)
-	if len(m) < 2 {
+	if len(m) < 3 {
 		return ""
 	}
-	p := strings.TrimSpace(m[1])
+	p := strings.TrimSpace(firstNonEmptyStr(m[1], m[2]))
+	if p == "" {
+		return ""
+	}
 	if strings.HasPrefix(strings.ToLower(p), "file:///") {
 		p = p[len("file:///"):]
 		// On Unix, restore leading slash; on Windows `C:/...` is already rooted.
@@ -571,14 +966,53 @@ func normalizeTaskStatus(s string) string {
 	}
 }
 
+// inferTaskStatusFromMessage derives a task's status from notification headers
+// and exit codes while ignoring arbitrary command stdout/stderr payloads.
 func inferTaskStatusFromMessage(content, title string) string {
-	combined := strings.ToLower(title + "\n" + content)
+	header := content
+	lowerContent := strings.ToLower(content)
+	for _, marker := range []string{"\ncommand output:", "\nlog output:", "\r\ncommand output:", "\r\nlog output:"} {
+		if idx := strings.Index(lowerContent, marker); idx >= 0 {
+			header = content[:idx]
+			break
+		}
+	}
+	if header == content {
+		lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+		if len(lines) > 4 {
+			header = strings.Join(lines[:4], "\n")
+		}
+	}
+	combined := strings.ToLower(strings.TrimSpace(title) + "\n" + strings.TrimSpace(header))
+
+	// Check explicit exit codes first so output keywords never override them.
+	if m := reTaskExitCode.FindStringSubmatch(combined); len(m) > 1 {
+		if code, err := strconv.Atoi(m[1]); err == nil {
+			if code == 0 {
+				return "completed"
+			}
+			return "failed"
+		}
+	}
+
 	switch {
-	case strings.Contains(combined, "was canceled") || strings.Contains(combined, "was cancelled") || strings.Contains(combined, "cancelled") || strings.Contains(combined, "killed"):
+	case strings.Contains(combined, "was canceled") ||
+		strings.Contains(combined, "was cancelled") ||
+		strings.Contains(combined, "execution was canceled") ||
+		strings.Contains(combined, "execution was cancelled") ||
+		strings.Contains(combined, "task canceled") ||
+		strings.Contains(combined, "task cancelled"):
 		return "cancelled"
-	case strings.Contains(combined, "failed") || strings.Contains(combined, "error:") || (strings.Contains(combined, "exited with code") && !strings.Contains(combined, "exited with code 0")):
+	case strings.Contains(combined, "timed out") ||
+		strings.Contains(combined, "timeout") ||
+		strings.Contains(combined, "failed with") ||
+		strings.Contains(combined, "task failed") ||
+		strings.Contains(combined, "execution failed"):
 		return "failed"
-	case strings.Contains(combined, "completed") || strings.Contains(combined, "finished") || strings.Contains(combined, "exited with code 0"):
+	case strings.Contains(combined, "finished with result") ||
+		strings.Contains(combined, "completed") ||
+		strings.Contains(combined, "succeeded") ||
+		strings.Contains(combined, "finished"):
 		return "completed"
 	default:
 		return ""
@@ -598,17 +1032,44 @@ func readTaskLogTail(path string, maxBytes int64) (string, int64, time.Time, err
 	}
 	size := info.Size()
 	prefix := ""
+	seeked := false
 	if size > maxBytes && maxBytes > 0 {
 		if _, err := f.Seek(size-maxBytes, io.SeekStart); err == nil {
+			seeked = true
 			prefix = fmt.Sprintf("… (showing last %s of %s)\n", formatTaskByteSize(maxBytes), formatTaskByteSize(size))
 		}
 	}
-	data, err := io.ReadAll(f)
+	var r io.Reader = f
+	if maxBytes > 0 {
+		r = io.LimitReader(f, maxBytes)
+	}
+	data, err := io.ReadAll(r)
 	if err != nil {
 		return "", size, info.ModTime(), err
 	}
+	if seeked && len(data) > 0 {
+		// Advance past the first partial line so we never start mid-UTF-8 rune or mid-ANSI escape.
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 && idx+1 < len(data) {
+			data = data[idx+1:]
+		} else {
+			for len(data) > 0 && !utf8.RuneStart(data[0]) {
+				data = data[1:]
+			}
+		}
+	}
 	clean := stripANSICodes(strings.ReplaceAll(string(data), "\r\n", "\n"))
 	return prefix + clean, size, info.ModTime(), nil
+}
+
+func sanitizeTaskTarget(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '`' || r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func formatTaskByteSize(n int64) string {
@@ -627,41 +1088,64 @@ func (a *App) handleTasksModalKeyLocked(k tern.Key) (consumed, restoreFocus bool
 		return false, false
 	}
 	n := len(a.tasksModal.Tasks)
+	selIdx := a.syncSelectedTaskIDLocked()
+
 	switch {
-	case k.Is("escape"), k.Is("q"):
+	case k.Is("escape"), k.Is("q"), k.Is("ctrl+c"):
 		a.tasksModal.Open = false
 		a.forceFocus = true
 		return true, true
 
 	case k.Is("up"), k.Is("k"), k.Is("ctrl+p"):
-		if n > 0 && a.tasksModal.SelectedIndex > 0 {
-			a.tasksModal.SelectedIndex--
+		if n > 0 && selIdx > 0 {
+			a.tasksModal.SelectedID = a.tasksModal.Tasks[selIdx-1].ID
 		}
 		return true, false
 
 	case k.Is("down"), k.Is("j"), k.Is("ctrl+n"):
-		if n > 0 && a.tasksModal.SelectedIndex+1 < n {
-			a.tasksModal.SelectedIndex++
+		if n > 0 && selIdx+1 < n {
+			a.tasksModal.SelectedID = a.tasksModal.Tasks[selIdx+1].ID
 		}
 		return true, false
 
 	case k.Is("home"):
-		a.tasksModal.SelectedIndex = 0
+		if n > 0 {
+			a.tasksModal.SelectedID = a.tasksModal.Tasks[0].ID
+		}
 		return true, false
 
 	case k.Is("end"):
 		if n > 0 {
-			a.tasksModal.SelectedIndex = n - 1
+			a.tasksModal.SelectedID = a.tasksModal.Tasks[n-1].ID
 		}
 		return true, false
 
-	case k.Is("r"):
-		a.syncTasksLocked()
+	case k.Is("pgup"), k.Is("pageup"), k.Is("ctrl+u"):
+		go a.scrollTasksLog("page-up")
 		return true, false
 
-	case k.Is("c") && n > 0:
-		idx := max(0, min(a.tasksModal.SelectedIndex, n-1))
-		cur := a.tasksModal.Tasks[idx]
+	case k.Is("pgdown"), k.Is("pagedown"), k.Is("ctrl+d"):
+		go a.scrollTasksLog("page-down")
+		return true, false
+
+	case k.Is("shift+up"):
+		go a.scrollTasksLog("line-up")
+		return true, false
+
+	case k.Is("shift+down"):
+		go a.scrollTasksLog("line-down")
+		return true, false
+
+	case k.Is("r"):
+		go func() {
+			if a.pollTasksUnlocked(true) {
+				a.requestRedraw()
+			}
+		}()
+		return true, false
+
+	case k.Is("c") && n > 0 && selIdx >= 0:
+		cur := a.tasksModal.Tasks[selIdx]
 		payload := firstNonEmptyStr(strings.TrimSpace(cur.LogText), cur.ResultText, cur.Command)
 		go func() {
 			if payload == "" {
@@ -676,11 +1160,13 @@ func (a *App) handleTasksModalKeyLocked(k tern.Key) (consumed, restoreFocus bool
 		}()
 		return true, false
 
-	case k.Is("x") && n > 0 && !a.running:
-		idx := max(0, min(a.tasksModal.SelectedIndex, n-1))
-		cur := a.tasksModal.Tasks[idx]
+	case k.Is("x") && n > 0 && selIdx >= 0 && !a.running:
+		cur := a.tasksModal.Tasks[selIdx]
 		if cur.Status == "running" {
-			target := firstNonEmptyStr(cur.FullID, cur.ID)
+			target := sanitizeTaskTarget(firstNonEmptyStr(cur.FullID, cur.ID))
+			if target == "" {
+				return true, false
+			}
 			a.tasksModal.Open = false
 			a.forceFocus = true
 			go a.SubmitPrompt(fmt.Sprintf("Stop background task `%s` using `manage_task`.", target))
@@ -727,13 +1213,13 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 
 	if len(tasks) == 0 {
 		body = append(body, ui.Empty{
-			CommonWithoutTitle: ui.CommonWithoutTitle{Key: "empty"},
+			CommonWithoutTitle: ui.CommonWithoutTitle{Key: "empty", Role: "tagy.tasks.empty"},
 			Icon:               new(ui.IconTerminal),
 			Title:              ui.T("No background tasks in this session"),
 			Text:               ui.T("Long-running shell commands, `/schedule` timers, and background workflows appear here with live log output."),
 		})
 	} else {
-		idx := max(0, min(a.tasksModal.SelectedIndex, len(tasks)-1))
+		idx := a.syncSelectedTaskIDLocked()
 		cur := tasks[idx]
 
 		var listRows []tern.Element
@@ -774,7 +1260,7 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 			if _, err := fmt.Sscanf(itemID, "t%d", &sel); err == nil {
 				a.mu.Lock()
 				if sel >= 0 && sel < len(a.tasksModal.Tasks) {
-					a.tasksModal.SelectedIndex = sel
+					a.tasksModal.SelectedID = a.tasksModal.Tasks[sel].ID
 				}
 				a.mu.Unlock()
 				a.requestRedraw()
@@ -868,9 +1354,9 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 		}
 
 		rightPane := ui.Scroll{
-			Common: ui.Common{Key: "right", Grow: 1},
+			Common: ui.Common{Key: "right", Grow: 1, Title: "PgUp / PgDn to scroll log"},
 			Children: ui.Nodes(ui.Col{
-				Common:   ui.Common{Key: "col"},
+				Common:   ui.Common{Key: "col", Role: "tagy.tasks.detail"},
 				Gap:      ui.GapSM,
 				Children: detailNodes,
 			}),
@@ -887,25 +1373,33 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 		})
 
 		if cur.Status == "running" && !a.running {
-			target := firstNonEmptyStr(cur.FullID, cur.ID)
-			footBtns = append(footBtns, ui.Button{
-				Common: ui.Common{
-					Key: "stop",
-					OnClick: func(*tern.Action) {
-						a.mu.Lock()
-						a.tasksModal.Open = false
-						a.forceFocus = true
-						a.mu.Unlock()
-						a.requestRedraw()
-						a.focusComposer()
-						go a.SubmitPrompt(fmt.Sprintf("Stop background task `%s` using `manage_task`.", target))
+			target := sanitizeTaskTarget(firstNonEmptyStr(cur.FullID, cur.ID))
+			if target != "" {
+				footBtns = append(footBtns, ui.Button{
+					Common: ui.Common{
+						Key:   "stop",
+						Title: "Ask the agent to stop this background task via manage_task (sends a chat turn)",
+						OnClick: func(*tern.Action) {
+							a.mu.Lock()
+							if a.running {
+								a.mu.Unlock()
+								a.pushToast("info", "Wait for the active turn to finish before stopping a task via the agent")
+								return
+							}
+							a.tasksModal.Open = false
+							a.forceFocus = true
+							a.mu.Unlock()
+							a.requestRedraw()
+							a.focusComposer()
+							go a.SubmitPrompt(fmt.Sprintf("Stop background task `%s` using `manage_task`.", target))
+						},
 					},
-				},
-				Text:    "Stop Task",
-				Keys:    []string{"x"},
-				Size:    ui.SizeSM,
-				Variant: ui.ButtonDefault,
-			})
+					Text:    "Stop via Agent",
+					Keys:    []string{"x"},
+					Size:    ui.SizeSM,
+					Variant: ui.ButtonDefault,
+				})
+			}
 		}
 
 		copyPayload := firstNonEmptyStr(strings.TrimSpace(cur.LogText), cur.ResultText, cur.Command)
@@ -914,15 +1408,17 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 			Common: ui.Common{
 				Key: "copy",
 				OnClick: func(*tern.Action) {
-					if copyPayload == "" {
-						a.pushToast("info", "No log output to copy yet")
-						return
-					}
-					if err := writeSystemClipboard(copyPayload); err != nil {
-						a.pushToast("error", "Clipboard error: "+err.Error())
-					} else {
-						a.pushToast("success", "Copied "+copyID+" output to clipboard")
-					}
+					go func() {
+						if copyPayload == "" {
+							a.pushToast("info", "No log output to copy yet")
+							return
+						}
+						if err := writeSystemClipboard(copyPayload); err != nil {
+							a.pushToast("error", "Clipboard error: "+err.Error())
+						} else {
+							a.pushToast("success", "Copied "+copyID+" output to clipboard")
+						}
+					}()
 				},
 			},
 			Icon:    ui.IconCopy,
@@ -938,10 +1434,11 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 			Common: ui.Common{
 				Key: "refresh",
 				OnClick: func(*tern.Action) {
-					a.mu.Lock()
-					a.syncTasksLocked()
-					a.mu.Unlock()
-					a.requestRedraw()
+					go func() {
+						if a.pollTasksUnlocked(true) {
+							a.requestRedraw()
+						}
+					}()
 				},
 			},
 			Text:    "Refresh",
@@ -971,7 +1468,7 @@ func (a *App) buildTasksOverlayLocked() tern.Element {
 	)
 
 	return ui.Overlay{
-		Common:   ui.Common{Key: "tasks_modal", Role: "tagy.swarm.workspace"},
+		Common:   ui.Common{Key: "tasks_modal", Role: "tagy.tasks.modal"},
 		Anchor:   ui.AnchorCenter,
 		Size:     ui.SizeLG,
 		Modal:    true,

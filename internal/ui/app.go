@@ -585,9 +585,9 @@ func (a *App) renderLoop() {
 		case <-ticker.C:
 			a.mu.Lock()
 			pruned := a.pruneToastsLocked(time.Now())
-			tasksChanged := a.tasksModal.Open && a.syncTasksLocked()
 			a.mu.Unlock()
 			swarmChanged := a.pollSwarmUnlocked()
+			tasksChanged := a.pollTasksUnlocked(false)
 			if !pruned && !swarmChanged && !tasksChanged {
 				continue
 			}
