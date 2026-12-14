@@ -239,7 +239,7 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 			a.lastAct = Activity{State: "done"}
 		}
 
-		nextTurn, nextItem, cancelDone := a.dequeueNextTurnLocked(!aborted)
+		nextTurn, nextItem, cancelDone := a.dequeueNextTurnLocked(true, !aborted)
 		a.mu.Unlock()
 		a.requestRedraw()
 		go a.probeGitBranchAsync()
