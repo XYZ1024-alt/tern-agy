@@ -64,7 +64,7 @@ func startTasksTestApp(t *testing.T, ctx context.Context, brainRoot, sessionID s
 
 	app.SubmitPrompt("ping")
 	waitUntil(t, 3*time.Second, "session initialized", func() bool {
-		return strings.Contains(tern.Plain(app.SnapshotView(), 120), "ping")
+		return app.SessionID() == sessionID && isTurnIdle(t, app)
 	})
 	return app
 }
