@@ -62,6 +62,15 @@ func (a *App) HandleKey(k tern.Key) error {
 		}
 	}
 
+	// 0b. Background Tasks inspector overlay (`/tasks`).
+	if a.tasksModal.Open {
+		consumed, restore := a.handleTasksModalKeyLocked(k)
+		if consumed {
+			restoreFocus = restore
+			return nil
+		}
+	}
+
 	// 1. Transcript `ui.Tool` (`ToolAsk`) permission confirmation shortcuts.
 	if len(a.permQueue) > 0 {
 		front := a.permQueue[0]
@@ -240,6 +249,18 @@ func (a *App) HandleKey(k tern.Key) error {
 			a.completion.Close()
 			a.showShortcuts = false
 			go a.SubmitPrompt(text)
+		}
+		return nil
+
+	case k.Is("alt+m"):
+		text := a.composer.String()
+		if strings.TrimSpace(text) != "" || len(a.pendingImages) > 0 {
+			a.composer.Reset()
+			a.completion.Close()
+			a.showShortcuts = false
+			go a.SubmitPromptImmediate(text)
+		} else if cl, sid, bangCancel, cancelDone, ok := a.promoteQueuedImmediateLocked(); ok {
+			go a.dispatchInterrupt(cl, sid, bangCancel, cancelDone)
 		}
 		return nil
 

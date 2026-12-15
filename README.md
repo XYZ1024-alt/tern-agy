@@ -95,6 +95,7 @@ agy
 | Shortcut | Action |
 | --- | --- |
 | `Enter` | Send message (queues while a turn is running) |
+| `Alt+M` | Interrupt active turn and send immediately (or promote first queued prompt) |
 | `Shift+Enter` / `Alt+Enter` | Insert newline |
 | `Ctrl+V` / `Alt+V` | Paste text, workspace `@file` paths, copied image files, or clipboard screenshots |
 | `Backspace` (when empty) | Remove the last attached image in composer |
@@ -130,6 +131,7 @@ agy
 | `/mcp [subcmd]` | List or manage configured MCP servers (`agy mcp`) inline with per-server `Enable`/`Disable` & `Refresh` |
 | `/plugin [subcmd]` | List or manage installed plugins (`agy plugin`) inline with per-plugin `Enable`/`Disable` & `Refresh` |
 | `/agents` | List configured custom agents (`agy agents`) inline |
+| `/tasks` | Open the Background Tasks inspector to monitor background shell tasks, timers, workflows, and live logs |
 | `/new` · `/clear` | Start a fresh session while preserving active model, effort, and mode preferences |
 | `/copy [n]` · `/paste` | Copy the latest (or *n*-th) assistant reply, or paste clipboard media/files/text |
 | `/export [file]` | Export the current conversation transcript to a Markdown file |

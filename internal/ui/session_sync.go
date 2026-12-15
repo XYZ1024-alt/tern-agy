@@ -314,7 +314,10 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	sessEpoch := a.sessionEpoch
 	a.sessionID = targetSessionID
 	a.lastSessionID = ""
+	a.urgentPrompt = nil
+	a.urgentCancelDone = nil
 	a.swarm.Reset()
+	a.resetTasksModalLocked()
 	a.swarm.SyncFromDiskWithWorkspace(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 	a.mu.Unlock()
 	a.requestRedraw()
@@ -499,6 +502,7 @@ func (a *App) applySessionStateLocked(st *acp.SessionState) {
 		a.sessionID = st.SessionID
 		if changedSID {
 			a.compactedPendingUsage = false
+			a.resetTasksModalLocked()
 			if a.swarm.InspectSessionID == "" {
 				a.swarm.SyncFromDiskWithWorkspace(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
 			}
@@ -1177,11 +1181,14 @@ func (a *App) ResetToNewSession() {
 	a.lastSessionID = ""
 	a.sessionName = ""
 	a.swarm.Reset()
+	a.resetTasksModalLocked()
 	a.swarm.SetWorkspaceDir(a.cwd)
 	a.usedTokens = 0
 	a.contextWindow = 0
 	a.compactedPendingUsage = false
 	a.queue = nil
+	a.urgentPrompt = nil
+	a.urgentCancelDone = nil
 	a.pendingImages = nil
 	a.localCmdCancel = nil
 	a.running = false
@@ -1340,6 +1347,7 @@ func (a *App) Reconnect() error {
 	a.connEpoch++
 	a.sessionEpoch++
 	a.sessionID = ""
+	a.resetTasksModalLocked()
 	a.connState = "starting"
 	a.connErr = ""
 	a.mu.Unlock()
@@ -1517,6 +1525,7 @@ func (a *App) LogoutAccount() error {
 	a.sessionEpoch++
 	a.sessionID = ""
 	a.lastSessionID = ""
+	a.resetTasksModalLocked()
 	a.authInFlight = false
 	clearedAuthInFlight = true
 	a.authRequired = true
@@ -1604,6 +1613,7 @@ func (a *App) onBackendExitForEpoch(epoch uint64, err error) {
 	}
 	if !a.exitRequested {
 		a.sessionID = ""
+		a.resetTasksModalLocked()
 	}
 	a.drainBlockedRequestsLocked(true)
 	if err != nil && !errors.Is(err, acp.ErrClosed) && !errors.Is(err, context.Canceled) && !a.exitRequested {

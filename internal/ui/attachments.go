@@ -204,6 +204,13 @@ func (a *App) applyBlobIDLocked(filePath, blobID string) {
 			a.pendingImages[i].BlobID = blobID
 		}
 	}
+	if a.urgentPrompt != nil {
+		for ii := range a.urgentPrompt.Images {
+			if a.urgentPrompt.Images[ii].Path == filePath {
+				a.urgentPrompt.Images[ii].BlobID = blobID
+			}
+		}
+	}
 	for qi := range a.queue {
 		for ii := range a.queue[qi].Images {
 			if a.queue[qi].Images[ii].Path == filePath {
@@ -255,6 +262,12 @@ func (a *App) syncAllImageBlobs() {
 		}
 	}
 	collectMissing(a.pendingImages)
+	if a.urgentPrompt != nil {
+		collectMissing(a.urgentPrompt.Images)
+	}
+	for _, q := range a.queue {
+		collectMissing(q.Images)
+	}
 	for _, t := range a.turns {
 		if t.User != nil {
 			collectMissing(t.User.Images)

@@ -207,6 +207,17 @@ func shouldPersistSubmittedPrompt(text string) bool {
 }
 
 func (a *App) SubmitPrompt(raw string) {
+	a.submitPrompt(raw, false)
+}
+
+// SubmitPromptImmediate sends a prompt immediately: when a turn or local `!`
+// shell command is running, it cancels the active run and dispatches this
+// prompt as soon as cancellation completes.
+func (a *App) SubmitPromptImmediate(raw string) {
+	a.submitPrompt(raw, true)
+}
+
+func (a *App) submitPrompt(raw string, immediate bool) {
 	text := strings.TrimSpace(raw)
 	shouldPersistHistory := false
 	defer func() {
@@ -233,13 +244,17 @@ func (a *App) SubmitPrompt(raw string) {
 	if isBangCommandText(text) {
 		if a.running {
 			a.seqCounter++
-			a.queue = append(a.queue, queuedPrompt{
+			item := queuedPrompt{
 				ID:     fmt.Sprintf("q%d", a.seqCounter),
 				Text:   text,
 				IsBang: true,
-			})
+			}
+			cl, sid, bangCancel, cancelDone, interrupt := a.enqueueWhileRunningLocked(item, immediate)
 			a.mu.Unlock()
 			a.requestRedraw()
+			if interrupt {
+				a.dispatchInterrupt(cl, sid, bangCancel, cancelDone)
+			}
 			return
 		}
 		a.markBangStartingLocked()
@@ -252,13 +267,17 @@ func (a *App) SubmitPrompt(raw string) {
 	a.pendingImages = nil
 	if a.running {
 		a.seqCounter++
-		a.queue = append(a.queue, queuedPrompt{
+		item := queuedPrompt{
 			ID:     fmt.Sprintf("q%d", a.seqCounter),
 			Text:   text,
 			Images: attachedImgs,
-		})
+		}
+		cl, sid, bangCancel, cancelDone, interrupt := a.enqueueWhileRunningLocked(item, immediate)
 		a.mu.Unlock()
 		a.requestRedraw()
+		if interrupt {
+			a.dispatchInterrupt(cl, sid, bangCancel, cancelDone)
+		}
 		return
 	}
 	turn := a.beginUserTurnLocked(text, attachedImgs)
@@ -268,6 +287,57 @@ func (a *App) SubmitPrompt(raw string) {
 	go a.executeTurn(turn, text, attachedImgs)
 }
 
+func (a *App) enqueueWhileRunningLocked(item queuedPrompt, immediate bool) (cl *acp.Client, sid string, bangCancel context.CancelFunc, cancelDone chan struct{}, interrupt bool) {
+	if !immediate {
+		a.queue = append(a.queue, item)
+		return nil, "", nil, nil, false
+	}
+	cl, sid, bangCancel, cancelDone = a.stageUrgentPromptLocked(item)
+	return cl, sid, bangCancel, cancelDone, true
+}
+
+func (a *App) stageUrgentPromptLocked(item queuedPrompt) (cl *acp.Client, sid string, bangCancel context.CancelFunc, cancelDone chan struct{}) {
+	if a.urgentPrompt != nil {
+		a.queue = append([]queuedPrompt{*a.urgentPrompt}, a.queue...)
+	}
+	a.urgentPrompt = &item
+	cancelDone = make(chan struct{})
+	a.urgentCancelDone = cancelDone
+	cl, sid, bangCancel = a.prepareInterruptLocked()
+	return cl, sid, bangCancel, cancelDone
+}
+
+func (a *App) promoteQueuedImmediateLocked() (cl *acp.Client, sid string, bangCancel context.CancelFunc, cancelDone chan struct{}, ok bool) {
+	if !a.running || a.urgentPrompt != nil || len(a.queue) == 0 {
+		return nil, "", nil, nil, false
+	}
+	item := a.queue[0]
+	a.queue = a.queue[1:]
+	cl, sid, bangCancel, cancelDone = a.stageUrgentPromptLocked(item)
+	return cl, sid, bangCancel, cancelDone, true
+}
+
+func (a *App) prepareInterruptLocked() (*acp.Client, string, context.CancelFunc) {
+	cl := a.client
+	sid := a.sessionID
+	bangCancel := a.localCmdCancel
+	a.drainBlockedRequestsLocked(true)
+	return cl, sid, bangCancel
+}
+
+func (a *App) dispatchInterrupt(cl *acp.Client, sid string, bangCancel context.CancelFunc, cancelDone chan struct{}) {
+	if cancelDone != nil {
+		defer close(cancelDone)
+	}
+	if bangCancel != nil {
+		bangCancel()
+		return
+	}
+	if cl != nil && sid != "" {
+		_ = cl.Cancel(sid)
+	}
+}
+
 func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *ConversationTurn {
 	a.seqCounter++
 	id := fmt.Sprintf("t%d", a.seqCounter)
@@ -275,8 +345,11 @@ func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *C
 	var relFiles []string
 	userImgs := slices.Clone(extraImages)
 	seenImgPaths := make(map[string]bool, len(extraImages))
-	for _, img := range extraImages {
-		if key := normalizeImageDedupePath(img.Path); key != "" {
+	for i := range userImgs {
+		if userImgs[i].BlobID == "" && a.blobCache != nil && userImgs[i].Path != "" {
+			userImgs[i].BlobID = a.blobCache[userImgs[i].Path]
+		}
+		if key := normalizeImageDedupePath(userImgs[i].Path); key != "" {
 			seenImgPaths[key] = true
 		}
 	}
@@ -520,39 +593,82 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 		a.lastAct = Activity{State: "done"}
 	}
 
-	var nextTurn *ConversationTurn
-	var nextItem *queuedPrompt
-	if !footer.Aborted && footer.ErrorText == "" {
-		nextTurn, nextItem = a.dequeueNextEntryLocked()
-	}
+	// Dequeue any urgent interrupt-and-send prompt first (even when aborted),
+	// but hold it back in the queue on backend errors just like normal prompts.
+	nextTurn, nextItem, cancelDone := a.dequeueNextTurnLocked(footer.ErrorText == "", !footer.Aborted && footer.ErrorText == "")
 	a.mu.Unlock()
 	a.requestRedraw()
 	if compactToast != "" {
 		a.pushToast("success", compactToast)
 	}
 
-	if nextItem != nil && nextItem.IsBang {
-		go a.RunBangShellCommand(nextItem.Text)
-	} else if nextTurn != nil && nextItem != nil {
-		go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
+	a.launchDequeuedTurn(nextTurn, nextItem, cancelDone)
+}
+
+func (a *App) activateQueuedEntryLocked(item queuedPrompt) (*ConversationTurn, *queuedPrompt, bool) {
+	if item.IsBang || (len(item.Images) == 0 && isBangCommandText(item.Text)) {
+		if isBangCommandText(item.Text) {
+			item.IsBang = true
+			a.markBangStartingLocked()
+			return nil, &item, true
+		}
+		return nil, nil, false
 	}
+	if item.Text != "" || len(item.Images) > 0 {
+		turn := a.beginUserTurnLocked(item.Text, item.Images)
+		return turn, &item, true
+	}
+	return nil, nil, false
+}
+
+func (a *App) dequeueNextTurnLocked(allowUrgent, allowNormalQueue bool) (*ConversationTurn, *queuedPrompt, chan struct{}) {
+	if a.urgentPrompt != nil {
+		item := *a.urgentPrompt
+		a.urgentPrompt = nil
+		cancelDone := a.urgentCancelDone
+		a.urgentCancelDone = nil
+		if !allowUrgent {
+			a.queue = append([]queuedPrompt{item}, a.queue...)
+			return nil, nil, nil
+		}
+		if turn, started, ok := a.activateQueuedEntryLocked(item); ok {
+			return turn, started, cancelDone
+		}
+		if !allowNormalQueue {
+			return nil, nil, cancelDone
+		}
+		nextTurn, nextItem := a.dequeueNextEntryLocked()
+		return nextTurn, nextItem, cancelDone
+	}
+	if !allowNormalQueue {
+		return nil, nil, nil
+	}
+	nextTurn, nextItem := a.dequeueNextEntryLocked()
+	return nextTurn, nextItem, nil
+}
+
+func (a *App) launchDequeuedTurn(nextTurn *ConversationTurn, nextItem *queuedPrompt, cancelDone chan struct{}) {
+	if nextItem == nil {
+		return
+	}
+	go func() {
+		if cancelDone != nil {
+			<-cancelDone
+		}
+		if nextItem.IsBang {
+			a.RunBangShellCommand(nextItem.Text)
+		} else if nextTurn != nil {
+			a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
+		}
+	}()
 }
 
 func (a *App) dequeueNextEntryLocked() (*ConversationTurn, *queuedPrompt) {
 	for len(a.queue) > 0 {
 		item := a.queue[0]
 		a.queue = a.queue[1:]
-		if item.IsBang || (len(item.Images) == 0 && isBangCommandText(item.Text)) {
-			if isBangCommandText(item.Text) {
-				item.IsBang = true
-				a.markBangStartingLocked()
-				return nil, &item
-			}
-			continue
-		}
-		if item.Text != "" || len(item.Images) > 0 {
-			turn := a.beginUserTurnLocked(item.Text, item.Images)
-			return turn, &item
+		if turn, started, ok := a.activateQueuedEntryLocked(item); ok {
+			return turn, started
 		}
 	}
 	return nil, nil
@@ -565,6 +681,8 @@ func (a *App) Interrupt() {
 	sid := a.sessionID
 	running := a.running
 	bangCancel := a.localCmdCancel
+	a.urgentPrompt = nil
+	a.urgentCancelDone = nil
 	hadBlocked := len(a.permQueue) > 0 || len(a.elicQueue) > 0
 	a.drainBlockedRequestsLocked(true)
 	if hadBlocked {
@@ -574,8 +692,7 @@ func (a *App) Interrupt() {
 
 	if bangCancel != nil {
 		bangCancel()
-	}
-	if running && cl != nil && sid != "" {
+	} else if running && cl != nil && sid != "" {
 		_ = cl.Cancel(sid)
 	}
 	a.requestRedraw()
