@@ -463,14 +463,14 @@ func TestPersistedCustomTitlesPromptHistoryAndOpenResume(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
 
-	// Seed persisted custom title and per-cwd prompt history before App starts.
+	// Seed persisted custom title and global prompt history before App starts.
 	if err := acp.SaveSessionTitle(stateDir, "sess-saved-1", "My Custom Sprint Title"); err != nil {
 		t.Fatalf("SaveSessionTitle: %v", err)
 	}
-	if err := acp.AppendPromptHistory(stateDir, ws, "earlier prompt one"); err != nil {
+	if err := acp.AppendPromptHistory(stateDir, "earlier prompt one"); err != nil {
 		t.Fatalf("AppendPromptHistory(1): %v", err)
 	}
-	if err := acp.AppendPromptHistory(stateDir, ws, "earlier prompt two"); err != nil {
+	if err := acp.AppendPromptHistory(stateDir, "earlier prompt two"); err != nil {
 		t.Fatalf("AppendPromptHistory(2): %v", err)
 	}
 
@@ -574,7 +574,7 @@ func TestPersistedCustomTitlesPromptHistoryAndOpenResume(t *testing.T) {
 		return app.SessionID() == "sess-saved-1"
 	})
 
-	// 3. Pressing Up in the empty composer recalls the persisted per-cwd prompt history.
+	// 3. Pressing Up in the empty composer recalls the persisted global prompt history.
 	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
 		t.Fatal(err)
 	}
@@ -600,9 +600,146 @@ func TestPersistedCustomTitlesPromptHistoryAndOpenResume(t *testing.T) {
 	if err != nil || titles["sess-saved-1"] != "Updated Sprint Title" {
 		t.Fatalf("LoadSessionTitles after SaveSessionCustomTitle = %v, %v", titles, err)
 	}
-	hist, err := acp.LoadPromptHistory(stateDir, ws)
+	hist, err := acp.LoadPromptHistory(stateDir)
 	if err != nil || len(hist) != 3 || hist[2] != "brand new prompt" {
 		t.Fatalf("LoadPromptHistory after PersistPromptHistory = %v, %v", hist, err)
+	}
+}
+
+func TestReplayedSessionPersistsPromptHistoryOffLockWithoutClobbering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	ws := t.TempDir()
+	home := t.TempDir()
+	stateDir := t.TempDir()
+
+	if err := acp.AppendPromptHistory(stateDir, "initial global prompt"); err != nil {
+		t.Fatalf("AppendPromptHistory(initial): %v", err)
+	}
+
+	app := ui.NewApp(ctx, ui.Options{
+		Cwd:      ws,
+		HomeDir:  home,
+		StateDir: stateDir,
+		ResumeID: "sess-replay-1",
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+
+					switch method {
+					case "initialize":
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result": map[string]any{
+								"protocolVersion": 1,
+								"agentInfo":       map[string]any{"name": "Antigravity ACP Server", "version": "1.5.25"},
+								"agentCapabilities": map[string]any{
+									"loadSession": true,
+								},
+							},
+						})
+					case "session/load":
+						sid, _ := params["sessionId"].(string)
+						// Simulate another pane appending a prompt to global history while replay is in flight.
+						_ = acp.AppendPromptHistory(stateDir, "concurrent pane prompt")
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "user_message_chunk",
+									"content":       map[string]any{"type": "text", "text": "replayed alpha"},
+								},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "agent_message_chunk",
+									"content":       map[string]any{"type": "text", "text": "ack alpha"},
+								},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "user_message_chunk",
+									"content":       map[string]any{"type": "text", "text": "replayed beta"},
+								},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      id,
+							"result":  map[string]any{"sessionId": sid},
+						})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+
+	harness := newTSPHarness(t, ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunTSP(harness.session, nil)
+	}()
+	defer func() {
+		app.SubmitPrompt("/exit")
+		<-runDone
+	}()
+
+	waitUntil(t, 3*time.Second, "replayed prompts persisted off-lock without clobbering concurrent pane", func() bool {
+		hist, err := acp.LoadPromptHistory(stateDir)
+		return err == nil && slices.Equal(hist, []string{
+			"replayed alpha",
+			"replayed beta",
+			"initial global prompt",
+			"concurrent pane prompt",
+		})
+	})
+
+	// Up cycles from newest in-memory entry through prepended replayed entries.
+	wantOrder := []string{"initial global prompt", "replayed beta", "replayed alpha"}
+	for i, want := range wantOrder {
+		if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+			t.Fatal(err)
+		}
+		wv := inspectView(t, app.SnapshotView())
+		ed := findWireNodeByID(wv.Dock, "dock.wrap.composer.body.input")
+		if ed == nil || ed.P["text"] != want {
+			t.Fatalf("Up #%d = %+v, want %q", i+1, ed, want)
+		}
 	}
 }
 
@@ -1069,7 +1206,7 @@ func TestWave2IntegratedEndToEndFlows(t *testing.T) {
 		t.Fatal("timed out waiting for app1 exit")
 	}
 
-	savedHist, err := acp.LoadPromptHistory(stateDir, ws)
+	savedHist, err := acp.LoadPromptHistory(stateDir)
 	if err != nil {
 		t.Fatalf("LoadPromptHistory: %v", err)
 	}

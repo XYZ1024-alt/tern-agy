@@ -6,12 +6,13 @@ import (
 	"unicode"
 	"unicode/utf16"
 
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 const (
 	composerUndoLimit    = 200
-	composerHistoryLimit = 100
+	composerHistoryLimit = acp.MaxPromptHistoryEntries
 )
 
 // Composer manages the multi-line prompt buffer, UTF-16 caret synchronization
@@ -39,10 +40,16 @@ func (c *Composer) Empty() bool {
 	return len(c.text) == 0
 }
 
-func (c *Composer) Set(s string) {
+func (c *Composer) setBuffer(s string) {
 	s = filterIncomingText(s)
 	c.text = []rune(s)
 	c.cursor = len(c.text)
+}
+
+func (c *Composer) Set(s string) {
+	c.setBuffer(s)
+	c.histIdx = len(c.history)
+	c.stash = ""
 }
 
 func (c *Composer) Reset() {
@@ -52,6 +59,7 @@ func (c *Composer) Reset() {
 	c.text = nil
 	c.cursor = 0
 	c.histIdx = len(c.history)
+	c.stash = ""
 }
 
 func (c *Composer) Insert(s string) {
@@ -341,14 +349,17 @@ func (c *Composer) SetHistory(entries []string) {
 		c.stash = ""
 		return
 	}
-	seen := make(map[string]bool, len(entries))
+	seen := make(map[string]struct{}, len(entries))
 	rev := make([]string, 0, min(len(entries), composerHistoryLimit))
 	for i := len(entries) - 1; i >= 0; i-- {
 		trimmed := strings.TrimSpace(filterIncomingText(entries[i]))
-		if trimmed == "" || seen[trimmed] {
+		if trimmed == "" {
 			continue
 		}
-		seen[trimmed] = true
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
 		rev = append(rev, trimmed)
 		if len(rev) >= composerHistoryLimit {
 			break
@@ -360,6 +371,49 @@ func (c *Composer) SetHistory(entries []string) {
 	c.stash = ""
 }
 
+// PrependHistory adds older prompt entries ahead of the current history without
+// duplicating existing entries, exceeding `composerHistoryLimit`, or disrupting
+// an active history-browsing position and stashed draft.
+func (c *Composer) PrependHistory(entries []string) {
+	if len(entries) == 0 {
+		return
+	}
+	room := composerHistoryLimit - len(c.history)
+	if room <= 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(c.history)+len(entries))
+	for _, existing := range c.history {
+		seen[existing] = struct{}{}
+	}
+	rev := make([]string, 0, min(len(entries), room))
+	for i := len(entries) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(filterIncomingText(entries[i]))
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		rev = append(rev, trimmed)
+		if len(rev) >= room {
+			break
+		}
+	}
+	if len(rev) == 0 {
+		return
+	}
+	slices.Reverse(rev)
+	wasBrowsing := c.histIdx >= 0 && c.histIdx < len(c.history)
+	c.history = append(rev, c.history...)
+	if wasBrowsing {
+		c.histIdx += len(rev)
+	} else {
+		c.histIdx = len(c.history)
+	}
+}
+
 // History returns a copy of the recorded sent-prompt history (oldest first).
 func (c *Composer) History() []string {
 	return slices.Clone(c.history)
@@ -367,17 +421,21 @@ func (c *Composer) History() []string {
 
 // Remember records a submitted prompt into history.
 func (c *Composer) Remember(text string) {
-	text = strings.TrimSpace(text)
+	text = strings.TrimSpace(filterIncomingText(text))
 	if text == "" {
 		return
 	}
 	if n := len(c.history); n == 0 || c.history[n-1] != text {
 		c.history = append(c.history, text)
 		if len(c.history) > composerHistoryLimit {
-			c.history = c.history[len(c.history)-composerHistoryLimit:]
+			excess := len(c.history) - composerHistoryLimit
+			copy(c.history, c.history[excess:])
+			clear(c.history[composerHistoryLimit:])
+			c.history = c.history[:composerHistoryLimit]
 		}
 	}
 	c.histIdx = len(c.history)
+	c.stash = ""
 }
 
 // BrowseHistory walks backward (-1) or forward (+1) through sent prompts.
@@ -395,9 +453,9 @@ func (c *Composer) BrowseHistory(dir int) bool {
 	}
 	c.histIdx = next
 	if next == n {
-		c.Set(c.stash)
+		c.setBuffer(c.stash)
 	} else {
-		c.Set(c.history[next])
+		c.setBuffer(c.history[next])
 	}
 	return true
 }

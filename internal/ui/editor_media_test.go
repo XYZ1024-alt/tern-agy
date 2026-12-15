@@ -1289,6 +1289,121 @@ func TestEditorMediaLargeAtImageCompressedOnceOffLock(t *testing.T) {
 	}
 }
 
+func TestReplayedPromptsSeedHistoryAndCompletionDoesNotHijackCycling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stateDir := t.TempDir()
+	app := NewApp(ctx, Options{
+		Cwd:      t.TempDir(),
+		HomeDir:  t.TempDir(),
+		StateDir: stateDir,
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	app.mu.Lock()
+	app.composer.SetHistory([]string{"/context", "/model"})
+	// Simulate user actively browsing history with an unsent draft before async replay completes.
+	app.composer.Set("unsent draft")
+	if !app.composer.BrowseHistory(-1) || app.composer.String() != "/model" {
+		app.mu.Unlock()
+		t.Fatalf("initial BrowseHistory(-1) = %q, want /model", app.composer.String())
+	}
+	app.turns = []*ConversationTurn{
+		{ID: "t0", User: &TurnItem{ID: "t0_u", Kind: ItemUser, Text: "/compact"}},
+		{ID: "t0b", User: &TurnItem{ID: "t0b_u", Kind: ItemUser, Text: "   "}},
+		{ID: "t1", User: &TurnItem{ID: "t1_u", Kind: ItemUser, Text: "/context"}},
+		{ID: "t2", User: &TurnItem{ID: "t2_u", Kind: ItemUser, Text: "replayed one"}},
+		{ID: "t3", User: &TurnItem{ID: "t3_u", Kind: ItemUser, Text: "replayed two"}},
+		{ID: "t4", User: &TurnItem{ID: "t4_u", Kind: ItemUser, Text: "/exit"}},
+	}
+	replayed := app.finalizeReplayedTurnsLocked()
+	got := app.composer.History()
+	want := []string{"replayed one", "replayed two", "/context", "/model"}
+	if !slices.Equal(replayed, []string{"/context", "replayed one", "replayed two"}) {
+		app.mu.Unlock()
+		t.Fatalf("returned replayed prompts = %q, want [/context replayed one replayed two]", replayed)
+	}
+	if !slices.Equal(got, want) {
+		app.mu.Unlock()
+		t.Fatalf("history after replay = %q, want %q", got, want)
+	}
+	app.mu.Unlock()
+
+	// finalizeReplayedTurnsLocked must stay purely in-memory (persistence runs off-lock in ensureConnectedAndLoad).
+	if persisted, err := acp.LoadPromptHistory(stateDir); err != nil || len(persisted) != 0 {
+		t.Fatalf("finalizeReplayedTurnsLocked must not perform disk I/O under lock; got %q, err=%v", persisted, err)
+	}
+
+	// Mid-browse position stayed on /model; pressing Down must restore the stashed draft.
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != "unsent draft" {
+		gotBuf := app.composer.String()
+		app.mu.Unlock()
+		t.Fatalf("Down after mid-browse PrependHistory = %q, want 'unsent draft'", gotBuf)
+	}
+	// Reset to empty and open shortcuts hint to verify Up dismisses shortcuts and never triggers completion.
+	app.composer.Reset()
+	app.showShortcuts = true
+	app.composer.SetHistory([]string{"/context", "/model"})
+	app.mu.Unlock()
+
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	// Pressing Up again at the oldest history entry (/context) must NOT pop open completion.
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.showShortcuts {
+		app.mu.Unlock()
+		t.Fatal("history recall must dismiss shortcuts hint")
+	}
+	if app.composer.String() != "/context" {
+		gotBuf := app.composer.String()
+		app.mu.Unlock()
+		t.Fatalf("Up at oldest boundary = %q, want /context (completion must not hijack history cycling)", gotBuf)
+	}
+	if app.completion.Open() {
+		comp := app.completion
+		app.mu.Unlock()
+		t.Fatalf("history recall at boundary must keep completion closed, got %+v", comp)
+	}
+	app.mu.Unlock()
+
+	// Pressing Down must smoothly move forward to /model (not captured by completion).
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != "/model" || app.completion.Open() {
+		gotBuf, open := app.composer.String(), app.completion.Open()
+		app.mu.Unlock()
+		t.Fatalf("Down after boundary = %q (completion open=%v), want /model with completion closed", gotBuf, open)
+	}
+	app.mu.Unlock()
+
+	// Pressing Tab explicitly still opens completion for the recalled slash command.
+	if err := app.HandleKey(tern.Key{Name: "tab"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if !app.completion.Open() {
+		t.Fatal("explicit Tab on recalled /model must open completion")
+	}
+}
+
 func TestEditorMediaUTF8SafeTruncationAndNoticeOnlyExport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

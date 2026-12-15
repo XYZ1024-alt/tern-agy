@@ -337,13 +337,15 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.composer.cursor = a.composer.LineEnd()
 
 	case k.Is("up"):
-		if !a.composer.MoveLine(-1) {
-			a.composer.BrowseHistory(-1)
+		if !a.composer.MoveLine(-1) && a.composer.BrowseHistory(-1) {
+			a.showShortcuts = false
 		}
+		return nil
 	case k.Is("down"):
-		if !a.composer.MoveLine(1) {
-			a.composer.BrowseHistory(1)
+		if !a.composer.MoveLine(1) && a.composer.BrowseHistory(1) {
+			a.showShortcuts = false
 		}
+		return nil
 
 	case k.Name == "paste":
 		if k.Text == "" {
