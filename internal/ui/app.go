@@ -172,6 +172,7 @@ type App struct {
 	completion     CompletionState
 	picker         *PickerMenu
 	swarm          SwarmState
+	tasksModal     tasksModalState
 	showShortcuts  bool
 	toasts         []toastNotice
 	toastSeq       int
@@ -508,7 +509,8 @@ func (a *App) isComposerActiveLocked() bool {
 	return len(a.permQueue) == 0 &&
 		len(a.elicQueue) == 0 &&
 		a.picker == nil &&
-		!a.swarm.BoardOpen
+		!a.swarm.BoardOpen &&
+		!a.tasksModal.Open
 }
 
 func (a *App) closeTransientPanelsLocked() {
@@ -521,6 +523,10 @@ func (a *App) closeTransientPanelsLocked() {
 		a.swarm.SearchFocused = false
 		a.swarm.ReplyFocused = false
 		a.swarm.LightboxIndex = -1
+		a.forceFocus = true
+	}
+	if a.tasksModal.Open {
+		a.tasksModal.Open = false
 		a.forceFocus = true
 	}
 	a.showShortcuts = false
@@ -538,6 +544,8 @@ func (a *App) activeFocusTargetLocked() string {
 				return swarmReplyInputID
 			}
 		}
+		return ""
+	case a.tasksModal.Open:
 		return ""
 	case len(a.permQueue) > 0:
 		return ""
@@ -581,7 +589,8 @@ func (a *App) renderLoop() {
 			pruned := a.pruneToastsLocked(time.Now())
 			a.mu.Unlock()
 			swarmChanged := a.pollSwarmUnlocked()
-			if !pruned && !swarmChanged {
+			tasksChanged := a.pollTasksUnlocked(false)
+			if !pruned && !swarmChanged && !tasksChanged {
 				continue
 			}
 		case <-a.redraw:
