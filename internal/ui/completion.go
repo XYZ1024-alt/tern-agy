@@ -121,7 +121,7 @@ var LocalUICommands = []BuiltinCommandSpec{
 // brief window before `agy acp` delivers its live `available_commands_update`.
 var fallbackACPCommands = []BuiltinCommandSpec{
 	{Name: "plan", Hint: "[task]", Description: "Explore the codebase and draft an implementation plan", TakesArg: true},
-	{Name: "compact", Hint: "[note]", Description: "Summarize conversation history to free context window space", TakesArg: true},
+	{Name: "compact", Hint: "[message]", Description: "Summarize conversation history to free context window space"},
 	{Name: "goal", Hint: "<objective>", Description: "Run autonomously until the specified goal is verified complete", TakesArg: true},
 	{Name: "boost", Hint: "<task>", Description: "Invoke the Boost multi-agent orchestrator for complex tasks", TakesArg: true},
 	{Name: "swarm", Hint: "<task>", Description: "Run parallel agents collaborating on a shared message board", TakesArg: true},
@@ -132,7 +132,19 @@ var fallbackACPCommands = []BuiltinCommandSpec{
 	{Name: "schedule", Hint: "<when> <task>", Description: "Schedule a timer or recurring cron prompt", TakesArg: true},
 }
 
-// MatchCommandCompletions filters the 8 local UI commands alongside live ACP
+// acpCommandTakesArg reports whether a live ACP slash command expects a trailing
+// space for a required argument when accepted from autocomplete.
+func acpCommandTakesArg(name string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	for _, spec := range fallbackACPCommands {
+		if strings.EqualFold(spec.Name, trimmed) {
+			return spec.TakesArg
+		}
+	}
+	return true
+}
+
+// MatchCommandCompletions filters the local UI commands alongside live ACP
 // commands (`available_commands_update`) and discovered skills without truncation.
 func MatchCommandCompletions(prefix string, dynamic []BuiltinCommandSpec) []CompletionItem {
 	q := strings.ToLower(strings.TrimPrefix(prefix, "/"))
@@ -244,7 +256,7 @@ func (a *App) refreshCompletionLocked(force bool) {
 				Name:        c.Name,
 				Description: c.Description,
 				Hint:        hint,
-				TakesArg:    true,
+				TakesArg:    acpCommandTakesArg(c.Name),
 			})
 		}
 		for _, sk := range a.localSkills {

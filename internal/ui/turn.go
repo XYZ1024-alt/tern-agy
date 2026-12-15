@@ -113,6 +113,10 @@ type ConversationTurn struct {
 	User        *TurnItem
 	Items       []*TurnItem
 	Footer      *TurnFooter
+	IsCompact   bool
+	CompactNote string
+	compactPre  *compactPreSnapshot
+	compactPost *transcriptCheckpoint
 	cachedNodes []tern.Element
 	cachedEpoch uint64
 }
@@ -387,8 +391,11 @@ func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *C
 		relFiles = append(relFiles, pathutil.DisplayPath(abs, a.cwd))
 	}
 
+	isCompact, compactNote := parseCompactPrompt(text)
 	turn := &ConversationTurn{
-		ID: id,
+		ID:          id,
+		IsCompact:   isCompact,
+		CompactNote: compactNote,
 		User: &TurnItem{
 			ID:        id + "_u",
 			Kind:      ItemUser,
@@ -421,7 +428,23 @@ func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []Ima
 	a.mu.Lock()
 	cwd := a.cwd
 	addDirs := slices.Clone(a.opts.AddDirs)
+	homeDir := a.opts.HomeDir
+	brainRoots := slices.Clone(a.opts.BrainRoots)
+	if turn.IsCompact {
+		turn.compactPre = &compactPreSnapshot{PreUsedTokens: a.usedTokens}
+	}
 	a.mu.Unlock()
+
+	if turn.IsCompact {
+		if cp, ok := latestTranscriptCheckpoint(sid, homeDir, brainRoots); ok {
+			a.mu.Lock()
+			if turn.compactPre != nil {
+				turn.compactPre.HasPreCheck = true
+				turn.compactPre.PreCheckStepIdx = cp.StepIndex
+			}
+			a.mu.Unlock()
+		}
+	}
 
 	blocks, skippedLarge, preparedImgs := buildPromptBlocksWithRoots(cwd, addDirs, text, extraImages)
 	if len(preparedImgs) > 0 {
@@ -432,6 +455,14 @@ func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []Ima
 	}
 	res, err := cl.Prompt(a.ctx, sid, blocks)
 	cl.FlushNotifications(a.ctx)
+	if turn.IsCompact {
+		if cp, ok := latestTranscriptCheckpoint(sid, homeDir, brainRoots); ok {
+			a.mu.Lock()
+			cpCopy := cp
+			turn.compactPost = &cpCopy
+			a.mu.Unlock()
+		}
+	}
 	a.finishTurnLocked(turn, res, err, time.Since(startTime))
 	go a.probeGitBranchAsync()
 }
@@ -548,6 +579,10 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 		}
 	}
 	turn.Footer = footer
+	var compactToast string
+	if turn.IsCompact {
+		compactToast = a.finalizeCompactTurnLocked(turn, footer, took)
+	}
 	a.running = false
 
 	if footer.ErrorText != "" {
@@ -563,6 +598,9 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 	nextTurn, nextItem, cancelDone := a.dequeueNextTurnLocked(footer.ErrorText == "", !footer.Aborted && footer.ErrorText == "")
 	a.mu.Unlock()
 	a.requestRedraw()
+	if compactToast != "" {
+		a.pushToast("success", compactToast)
+	}
 
 	a.launchDequeuedTurn(nextTurn, nextItem, cancelDone)
 }
@@ -736,6 +774,7 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 	case acp.UpdateUsage:
 		if upd.UsedTokens > 0 {
 			a.usedTokens = upd.UsedTokens
+			a.compactedPendingUsage = false
 		}
 		if upd.ContextSize > 0 {
 			a.contextWindow = upd.ContextSize
@@ -753,7 +792,13 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		if a.replaying && len(a.turns) > 0 {
 			last := a.turns[len(a.turns)-1]
 			if len(last.Items) == 0 && last.User != nil {
-				targetUser = last.User
+				isCompact, compactNote := parseCompactPrompt(last.User.Text)
+				if isCompact && compactNote == "" && upd.Text != "" && !strings.HasPrefix(upd.Text, " ") && !strings.HasPrefix(upd.Text, "\t") {
+					last.IsCompact = true
+					a.appendReplayCompactNoticeLocked(last)
+				} else {
+					targetUser = last.User
+				}
 			}
 		}
 		if targetUser == nil {
@@ -867,7 +912,122 @@ func (a *App) finalizeReplayedTurnsLocked() {
 	now := time.Now()
 	for _, t := range a.turns {
 		a.closeStreamingItemsLocked(t, now)
+		if t.User != nil && len(t.Items) == 0 {
+			if isCompact, compactNote := parseCompactPrompt(t.User.Text); isCompact && compactNote == "" {
+				t.IsCompact = true
+				a.appendReplayCompactNoticeLocked(t)
+			}
+		}
 	}
+}
+
+func (a *App) appendReplayCompactNoticeLocked(turn *ConversationTurn) {
+	if turn == nil {
+		return
+	}
+	a.seqCounter++
+	id := fmt.Sprintf("notice%d", a.seqCounter)
+	turn.Items = append(turn.Items, &TurnItem{
+		ID:     id,
+		Kind:   ItemNotice,
+		Notice: buildCompactedNoticeElement(id, compactOutcome{Replayed: true}),
+	})
+}
+
+func (a *App) finalizeCompactTurnLocked(turn *ConversationTurn, footer *TurnFooter, took time.Duration) string {
+	if turn == nil || footer == nil {
+		return ""
+	}
+	pre := turn.compactPre
+	post := turn.compactPost
+	newCheckpoint := post != nil && (pre == nil || !pre.HasPreCheck || post.StepIndex > pre.PreCheckStepIdx)
+
+	if footer.ErrorText != "" {
+		if pre != nil {
+			a.usedTokens = pre.PreUsedTokens
+		}
+		return ""
+	}
+	if footer.Aborted {
+		if pre != nil {
+			a.usedTokens = pre.PreUsedTokens
+		}
+		a.seqCounter++
+		id := fmt.Sprintf("notice%d", a.seqCounter)
+		turn.Items = append(turn.Items, &TurnItem{
+			ID:     id,
+			Kind:   ItemNotice,
+			Notice: buildCompactedNoticeElement(id, compactOutcome{Cancelled: true}),
+		})
+		return ""
+	}
+
+	hasAssistantOutput := false
+	for _, it := range turn.Items {
+		if it != nil && it.Kind != ItemNotice {
+			hasAssistantOutput = true
+			break
+		}
+	}
+
+	outcome := compactOutcome{Duration: took}
+	if pre != nil && pre.PreUsedTokens > 0 {
+		outcome.BeforeTokens = pre.PreUsedTokens
+	}
+	if newCheckpoint {
+		outcome.StepsSummarized = post.StepIndex
+		outcome.SummaryTokens = post.OutputTokens
+		if outcome.BeforeTokens == 0 {
+			outcome.BeforeTokens = post.InputTokens + post.CacheReadTokens
+		}
+	}
+
+	// Bare `/compact` normally finishes with zero assistant message chunks and a
+	// `usage_update` for the compaction LLM call itself. Clear the stale
+	// pre-compaction context meter and render an inline checkpoint confirmation.
+	if turn.CompactNote == "" {
+		if !hasAssistantOutput || newCheckpoint {
+			a.usedTokens = 0
+			a.compactedPendingUsage = true
+			a.seqCounter++
+			id := fmt.Sprintf("notice%d", a.seqCounter)
+			turn.Items = append(turn.Items, &TurnItem{
+				ID:     id,
+				Kind:   ItemNotice,
+				Notice: buildCompactedNoticeElement(id, outcome),
+			})
+			return "Conversation compacted"
+		}
+		return ""
+	}
+
+	// `/compact <message>` compacts first and then streams a follow-up answer
+	// whose final `usage_update` carries the post-compaction token count.
+	if newCheckpoint && hasAssistantOutput {
+		outcome.AfterTokens = a.usedTokens
+		a.seqCounter++
+		id := fmt.Sprintf("notice%d", a.seqCounter)
+		noticeItem := &TurnItem{
+			ID:     id,
+			Kind:   ItemNotice,
+			Notice: buildCompactedNoticeElement(id, outcome),
+		}
+		turn.Items = append([]*TurnItem{noticeItem}, turn.Items...)
+		return "Conversation compacted"
+	}
+	if !hasAssistantOutput {
+		a.usedTokens = 0
+		a.compactedPendingUsage = true
+		a.seqCounter++
+		id := fmt.Sprintf("notice%d", a.seqCounter)
+		turn.Items = append(turn.Items, &TurnItem{
+			ID:     id,
+			Kind:   ItemNotice,
+			Notice: buildCompactedNoticeElement(id, outcome),
+		})
+		return "Conversation compacted"
+	}
+	return ""
 }
 
 func incomingImagesFromUpdate(upd acp.SessionUpdate) []incomingImagePayload {
