@@ -169,6 +169,7 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 				Layout: ui.KVInline,
 				Items: []ui.Pair{
 					pair("Enter / Shift+Enter", "send / newline"),
+					pair("Alt+M", "interrupt & send immediately"),
 					pair("Shift+Tab", "cycle mode"),
 					pair("Ctrl+V / Alt+V", "paste / image"),
 					pair("Ctrl+O", "expand traces & tools"),
@@ -187,11 +188,27 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 }
 
 func (a *App) buildQueueNodeLocked() tern.Element {
-	if len(a.queue) == 0 {
+	total := len(a.queue)
+	if a.urgentPrompt != nil {
+		total++
+	}
+	if total == 0 {
 		return nil
 	}
+	type displayEntry struct {
+		item   queuedPrompt
+		urgent bool
+	}
+	entries := make([]displayEntry, 0, total)
+	if a.urgentPrompt != nil {
+		entries = append(entries, displayEntry{item: *a.urgentPrompt, urgent: true})
+	}
+	for _, q := range a.queue {
+		entries = append(entries, displayEntry{item: q})
+	}
 	var rows []tern.Element
-	for i, q := range a.queue {
+	for i, entry := range entries {
+		q := entry.item
 		qid := q.ID
 		qtext := q.Text
 		qimgs := slices.Clone(q.Images)
@@ -205,8 +222,14 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 		} else if len(qimgs) > 0 {
 			summary = fmt.Sprintf("[%d img] %s", len(qimgs), summary)
 		}
+		rowIcon := ui.IconClock
+		rowTitle := "Queued follow-up"
+		if entry.urgent {
+			rowIcon = ui.IconBolt
+			rowTitle = "Interrupting active run to send immediately"
+		}
 		rowKids := []tern.Element{
-			ui.Icon{Common: ui.Common{Key: "icon"}, Name: ui.IconClock},
+			ui.Icon{Common: ui.Common{Key: "icon"}, Name: rowIcon},
 			ui.Text{
 				Common:   ui.Common{Key: "text", Grow: 1},
 				Text:     truncateSingleLine(summary, 90),
@@ -214,14 +237,25 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 				Truncate: ui.TruncateEnd,
 			},
 		}
-		if i == 0 && len(a.queue) > 1 {
+		if entry.urgent {
+			rowKids = append(rowKids, ui.Badge{
+				Common: ui.Common{
+					Key:   "urgent",
+					Role:  "omp.queue.count",
+					Tone:  ui.ToneAccent,
+					Title: "Interrupting active turn to send next",
+				},
+				Text: "sending next",
+			})
+		}
+		if i == 0 && total > 1 {
 			rowKids = append(rowKids, ui.Badge{
 				Common: ui.Common{
 					Key:   "count",
 					Role:  "omp.queue.count",
-					Title: fmt.Sprintf("%d messages queued", len(a.queue)),
+					Title: fmt.Sprintf("%d messages queued", total),
 				},
-				Text: fmt.Sprintf("%d queued", len(a.queue)),
+				Text: fmt.Sprintf("%d queued", total),
 			})
 		}
 		rowKids = append(rowKids,
@@ -232,16 +266,22 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 					Title: "Edit queued prompt",
 					OnClick: func(*tern.Action) {
 						a.mu.Lock()
-						a.removeQueuedByIDLocked(qid)
-						if qtext != "" {
+						removed, ok := a.popQueuedByIDLocked(qid)
+						editText := qtext
+						editImgs := qimgs
+						if ok {
+							editText = removed.Text
+							editImgs = slices.Clone(removed.Images)
+						}
+						if editText != "" {
 							if a.composer.Empty() {
-								a.composer.Set(qtext)
+								a.composer.Set(editText)
 							} else {
-								a.composer.Insert("\n" + qtext)
+								a.composer.Insert("\n" + editText)
 							}
 						}
-						if len(qimgs) > 0 {
-							a.pendingImages = append(a.pendingImages, qimgs...)
+						if len(editImgs) > 0 {
+							a.pendingImages = append(a.pendingImages, editImgs...)
 						}
 						a.forceFocus = true
 						a.mu.Unlock()
@@ -270,7 +310,7 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 			},
 		)
 		rows = append(rows, ui.Row{
-			Common:   ui.Common{Key: qid, Role: "omp.queue.item", Title: "Queued follow-up"},
+			Common:   ui.Common{Key: qid, Role: "omp.queue.item", Title: rowTitle},
 			Align:    ui.AlignCenter,
 			Gap:      ui.GapSM,
 			Children: rowKids,
@@ -283,10 +323,24 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 	}
 }
 
+func (a *App) popQueuedByIDLocked(id string) (queuedPrompt, bool) {
+	if a.urgentPrompt != nil && a.urgentPrompt.ID == id {
+		item := *a.urgentPrompt
+		a.urgentPrompt = nil
+		a.urgentCancelDone = nil
+		return item, true
+	}
+	for i, item := range a.queue {
+		if item.ID == id {
+			a.queue = slices.Delete(a.queue, i, i+1)
+			return item, true
+		}
+	}
+	return queuedPrompt{}, false
+}
+
 func (a *App) removeQueuedByIDLocked(id string) {
-	a.queue = slices.DeleteFunc(a.queue, func(item queuedPrompt) bool {
-		return item.ID == id
-	})
+	_, _ = a.popQueuedByIDLocked(id)
 }
 
 func (a *App) buildWorkingLineLocked() tern.Element {
@@ -334,7 +388,7 @@ func (a *App) buildComposerNodeLocked() tern.Element {
 
 	placeholder := "Ask Antigravity anything…"
 	if a.running {
-		placeholder = "Queue a follow-up…"
+		placeholder = "Queue a follow-up (Alt+M to interrupt & send)…"
 	}
 
 	editor := ui.Editor{
@@ -640,7 +694,18 @@ func (a *App) buildComposerExtrasLocked() tern.Element {
 		})
 	}
 
-	if n := len(a.queue); n > 0 {
+	if a.urgentPrompt != nil {
+		text := "sending next"
+		if n := len(a.queue); n > 0 {
+			text = fmt.Sprintf("sending next · +%d", n)
+		}
+		segs = append(segs, ui.Seg{
+			Common:   ui.Common{Key: "queued", Tone: ui.ToneAccent},
+			Icon:     ui.IconBolt,
+			Text:     text,
+			Priority: 6,
+		})
+	} else if n := len(a.queue); n > 0 {
 		segs = append(segs, ui.Seg{
 			Common:   ui.Common{Key: "queued"},
 			Icon:     "inbox",

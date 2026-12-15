@@ -243,6 +243,18 @@ func (a *App) HandleKey(k tern.Key) error {
 		}
 		return nil
 
+	case k.Is("alt+m"):
+		text := a.composer.String()
+		if strings.TrimSpace(text) != "" || len(a.pendingImages) > 0 {
+			a.composer.Reset()
+			a.completion.Close()
+			a.showShortcuts = false
+			go a.SubmitPromptImmediate(text)
+		} else if cl, sid, bangCancel, cancelDone, ok := a.promoteQueuedImmediateLocked(); ok {
+			go a.dispatchInterrupt(cl, sid, bangCancel, cancelDone)
+		}
+		return nil
+
 	case k.Is("shift+enter"), k.Is("alt+enter"), k.Is("ctrl+j"):
 		a.showShortcuts = false
 		a.composer.Insert("\n")
