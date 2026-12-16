@@ -170,7 +170,7 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 				Items: []ui.Pair{
 					pair("Enter / Shift+Enter", "send / newline"),
 					pair("Alt+M", "interrupt & send immediately"),
-					pair("Up / Down", "prompt history"),
+					pair("Up / Down · Ctrl+P/N", "prompt history"),
 					pair("Shift+Tab", "cycle mode"),
 					pair("Ctrl+V / Alt+V", "paste / image"),
 					pair("Ctrl+O", "expand traces & tools"),

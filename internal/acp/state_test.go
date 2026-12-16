@@ -1,11 +1,14 @@
 package acp_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,5 +282,165 @@ func TestLegacyPromptHistoryMigrationPreservesAllWorkspacesAndRespectsV2(t *test
 	gotV2, err := acp.LoadPromptHistory(v2Dir)
 	if err != nil || len(gotV2) != 0 {
 		t.Fatalf("LoadPromptHistory(v2-empty) = %v, %v, want nil, nil", gotV2, err)
+	}
+}
+
+func TestPromptHistoryPrependPrefix(t *testing.T) {
+	prefix := acp.PromptHistoryPrependPrefix(
+		[]string{"existing-1", "existing-2"},
+		[]string{"  ", "a", "b", "a", "existing-1", "c"},
+		4,
+		strings.TrimSpace,
+	)
+	// Room is 4 - 2 = 2; deduplicated unique incoming order is [b, a, c] -> keeps latest 2: [a, c].
+	if !slices.Equal(prefix, []string{"a", "c"}) {
+		t.Fatalf("PromptHistoryPrependPrefix = %q, want [a c]", prefix)
+	}
+	if got := acp.PromptHistoryPrependPrefix([]string{"1", "2"}, []string{"x"}, 2, nil); got != nil {
+		t.Fatalf("PromptHistoryPrependPrefix at limit = %q, want nil", got)
+	}
+}
+
+func TestPromptHistoryCrossProcessHelper(t *testing.T) {
+	stateDir := os.Getenv("TAGY_TEST_CROSS_PROC_STATE_DIR")
+	if stateDir == "" {
+		return
+	}
+	op := os.Getenv("TAGY_TEST_CROSS_PROC_OP")
+	prompt := os.Getenv("TAGY_TEST_CROSS_PROC_PROMPT")
+	readMarker := os.Getenv("TAGY_TEST_CROSS_PROC_READ_MARKER")
+	releaseMarker := os.Getenv("TAGY_TEST_CROSS_PROC_RELEASE_MARKER")
+
+	if readMarker != "" && releaseMarker != "" {
+		restore := acp.SetAfterPromptHistoryReadHookForTest(func() {
+			if err := os.WriteFile(readMarker, []byte("read"), 0o600); err != nil {
+				t.Errorf("write read marker: %v", err)
+				return
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(releaseMarker); err == nil {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+		defer restore()
+	}
+
+	switch op {
+	case "prepend":
+		if err := acp.PrependPromptHistory(stateDir, []string{prompt}); err != nil {
+			t.Fatalf("child PrependPromptHistory: %v", err)
+		}
+	default:
+		if err := acp.AppendPromptHistory(stateDir, prompt); err != nil {
+			t.Fatalf("child AppendPromptHistory: %v", err)
+		}
+	}
+}
+
+func TestPromptHistoryCrossProcessOverlappingWrites(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		childOp    string
+		childEntry string
+		parentFn   func(stateDir string) error
+	}{
+		{
+			name:       "replay_reads_before_other_pane_appends",
+			childOp:    "prepend",
+			childEntry: "replayed-from-first-pane",
+			parentFn: func(stateDir string) error {
+				return acp.AppendPromptHistory(stateDir, "sent-from-other-pane")
+			},
+		},
+		{
+			name:       "append_reads_before_other_pane_prepends",
+			childOp:    "append",
+			childEntry: "sent-from-other-pane",
+			parentFn: func(stateDir string) error {
+				return acp.PrependPromptHistory(stateDir, []string{"replayed-from-first-pane"})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			tmp := t.TempDir()
+			stateDir := filepath.Join(tmp, "shared-state")
+			readMarker := filepath.Join(tmp, "child.read")
+			releaseMarker := filepath.Join(tmp, "child.release")
+
+			if err := acp.AppendPromptHistory(stateDir, "seed"); err != nil {
+				t.Fatalf("seed AppendPromptHistory: %v", err)
+			}
+
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestPromptHistoryCrossProcessHelper$")
+			cmd.Env = append(os.Environ(),
+				"TAGY_TEST_CROSS_PROC_STATE_DIR="+stateDir,
+				"TAGY_TEST_CROSS_PROC_OP="+tc.childOp,
+				"TAGY_TEST_CROSS_PROC_PROMPT="+tc.childEntry,
+				"TAGY_TEST_CROSS_PROC_READ_MARKER="+readMarker,
+				"TAGY_TEST_CROSS_PROC_RELEASE_MARKER="+releaseMarker,
+			)
+			var childOut strings.Builder
+			cmd.Stdout = &childOut
+			cmd.Stderr = &childOut
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("start child: %v", err)
+			}
+
+			// Wait until the child process has read ["seed"] inside its locked critical section.
+			for {
+				if _, statErr := os.Stat(readMarker); statErr == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					_ = cmd.Wait()
+					t.Fatalf("timed out waiting for child read marker; output:\n%s", childOut.String())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			parentErrCh := make(chan error, 1)
+			parentEntered := make(chan struct{})
+			go func() {
+				close(parentEntered)
+				parentErrCh <- tc.parentFn(stateDir)
+			}()
+			<-parentEntered
+			// Give parentFn time to enter withStateFileLock (or race ahead if the OS lock were missing)
+			// before releasing the child writer.
+			time.Sleep(35 * time.Millisecond)
+
+			if err := os.WriteFile(releaseMarker, []byte("go"), 0o600); err != nil {
+				t.Fatalf("write release marker: %v", err)
+			}
+
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("child failed: %v\noutput:\n%s", err, childOut.String())
+			}
+			if parentErr := <-parentErrCh; parentErr != nil {
+				t.Fatalf("parent write failed: %v", parentErr)
+			}
+
+			got, err := acp.LoadPromptHistory(stateDir)
+			if err != nil {
+				t.Fatalf("LoadPromptHistory: %v", err)
+			}
+			want := []string{"replayed-from-first-pane", "seed", "sent-from-other-pane"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("cross-process merged history = %q, want %q", got, want)
+			}
+		})
 	}
 }

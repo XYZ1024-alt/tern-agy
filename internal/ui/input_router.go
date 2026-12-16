@@ -283,6 +283,7 @@ func (a *App) HandleKey(k tern.Key) error {
 		return nil
 
 	case k.Is("tab"):
+		a.composer.ExitHistoryBrowse()
 		a.refreshCompletionLocked(true)
 		return nil
 
@@ -324,25 +325,42 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.composer.DeleteRange(a.composer.cursor, end)
 
 	case k.Is("left"), k.Is("ctrl+b"):
+		a.composer.ExitHistoryBrowse()
 		a.composer.cursor = a.composer.PrevChar()
 	case k.Is("right"), k.Is("ctrl+f"):
+		a.composer.ExitHistoryBrowse()
 		a.composer.cursor = a.composer.NextChar()
 	case k.Is("alt+left"), k.Is("ctrl+left"), k.Is("alt+b"):
+		a.composer.ExitHistoryBrowse()
 		a.composer.cursor = a.composer.PrevWord()
 	case k.Is("alt+right"), k.Is("ctrl+right"), k.Is("alt+f"):
+		a.composer.ExitHistoryBrowse()
 		a.composer.cursor = a.composer.NextWord()
 	case k.Is("home"), k.Is("ctrl+a"), k.Is("meta+left"):
+		a.composer.ExitHistoryBrowse()
 		a.composer.cursor = a.composer.LineStart()
 	case k.Is("end"), k.Is("ctrl+e"), k.Is("meta+right"):
+		a.composer.ExitHistoryBrowse()
 		a.composer.cursor = a.composer.LineEnd()
 
+	case k.Is("ctrl+p"):
+		if a.composer.BrowseHistory(-1) {
+			a.showShortcuts = false
+		}
+		return nil
+	case k.Is("ctrl+n"):
+		if a.composer.BrowseHistory(1) {
+			a.showShortcuts = false
+		}
+		return nil
+
 	case k.Is("up"):
-		if !a.composer.MoveLine(-1) && a.composer.BrowseHistory(-1) {
+		if (a.composer.BrowsingHistory() || !a.composer.MoveLine(-1)) && a.composer.BrowseHistory(-1) {
 			a.showShortcuts = false
 		}
 		return nil
 	case k.Is("down"):
-		if !a.composer.MoveLine(1) && a.composer.BrowseHistory(1) {
+		if (a.composer.BrowsingHistory() || !a.composer.MoveLine(1)) && a.composer.BrowseHistory(1) {
 			a.showShortcuts = false
 		}
 		return nil

@@ -913,15 +913,17 @@ func (a *App) finalizeReplayedTurnsLocked() []string {
 	replayedPrompts := make([]string, 0, len(a.turns))
 	for _, t := range a.turns {
 		a.closeStreamingItemsLocked(t, now)
-		if t.User != nil && len(t.Items) == 0 {
-			if isCompact, compactNote := parseCompactPrompt(t.User.Text); isCompact && compactNote == "" {
+		if t.User != nil {
+			isCompact, compactNote := parseCompactPrompt(t.User.Text)
+			bareCompact := isCompact && compactNote == ""
+			if len(t.Items) == 0 && bareCompact {
 				t.IsCompact = true
 				a.appendReplayCompactNoticeLocked(t)
 			}
-		}
-		if t.User != nil && !t.IsCompact {
-			if text := strings.TrimSpace(t.User.Text); text != "" && shouldPersistSubmittedPrompt(text) {
-				replayedPrompts = append(replayedPrompts, text)
+			if !t.IsCompact && !bareCompact {
+				if text := strings.TrimSpace(t.User.Text); text != "" && shouldPersistSubmittedPrompt(text) {
+					replayedPrompts = append(replayedPrompts, text)
+				}
 			}
 		}
 	}
