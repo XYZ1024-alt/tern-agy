@@ -261,8 +261,8 @@ func NewApp(parent context.Context, opts Options) *App {
 		lastAct:         Activity{State: "idle"},
 	}
 	a.swarm.SetWorkspaceDir(a.cwd)
-	if stateDir != "" && strings.TrimSpace(opts.Cwd) != "" {
-		if hist, err := acp.LoadPromptHistory(stateDir, opts.Cwd); err == nil && len(hist) > 0 {
+	if stateDir != "" {
+		if hist, err := acp.LoadPromptHistory(stateDir); err == nil && len(hist) > 0 {
 			a.composer.SetHistory(hist)
 		}
 	}
@@ -289,23 +289,22 @@ func resolveAppStateDir(opts Options) string {
 }
 
 // StateDir returns the resolved local state directory used for session titles
-// and per-cwd prompt history persistence (may be empty if disabled in tests).
+// and global prompt history persistence (may be empty if disabled in tests).
 func (a *App) StateDir() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.stateDir
 }
 
-// PersistPromptHistory appends prompt to the per-cwd persisted prompt history.
+// PersistPromptHistory appends prompt to the global persisted prompt history.
 func (a *App) PersistPromptHistory(prompt string) {
 	a.mu.Lock()
 	stateDir := a.stateDir
-	cwd := a.cwd
 	a.mu.Unlock()
-	if stateDir == "" || strings.TrimSpace(cwd) == "" || strings.TrimSpace(prompt) == "" {
+	if stateDir == "" || strings.TrimSpace(prompt) == "" {
 		return
 	}
-	if err := acp.AppendPromptHistory(stateDir, cwd, prompt); err != nil {
+	if err := acp.AppendPromptHistory(stateDir, prompt); err != nil {
 		a.logger.Warn("persist prompt history failed", "err", err)
 	}
 }

@@ -6,24 +6,26 @@ import (
 	"unicode"
 	"unicode/utf16"
 
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
 
 const (
 	composerUndoLimit    = 200
-	composerHistoryLimit = 100
+	composerHistoryLimit = acp.MaxPromptHistoryEntries
 )
 
 // Composer manages the multi-line prompt buffer, UTF-16 caret synchronization
 // with Tern's native `ui.Editor`, undo/redo stack, and sent-message history.
 type Composer struct {
-	text    []rune
-	cursor  int
-	undo    []editorSnapshot
-	redo    []editorSnapshot
-	history []string
-	histIdx int
-	stash   string
+	text          []rune
+	cursor        int
+	undo          []editorSnapshot
+	redo          []editorSnapshot
+	history       []string
+	histIdx       int
+	stash         string
+	historyBrowse bool
 }
 
 type editorSnapshot struct {
@@ -39,10 +41,28 @@ func (c *Composer) Empty() bool {
 	return len(c.text) == 0
 }
 
-func (c *Composer) Set(s string) {
+// BrowsingHistory reports whether `Up`/`Down` are actively cycling through
+// recalled history entries rather than moving line-by-line inside the buffer.
+func (c *Composer) BrowsingHistory() bool {
+	return c.historyBrowse
+}
+
+// ExitHistoryBrowse commits the current buffer for normal line-by-line editing.
+func (c *Composer) ExitHistoryBrowse() {
+	c.historyBrowse = false
+}
+
+func (c *Composer) setBuffer(s string) {
 	s = filterIncomingText(s)
 	c.text = []rune(s)
 	c.cursor = len(c.text)
+}
+
+func (c *Composer) Set(s string) {
+	c.setBuffer(s)
+	c.histIdx = len(c.history)
+	c.stash = ""
+	c.historyBrowse = false
 }
 
 func (c *Composer) Reset() {
@@ -52,6 +72,8 @@ func (c *Composer) Reset() {
 	c.text = nil
 	c.cursor = 0
 	c.histIdx = len(c.history)
+	c.stash = ""
+	c.historyBrowse = false
 }
 
 func (c *Composer) Insert(s string) {
@@ -59,6 +81,7 @@ func (c *Composer) Insert(s string) {
 	if s == "" {
 		return
 	}
+	c.historyBrowse = false
 	r := []rune(s)
 	c.pushUndo()
 	c.text = append(c.text[:c.cursor], append(r, c.text[c.cursor:]...)...)
@@ -66,6 +89,7 @@ func (c *Composer) Insert(s string) {
 }
 
 func (c *Composer) DeleteRange(from, to int) {
+	c.historyBrowse = false
 	from = max(0, min(from, len(c.text)))
 	to = max(0, min(to, len(c.text)))
 	if from >= to {
@@ -223,6 +247,7 @@ func (c *Composer) ApplyNativeEdit(from16, to16 int, insertText string, cursor16
 	if to < from {
 		from, to = to, from
 	}
+	prevCursor := c.cursor
 	cleanInsert := filterIncomingText(insertText)
 	if from != to || cleanInsert != "" {
 		c.pushUndo()
@@ -234,6 +259,9 @@ func (c *Composer) ApplyNativeEdit(from16, to16 int, insertText string, cursor16
 	} else {
 		c.cursor = min(len(c.text), from+len([]rune(cleanInsert)))
 	}
+	if from != to || cleanInsert != "" || c.cursor != prevCursor {
+		c.historyBrowse = false
+	}
 	return true
 }
 
@@ -241,6 +269,7 @@ func (c *Composer) Undo() bool {
 	if len(c.undo) == 0 {
 		return false
 	}
+	c.historyBrowse = false
 	c.redo = append(c.redo, editorSnapshot{text: string(c.text), cursor: c.cursor})
 	last := c.undo[len(c.undo)-1]
 	c.undo = c.undo[:len(c.undo)-1]
@@ -253,6 +282,7 @@ func (c *Composer) Redo() bool {
 	if len(c.redo) == 0 {
 		return false
 	}
+	c.historyBrowse = false
 	c.undo = append(c.undo, editorSnapshot{text: string(c.text), cursor: c.cursor})
 	last := c.redo[len(c.redo)-1]
 	c.redo = c.redo[:len(c.redo)-1]
@@ -317,6 +347,7 @@ func (c *Composer) MoveLine(dir int) bool {
 			ps--
 		}
 		c.cursor = min(ps+col, prevEnd)
+		c.historyBrowse = false
 		return true
 	}
 	le := c.LineEnd()
@@ -329,7 +360,12 @@ func (c *Composer) MoveLine(dir int) bool {
 		ne++
 	}
 	c.cursor = min(ns+col, ne)
+	c.historyBrowse = false
 	return true
+}
+
+func normalizeComposerHistoryEntry(s string) string {
+	return strings.TrimSpace(filterIncomingText(s))
 }
 
 // SetHistory replaces the prompt history with cleanly deduplicated entries
@@ -339,25 +375,31 @@ func (c *Composer) SetHistory(entries []string) {
 		c.history = nil
 		c.histIdx = 0
 		c.stash = ""
+		c.historyBrowse = false
 		return
 	}
-	seen := make(map[string]bool, len(entries))
-	rev := make([]string, 0, min(len(entries), composerHistoryLimit))
-	for i := len(entries) - 1; i >= 0; i-- {
-		trimmed := strings.TrimSpace(filterIncomingText(entries[i]))
-		if trimmed == "" || seen[trimmed] {
-			continue
-		}
-		seen[trimmed] = true
-		rev = append(rev, trimmed)
-		if len(rev) >= composerHistoryLimit {
-			break
-		}
-	}
-	slices.Reverse(rev)
-	c.history = rev
+	c.history = acp.PromptHistoryPrependPrefix(nil, entries, composerHistoryLimit, normalizeComposerHistoryEntry)
 	c.histIdx = len(c.history)
 	c.stash = ""
+	c.historyBrowse = false
+}
+
+// PrependHistory adds older prompt entries ahead of the current history without
+// duplicating existing entries, exceeding `composerHistoryLimit`, or disrupting
+// an active history-browsing position and stashed draft.
+func (c *Composer) PrependHistory(entries []string) {
+	prefix := acp.PromptHistoryPrependPrefix(c.history, entries, composerHistoryLimit, normalizeComposerHistoryEntry)
+	if len(prefix) == 0 {
+		return
+	}
+	wasBrowsing := c.histIdx >= 0 && c.histIdx < len(c.history)
+	c.history = append(prefix, c.history...)
+	if wasBrowsing {
+		c.histIdx += len(prefix)
+	} else {
+		c.histIdx = len(c.history)
+		c.historyBrowse = false
+	}
 }
 
 // History returns a copy of the recorded sent-prompt history (oldest first).
@@ -367,20 +409,28 @@ func (c *Composer) History() []string {
 
 // Remember records a submitted prompt into history.
 func (c *Composer) Remember(text string) {
-	text = strings.TrimSpace(text)
+	text = normalizeComposerHistoryEntry(text)
 	if text == "" {
 		return
 	}
 	if n := len(c.history); n == 0 || c.history[n-1] != text {
 		c.history = append(c.history, text)
 		if len(c.history) > composerHistoryLimit {
-			c.history = c.history[len(c.history)-composerHistoryLimit:]
+			excess := len(c.history) - composerHistoryLimit
+			copy(c.history, c.history[excess:])
+			clear(c.history[composerHistoryLimit:])
+			c.history = c.history[:composerHistoryLimit]
 		}
 	}
 	c.histIdx = len(c.history)
+	c.stash = ""
+	c.historyBrowse = false
 }
 
 // BrowseHistory walks backward (-1) or forward (+1) through sent prompts.
+// While recalling history entries, `c.historyBrowse` stays active so subsequent
+// `Up`/`Down` presses step across full multi-line prompts until the user edits
+// or moves the caret horizontally.
 func (c *Composer) BrowseHistory(dir int) bool {
 	n := len(c.history)
 	if n == 0 {
@@ -395,9 +445,11 @@ func (c *Composer) BrowseHistory(dir int) bool {
 	}
 	c.histIdx = next
 	if next == n {
-		c.Set(c.stash)
+		c.setBuffer(c.stash)
+		c.historyBrowse = false
 	} else {
-		c.Set(c.history[next])
+		c.setBuffer(c.history[next])
+		c.historyBrowse = true
 	}
 	return true
 }
@@ -446,6 +498,7 @@ func (c *Composer) ReplaceActiveToken(replacement string) {
 			end++
 		}
 	}
+	c.historyBrowse = false
 	c.pushUndo()
 	rep := []rune(filterIncomingText(replacement))
 	c.text = append(c.text[:start], append(rep, c.text[end:]...)...)

@@ -232,9 +232,9 @@ func (a *App) submitPrompt(raw string, immediate bool) {
 		return
 	}
 	a.showShortcuts = false
-	if text != "" {
+	if shouldPersistSubmittedPrompt(text) {
 		a.composer.Remember(text)
-		shouldPersistHistory = shouldPersistSubmittedPrompt(text)
+		shouldPersistHistory = true
 	}
 	if strings.HasPrefix(text, "/") && a.handleLocalSlashLocked(text) {
 		a.mu.Unlock()
@@ -908,17 +908,30 @@ func (a *App) closeStreamingItemsLocked(turn *ConversationTurn, now time.Time) {
 	}
 }
 
-func (a *App) finalizeReplayedTurnsLocked() {
+func (a *App) finalizeReplayedTurnsLocked() []string {
 	now := time.Now()
+	replayedPrompts := make([]string, 0, len(a.turns))
 	for _, t := range a.turns {
 		a.closeStreamingItemsLocked(t, now)
-		if t.User != nil && len(t.Items) == 0 {
-			if isCompact, compactNote := parseCompactPrompt(t.User.Text); isCompact && compactNote == "" {
+		if t.User != nil {
+			isCompact, compactNote := parseCompactPrompt(t.User.Text)
+			bareCompact := isCompact && compactNote == ""
+			if len(t.Items) == 0 && bareCompact {
 				t.IsCompact = true
 				a.appendReplayCompactNoticeLocked(t)
 			}
+			if !t.IsCompact && !bareCompact {
+				if text := strings.TrimSpace(t.User.Text); text != "" && shouldPersistSubmittedPrompt(text) {
+					replayedPrompts = append(replayedPrompts, text)
+				}
+			}
 		}
 	}
+	if len(replayedPrompts) == 0 {
+		return nil
+	}
+	a.composer.PrependHistory(replayedPrompts)
+	return replayedPrompts
 }
 
 func (a *App) appendReplayCompactNoticeLocked(turn *ConversationTurn) {

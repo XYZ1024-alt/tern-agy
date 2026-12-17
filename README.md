@@ -22,7 +22,7 @@ Native [Google Antigravity (`agy`)](https://antigravity.google) chat plugin and 
   - Seated glass composer (`omp.editor`), rainbow pixel-art `A` welcome lockup, top-edge context meter (`omp.composer.context`), native `ui.Trace` reasoning & exploration folds, `ui.Tool` cards with unified `ui.Diff` hunks and in-place `ToolAsk` approvals, `ui.Agent` subagent cards, `ui.Checklist` live plan HUD, unwrapped Dock `ui.Questions` interviews, and `OSC 7501` tab status / attention badges.
 - **Immediate Async Warmup & `agy acp` as Single Source of Truth**:
   - Connects and warms up `agy acp` (`initialize` + `session/new`, `session/load`, or `session/resume`, closing superseded sessions cleanly via `session/close`) asynchronously on startup while keeping the composer immediately focused and editable.
-  - Derives available models, per-model `thought_level` options, execution modes (`Shift+Tab`), and slash command completions directly from live ACP `SessionState`, losslessly syncs user preferences with `~/.gemini/antigravity-cli/settings.json`, and persists per-workspace prompt history and custom `/rename` titles locally.
+  - Derives available models, per-model `thought_level` options, execution modes (`Shift+Tab`), and slash command completions directly from live ACP `SessionState`, losslessly syncs user preferences with `~/.gemini/antigravity-cli/settings.json`, and persists global prompt history and custom `/rename` titles locally.
   - Clickable `disconnected` status pill reconnects in place, and authentication-required errors surface inline sign-in / `agy acp --login` recovery controls alongside `/login` and `/logout`.
 - **Native `Ctrl+V` Image, File & `!shell` Productivity**:
   - Paste screenshots (`Win+Shift+S`, Snipaste, browser *Copy image*), copied image files from Explorer/Finder/chat apps, workspace files (`@path`), or plain text directly with `Ctrl+V` (`Alt+V` forces image paste); images exceeding 5 MiB are automatically compressed.
@@ -96,6 +96,7 @@ agy
 | --- | --- |
 | `Enter` | Send message (queues while a turn is running) |
 | `Alt+M` | Interrupt active turn and send immediately (or promote first queued prompt) |
+| `Up` / `Down` (`Ctrl+P` / `Ctrl+N`) | Cycle global sent prompt history across workspaces and resumed conversations (`Left`/`Right` or edit to move lines within a recalled multi-line prompt) |
 | `Shift+Enter` / `Alt+Enter` | Insert newline |
 | `Ctrl+V` / `Alt+V` | Paste text, workspace `@file` paths, copied image files, or clipboard screenshots |
 | `Backspace` (when empty) | Remove the last attached image in composer |

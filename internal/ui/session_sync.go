@@ -354,6 +354,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	}
 
 	var tty *TTYWriter
+	var replayedPrompts []string
 	a.mu.Lock()
 	if a.sessionEpoch != sessEpoch {
 		a.mu.Unlock()
@@ -368,7 +369,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 			a.sessionName = customTitle
 			tty = a.tty
 		}
-		a.finalizeReplayedTurnsLocked()
+		replayedPrompts = a.finalizeReplayedTurnsLocked()
 	} else {
 		a.sessionID = ""
 		if acp.IsAuthRequiredError(err) {
@@ -376,6 +377,11 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 		}
 	}
 	a.mu.Unlock()
+	if stateDir != "" && len(replayedPrompts) > 0 && ctx.Err() == nil {
+		if persistErr := acp.PrependPromptHistory(stateDir, replayedPrompts); persistErr != nil {
+			a.logger.Warn("persist replayed prompt history failed", "err", persistErr)
+		}
+	}
 	if tty != nil && customTitle != "" {
 		tty.SetTitle("Antigravity · " + customTitle)
 	}

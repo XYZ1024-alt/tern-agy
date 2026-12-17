@@ -12,19 +12,21 @@ import (
 	"slices"
 	"strings"
 	"sync"
-
-	"github.com/XYZ1024-alt/tern-agy/internal/pathutil"
+	"time"
 )
 
 const (
-	// MaxPromptHistoryEntries caps persisted prompt history entries per working directory.
+	// MaxPromptHistoryEntries caps persisted global prompt history entries.
 	MaxPromptHistoryEntries = 100
 
 	sessionTitlesFileName = "session-titles.json"
 	promptHistoryFileName = "prompt-history.json"
 )
 
-var stateFileMu sync.Mutex
+var (
+	stateFileMu              sync.Mutex
+	testAfterHistoryReadHook func()
+)
 
 type sessionTitlesDoc struct {
 	Version int               `json:"version"`
@@ -33,7 +35,8 @@ type sessionTitlesDoc struct {
 
 type promptHistoryDoc struct {
 	Version int                 `json:"version"`
-	ByCwd   map[string][]string `json:"byCwd"`
+	Prompts []string            `json:"prompts,omitempty"`
+	ByCwd   map[string][]string `json:"byCwd,omitempty"`
 }
 
 // ResolveStateDir resolves tagy's local state directory in order:
@@ -112,26 +115,30 @@ func SaveSessionTitle(stateDir, sessionID, title string) error {
 	})
 }
 
-// LoadPromptHistory returns the persisted prompt history for cwd (at most
-// MaxPromptHistoryEntries entries, oldest first). Returns nil, nil when absent.
-func LoadPromptHistory(stateDir, cwd string) ([]string, error) {
-	key := normalizeStateCwdKey(cwd)
-	if key == "" {
-		return nil, nil
-	}
+// LoadPromptHistory returns the persisted global prompt history (at most
+// `MaxPromptHistoryEntries` entries, oldest first). Returns `nil, nil` when absent.
+func LoadPromptHistory(stateDir string) ([]string, error) {
 	dir, err := ensureResolvedStateDir(stateDir)
 	if err != nil {
 		return nil, err
 	}
+	path := filepath.Join(dir, promptHistoryFileName)
+	if _, statErr := os.Stat(path); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat %s: %w", path, statErr)
+	}
 
-	stateFileMu.Lock()
-	defer stateFileMu.Unlock()
-
-	byCwd, err := readPromptHistoryLocked(filepath.Join(dir, promptHistoryFileName))
+	var entries []string
+	err = withStateFileLock(path, false, func() error {
+		var readErr error
+		entries, readErr = readPromptHistoryLocked(path)
+		return readErr
+	})
 	if err != nil {
 		return nil, err
 	}
-	entries := byCwd[key]
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -141,12 +148,65 @@ func LoadPromptHistory(stateDir, cwd string) ([]string, error) {
 	return slices.Clone(entries), nil
 }
 
-// AppendPromptHistory atomically appends prompt to cwd's persisted history,
-// skipping consecutive duplicates and capping the per-cwd list at 100 entries.
-func AppendPromptHistory(stateDir, cwd, prompt string) error {
-	key := normalizeStateCwdKey(cwd)
-	prompt = strings.TrimSpace(prompt)
-	if key == "" || prompt == "" {
+// PromptHistoryPrependPrefix returns the normalized, deduplicated entries from
+// `incoming` to insert ahead of `existing` so total length does not exceed
+// `limit`. Entries already present in `existing` are skipped, duplicates within
+// `incoming` keep their latest occurrence, and `nil` is returned when nothing
+// should be inserted.
+func PromptHistoryPrependPrefix(existing, incoming []string, limit int, normalize func(string) string) []string {
+	if len(incoming) == 0 || limit <= 0 {
+		return nil
+	}
+	room := limit - len(existing)
+	if room <= 0 {
+		return nil
+	}
+	if normalize == nil {
+		normalize = normalizePromptHistoryEntry
+	}
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, entry := range existing {
+		if norm := normalize(entry); norm != "" {
+			seen[norm] = struct{}{}
+		}
+		seen[entry] = struct{}{}
+	}
+	rev := make([]string, 0, min(len(incoming), room))
+	for i := len(incoming) - 1; i >= 0; i-- {
+		prompt := normalize(incoming[i])
+		if prompt == "" {
+			continue
+		}
+		if _, dup := seen[prompt]; dup {
+			continue
+		}
+		seen[prompt] = struct{}{}
+		rev = append(rev, prompt)
+		if len(rev) >= room {
+			break
+		}
+	}
+	if len(rev) == 0 {
+		return nil
+	}
+	slices.Reverse(rev)
+	return rev
+}
+
+// PrependPromptHistory merges older `entries` ahead of the global prompt history
+// on disk without overwriting newer prompts from other panes. It holds a
+// cross-process lock for the full read-merge-replace sequence, drops blank
+// entries and entries already present in disk history, caps the result at
+// `MaxPromptHistoryEntries`, and skips disk writes when nothing changes.
+func PrependPromptHistory(stateDir string, entries []string) error {
+	hasNonEmpty := false
+	for _, entry := range entries {
+		if normalizePromptHistoryEntry(entry) != "" {
+			hasNonEmpty = true
+			break
+		}
+	}
+	if !hasNonEmpty {
 		return nil
 	}
 	dir, err := ensureResolvedStateDir(stateDir)
@@ -155,27 +215,94 @@ func AppendPromptHistory(stateDir, cwd, prompt string) error {
 	}
 	path := filepath.Join(dir, promptHistoryFileName)
 
-	stateFileMu.Lock()
-	defer stateFileMu.Unlock()
+	return withStateFileLock(path, true, func() error {
+		existing, err := readPromptHistoryLocked(path)
+		if err != nil {
+			return err
+		}
+		if testAfterHistoryReadHook != nil {
+			testAfterHistoryReadHook()
+		}
+		if len(existing) > MaxPromptHistoryEntries {
+			existing = existing[len(existing)-MaxPromptHistoryEntries:]
+		}
+		prefix := PromptHistoryPrependPrefix(existing, entries, MaxPromptHistoryEntries, normalizePromptHistoryEntry)
+		if len(prefix) == 0 {
+			return nil
+		}
+		merged := append(prefix, existing...)
+		return writeJSONFileAtomic(path, promptHistoryDoc{
+			Version: 2,
+			Prompts: merged,
+		})
+	})
+}
 
-	byCwd, err := readPromptHistoryLocked(path)
+// AppendPromptHistory atomically appends `prompt` to the global history under a
+// cross-process lock, skipping consecutive duplicates and capping the list at
+// `MaxPromptHistoryEntries`.
+func AppendPromptHistory(stateDir, prompt string) error {
+	prompt = normalizePromptHistoryEntry(prompt)
+	if prompt == "" {
+		return nil
+	}
+	dir, err := ensureResolvedStateDir(stateDir)
 	if err != nil {
 		return err
 	}
-	entries := byCwd[key]
-	if n := len(entries); n > 0 && entries[n-1] == prompt {
-		return nil
-	}
-	entries = append(entries, prompt)
-	if len(entries) > MaxPromptHistoryEntries {
-		entries = entries[len(entries)-MaxPromptHistoryEntries:]
-	}
-	byCwd[key] = entries
+	path := filepath.Join(dir, promptHistoryFileName)
 
-	return writeJSONFileAtomic(path, promptHistoryDoc{
-		Version: 1,
-		ByCwd:   byCwd,
+	return withStateFileLock(path, true, func() error {
+		entries, err := readPromptHistoryLocked(path)
+		if err != nil {
+			return err
+		}
+		if testAfterHistoryReadHook != nil {
+			testAfterHistoryReadHook()
+		}
+		if n := len(entries); n > 0 && entries[n-1] == prompt {
+			return nil
+		}
+		entries = append(entries, prompt)
+		if len(entries) > MaxPromptHistoryEntries {
+			entries = entries[len(entries)-MaxPromptHistoryEntries:]
+		}
+
+		return writeJSONFileAtomic(path, promptHistoryDoc{
+			Version: 2,
+			Prompts: entries,
+		})
 	})
+}
+
+func withStateFileLock(targetPath string, createDir bool, fn func() error) error {
+	dir := filepath.Dir(targetPath)
+	if createDir {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create state dir %s: %w", dir, err)
+		}
+	}
+	lockPath := filepath.Join(dir, "."+filepath.Base(targetPath)+".lock")
+
+	stateFileMu.Lock()
+	defer stateFileMu.Unlock()
+
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open state lock %s: %w", lockPath, err)
+	}
+	defer func() {
+		_ = lockFile.Close()
+	}()
+
+	if err := lockStateFileExclusive(lockFile); err != nil {
+		return fmt.Errorf("acquire state lock %s: %w", lockPath, err)
+	}
+	defer func() {
+		_ = unlockStateFile(lockFile)
+	}()
+
+	return fn()
 }
 
 func ensureResolvedStateDir(stateDir string) (string, error) {
@@ -183,18 +310,6 @@ func ensureResolvedStateDir(stateDir string) (string, error) {
 		return filepath.Clean(stateDir), nil
 	}
 	return ResolveStateDir("", "")
-}
-
-func normalizeStateCwdKey(cwd string) string {
-	norm := pathutil.NormalizeACPPath(cwd)
-	if norm == "" {
-		return ""
-	}
-	key := filepath.ToSlash(filepath.Clean(norm))
-	if runtime.GOOS == "windows" {
-		key = strings.ToLower(key)
-	}
-	return key
 }
 
 func readSessionTitlesLocked(path string) (map[string]string, error) {
@@ -218,27 +333,105 @@ func readSessionTitlesLocked(path string) (map[string]string, error) {
 	return out, nil
 }
 
-func readPromptHistoryLocked(path string) (map[string][]string, error) {
+func readPromptHistoryLocked(path string) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return make(map[string][]string), nil
+			return nil, nil
 		}
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, utf8BOM))
 	if len(trimmed) == 0 {
-		return make(map[string][]string), nil
+		return nil, nil
 	}
 	var doc promptHistoryDoc
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	out := make(map[string][]string, len(doc.ByCwd))
-	for k, v := range doc.ByCwd {
-		out[k] = slices.Clone(v)
+	if doc.Version >= 2 || len(doc.Prompts) > 0 {
+		return sanitizePromptHistory(doc.Prompts), nil
 	}
-	return out, nil
+	if len(doc.ByCwd) == 0 {
+		return nil, nil
+	}
+	return flattenLegacyPromptHistory(doc.ByCwd), nil
+}
+
+func normalizePromptHistoryEntry(s string) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	return strings.TrimSpace(s)
+}
+
+func sanitizePromptHistory(entries []string) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		clean := normalizePromptHistoryEntry(entry)
+		if clean == "" {
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1] == clean {
+			continue
+		}
+		out = append(out, clean)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// flattenLegacyPromptHistory converts v1 per-workspace history into a single
+// global slice. When combined entries exceed `MaxPromptHistoryEntries`, it trims
+// the oldest entries from the largest workspace buckets so every workspace keeps
+// its most recent prompts instead of losing earlier paths alphabetically.
+func flattenLegacyPromptHistory(byCwd map[string][]string) []string {
+	keys := make([]string, 0, len(byCwd))
+	for k := range byCwd {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	buckets := make([][]string, 0, len(keys))
+	total := 0
+	for _, k := range keys {
+		clean := sanitizePromptHistory(byCwd[k])
+		if len(clean) == 0 {
+			continue
+		}
+		buckets = append(buckets, clean)
+		total += len(clean)
+	}
+	if total == 0 {
+		return nil
+	}
+	for total > MaxPromptHistoryEntries {
+		maxIdx := 0
+		for i := 1; i < len(buckets); i++ {
+			if len(buckets[i]) > len(buckets[maxIdx]) {
+				maxIdx = i
+			}
+		}
+		buckets[maxIdx] = buckets[maxIdx][1:]
+		total--
+	}
+
+	out := make([]string, 0, total)
+	for _, bucket := range buckets {
+		for _, entry := range bucket {
+			if n := len(out); n > 0 && out[n-1] == entry {
+				continue
+			}
+			out = append(out, entry)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func writeJSONFileAtomic(path string, v any) error {
@@ -275,8 +468,16 @@ func writeJSONFileAtomic(path string, v any) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp state file: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace %s: %w", path, err)
+	var renameErr error
+	for attempt := range 5 {
+		renameErr = os.Rename(tmpPath, path)
+		if renameErr == nil || runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+	}
+	if renameErr != nil {
+		return fmt.Errorf("replace %s: %w", path, renameErr)
 	}
 	cleanupTmp = false
 	return nil

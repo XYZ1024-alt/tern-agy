@@ -1289,6 +1289,258 @@ func TestEditorMediaLargeAtImageCompressedOnceOffLock(t *testing.T) {
 	}
 }
 
+func TestReplayedPromptsSeedHistoryAndCompletionDoesNotHijackCycling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stateDir := t.TempDir()
+	app := NewApp(ctx, Options{
+		Cwd:      t.TempDir(),
+		HomeDir:  t.TempDir(),
+		StateDir: stateDir,
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	app.mu.Lock()
+	app.composer.SetHistory([]string{"/context", "/model"})
+	// Simulate user actively browsing history with an unsent draft before async replay completes.
+	app.composer.Set("unsent draft")
+	if !app.composer.BrowseHistory(-1) || app.composer.String() != "/model" {
+		app.mu.Unlock()
+		t.Fatalf("initial BrowseHistory(-1) = %q, want /model", app.composer.String())
+	}
+	app.turns = []*ConversationTurn{
+		{ID: "t0", User: &TurnItem{ID: "t0_u", Kind: ItemUser, Text: "/compact"}},
+		{
+			ID:    "t0r",
+			User:  &TurnItem{ID: "t0r_u", Kind: ItemUser, Text: "/compact"},
+			Items: []*TurnItem{{ID: "t0r_m", Kind: ItemMessage, Text: "Compacted."}},
+		},
+		{
+			ID:    "t0n",
+			User:  &TurnItem{ID: "t0n_u", Kind: ItemUser, Text: "/compact keep findings"},
+			Items: []*TurnItem{{ID: "t0n_m", Kind: ItemMessage, Text: "Compacted with note."}},
+		},
+		{ID: "t0b", User: &TurnItem{ID: "t0b_u", Kind: ItemUser, Text: "   "}},
+		{ID: "t1", User: &TurnItem{ID: "t1_u", Kind: ItemUser, Text: "/context"}},
+		{ID: "t2", User: &TurnItem{ID: "t2_u", Kind: ItemUser, Text: "replayed one"}},
+		{ID: "t3", User: &TurnItem{ID: "t3_u", Kind: ItemUser, Text: "replayed two"}},
+		{ID: "t4", User: &TurnItem{ID: "t4_u", Kind: ItemUser, Text: "/exit"}},
+	}
+	replayed := app.finalizeReplayedTurnsLocked()
+	got := app.composer.History()
+	want := []string{"/compact keep findings", "replayed one", "replayed two", "/context", "/model"}
+	if !slices.Equal(replayed, []string{"/compact keep findings", "/context", "replayed one", "replayed two"}) {
+		app.mu.Unlock()
+		t.Fatalf("returned replayed prompts = %q, want [/compact keep findings /context replayed one replayed two]", replayed)
+	}
+	if !slices.Equal(got, want) {
+		app.mu.Unlock()
+		t.Fatalf("history after replay = %q, want %q", got, want)
+	}
+	app.mu.Unlock()
+
+	// finalizeReplayedTurnsLocked must stay purely in-memory (persistence runs off-lock in ensureConnectedAndLoad).
+	if persisted, err := acp.LoadPromptHistory(stateDir); err != nil || len(persisted) != 0 {
+		t.Fatalf("finalizeReplayedTurnsLocked must not perform disk I/O under lock; got %q, err=%v", persisted, err)
+	}
+
+	// Mid-browse position stayed on /model; pressing Down must restore the stashed draft.
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != "unsent draft" {
+		gotBuf := app.composer.String()
+		app.mu.Unlock()
+		t.Fatalf("Down after mid-browse PrependHistory = %q, want 'unsent draft'", gotBuf)
+	}
+	// Reset to empty and open shortcuts hint to verify Up dismisses shortcuts and never triggers completion.
+	app.composer.Reset()
+	app.showShortcuts = true
+	app.composer.SetHistory([]string{"/context", "/model"})
+	app.mu.Unlock()
+
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	// Pressing Up again at the oldest history entry (/context) must NOT pop open completion.
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.showShortcuts {
+		app.mu.Unlock()
+		t.Fatal("history recall must dismiss shortcuts hint")
+	}
+	if app.composer.String() != "/context" {
+		gotBuf := app.composer.String()
+		app.mu.Unlock()
+		t.Fatalf("Up at oldest boundary = %q, want /context (completion must not hijack history cycling)", gotBuf)
+	}
+	if app.completion.Open() {
+		comp := app.completion
+		app.mu.Unlock()
+		t.Fatalf("history recall at boundary must keep completion closed, got %+v", comp)
+	}
+	app.mu.Unlock()
+
+	// Pressing Down must smoothly move forward to /model (not captured by completion).
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != "/model" || app.completion.Open() {
+		gotBuf, open := app.composer.String(), app.completion.Open()
+		app.mu.Unlock()
+		t.Fatalf("Down after boundary = %q (completion open=%v), want /model with completion closed", gotBuf, open)
+	}
+	app.mu.Unlock()
+
+	// Pressing Tab explicitly still opens completion for the recalled slash command.
+	if err := app.HandleKey(tern.Key{Name: "tab"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if !app.completion.Open() {
+		t.Fatal("explicit Tab on recalled /model must open completion")
+	}
+}
+
+func TestMultiLineStickyHistoryBrowseAndCtrlPNChords(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	app := NewApp(ctx, Options{
+		Cwd:     t.TempDir(),
+		HomeDir: t.TempDir(),
+		StartBackend: func(context.Context, acp.Config) (*acp.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	defer app.Shutdown()
+
+	const (
+		p1 = "oldest single"
+		p2 = "line 1\nline 2\nline 3\nline 4"
+		p3 = "alpha\nbeta\ngamma"
+	)
+
+	app.mu.Lock()
+	app.composer.SetHistory([]string{p1, p2, p3})
+	app.composer.Set("draft top\ndraft bottom")
+	app.mu.Unlock()
+
+	// 1. Inside an active multi-line live draft (not browsing history), first Up moves caret to line 1.
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != "draft top\ndraft bottom" || app.composer.BrowsingHistory() {
+		buf, browsing := app.composer.String(), app.composer.BrowsingHistory()
+		app.mu.Unlock()
+		t.Fatalf("first Up in live draft = %q (browsing=%v), want live draft line move", buf, browsing)
+	}
+	app.mu.Unlock()
+
+	// 2. Up from line 1 enters sticky history-browse mode on p3 with caret at the end.
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != p3 || !app.composer.BrowsingHistory() || app.composer.cursor != len([]rune(p3)) {
+		buf, browsing, cur := app.composer.String(), app.composer.BrowsingHistory(), app.composer.cursor
+		app.mu.Unlock()
+		t.Fatalf("after recall p3 = %q (browsing=%v, cursor=%d), want end of p3", buf, browsing, cur)
+	}
+	app.mu.Unlock()
+
+	// 3. Subsequent Up/Down presses step across full multi-line prompts in 1 keystroke each (including direction reversal).
+	for _, step := range []struct {
+		key  string
+		want string
+	}{
+		{"up", p2},
+		{"up", p1},
+		{"down", p2},
+		{"down", p3},
+		{"up", p2},
+	} {
+		if err := app.HandleKey(tern.Key{Name: step.key}); err != nil {
+			t.Fatal(err)
+		}
+		app.mu.Lock()
+		got, browsing, cur := app.composer.String(), app.composer.BrowsingHistory(), app.composer.cursor
+		app.mu.Unlock()
+		if got != step.want || !browsing || cur != len([]rune(step.want)) {
+			t.Fatalf("after %s: got=%q (browsing=%v, cursor=%d), want %q at end", step.key, got, browsing, cur, step.want)
+		}
+	}
+
+	// 4. Pressing Left commits p2 for editing (exits sticky browse) so Up now moves 1 line within p2.
+	if err := app.HandleKey(tern.Key{Name: "left"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != p2 || app.composer.BrowsingHistory() {
+		buf, browsing := app.composer.String(), app.composer.BrowsingHistory()
+		app.mu.Unlock()
+		t.Fatalf("Up after Left = %q (browsing=%v), want line move inside p2", buf, browsing)
+	}
+	app.mu.Unlock()
+
+	// 5. Ctrl+P / Ctrl+N jump directly across history entries even from the middle of a multi-line prompt.
+	if err := app.HandleKey(tern.Key{Name: "p", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != p1 || !app.composer.BrowsingHistory() {
+		buf, browsing := app.composer.String(), app.composer.BrowsingHistory()
+		app.mu.Unlock()
+		t.Fatalf("Ctrl+P mid-buffer = %q (browsing=%v), want %q", buf, browsing, p1)
+	}
+	app.mu.Unlock()
+
+	if err := app.HandleKey(tern.Key{Name: "n", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HandleKey(tern.Key{Name: "n", Ctrl: true}); err != nil {
+		t.Fatal(err)
+	}
+	// One more Down/Ctrl+N restores the stashed 2-line draft and exits history-browse mode.
+	if err := app.HandleKey(tern.Key{Name: "down"}); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	if app.composer.String() != "draft top\ndraft bottom" || app.composer.BrowsingHistory() {
+		buf, browsing := app.composer.String(), app.composer.BrowsingHistory()
+		app.mu.Unlock()
+		t.Fatalf("restored stash = %q (browsing=%v), want 'draft top\\ndraft bottom' (browsing=false)", buf, browsing)
+	}
+
+	// 6. Native editor click (cursor-only ApplyNativeEdit) also exits sticky history-browse mode.
+	if !app.composer.BrowseHistory(-1) || !app.composer.BrowsingHistory() {
+		app.mu.Unlock()
+		t.Fatal("expected BrowseHistory(-1) to enter sticky browse")
+	}
+	if !app.composer.ApplyNativeEdit(0, 0, "", 2, app.composer.UTF16Len()) || app.composer.BrowsingHistory() {
+		browsing := app.composer.BrowsingHistory()
+		app.mu.Unlock()
+		t.Fatalf("expected cursor-moving ApplyNativeEdit to exit sticky browse, browsing=%v", browsing)
+	}
+	app.mu.Unlock()
+}
+
 func TestEditorMediaUTF8SafeTruncationAndNoticeOnlyExport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
